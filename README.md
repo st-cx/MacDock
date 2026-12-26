@@ -1,4 +1,4 @@
-English · [简体中文](README.zh-CN.md) · [Windows x64 portable ZIP](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Windows-x64.zip) · [Release notes](docs/release-v50.1.0.md)
+English · [简体中文](README.zh-CN.md) · [改进汇总](docs/changes.zh-CN.md) · [Windows x64 portable ZIP](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Windows-x64.zip) · [Release notes](docs/release-v50.1.0.md)
 
 # MacDock for Windows · v50.1.0
 
