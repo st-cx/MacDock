@@ -1,5 +1,5 @@
-//! GPU path for the genie: the snapshot is uploaded once as a texture and every frame only the 48-row strip
-//! mesh (98 vertices) is drawn with D3D11 into a composition swap chain shown by DirectComposition. Nothing
+//! GPU path for the genie: the snapshot is uploaded once as a texture and every frame only the 128-row strip
+//! mesh (258 vertices) is drawn with D3D11 into a composition swap chain shown by DirectComposition. Nothing
 //! is copied through the CPU per frame, so a full-screen window costs the same as a small one. Edges are
 //! anti-aliased by 4x MSAA, whose resolve gives premultiplied coverage directly (the mesh is opaque).
 //! The window has no redirection bitmap: DWM composes our swap chain straight from the GPU.
@@ -49,12 +49,18 @@ pub struct Look {
     pub sigma: f32,
     pub shadow: f32,
     pub drop: f32,
+    pub(crate) contact: crate::genie::Contact,
 }
 
 impl Look {
+    pub(crate) fn with_contact(mut self, icon: crate::genie::R, progress: f64) -> Self {
+        self.contact = crate::genie::Contact::new(icon, progress);
+        self
+    }
+
     /// square corners, no shadow
     pub fn flat(w: f64, h: f64) -> Look {
-        Look { w: w as f32, h: h as f32, margin: 0.0, radius: 0.0, sigma: 1.0, shadow: 0.0, drop: 0.0 }
+        Look { w: w as f32, h: h as f32, margin: 0.0, radius: 0.0, sigma: 1.0, shadow: 0.0, drop: 0.0, contact: Default::default() }
     }
 }
 
@@ -158,7 +164,7 @@ impl Gpu {
         let mut cbuf = None;
         dev.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: 48, Usage: D3D11_USAGE_DYNAMIC, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ByteWidth: 64, Usage: D3D11_USAGE_DYNAMIC, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, ..Default::default()
             },
             None, Some(&mut cbuf),
@@ -302,9 +308,11 @@ impl Gpu {
                 // The left Dock enumerates X right-to-left. UVs remain left-to-right.
                 let reverse=vertical && rows[0].2>rows[n].2;
                 self.ctx.Map(&self.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
-                *(m.pData as *mut [f32; 12]) = [
+                let [x, y, inverse, strength] = k.contact.constants(origin);
+                *(m.pData as *mut [f32; 16]) = [
                     self.size.0 as f32, self.size.1 as f32, alpha.clamp(0.0, 1.0), k.radius,
                     k.w, k.h, k.sigma.max(0.01), k.shadow, k.drop, 0.0, 0.0, 0.0,
+                    x, y, inverse, strength,
                 ];
                 self.ctx.Unmap(&self.cbuf, 0);
                 // uv past 0..1 over the margin
@@ -411,7 +419,7 @@ mod tests{
             let icon=R{x,y,w:40.,h:40.};
             for p in [0.,0.83,1.] {
                 let rows=shape_toward(win,icon,p,pour);
-                g.draw_many(&[(&img,&rows,look)],(0.,0.),1.,pour!=Pour::Down).unwrap();
+                g.draw_many(&[(&img,&rows,look.with_contact(icon,p))],(0.,0.),1.,pour!=Pour::Down).unwrap();
                 let pixels=unsafe{pixels(&g)};
                 if p==0. {
                     for (x,y,blue,green) in [(109,62,42,32),(219,62,223,32),(109,111,42,204),(219,111,223,204)]{
@@ -431,5 +439,48 @@ mod tests{
         }
         g.release_texture();g.release_buffers();
         assert!(g.tex.is_empty() && g.msaa.is_none());
+    }
+
+    #[test]
+    #[ignore="uses a hidden Direct3D 11 overlay and a synthetic checkerboard"]
+    fn hidden_d3d_contact_softens_only_the_live_target(){
+        let mut g=Gpu::new().unwrap();
+        let (w,h)=(320usize,200usize);
+        g.set_area(-340,10,w as u32,h as u32).unwrap();
+        assert!(!unsafe{IsWindowVisible(g.hwnd)}.as_bool());
+        let mut image=Pixmap::new(w as u32,h as u32).unwrap();
+        for (i,px) in image.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let tone=if (i%w+i/w)%2==0 {246} else {12};
+            *px=[tone,tone,tone,255];
+        }
+        let img=Arc::new(image);
+        let base=Look::flat(w as f64,h as f64);
+        let rows=[(-340.,-20.,10.),(-340.,-20.,210.)];
+        let mut render=|k| {
+            g.draw_many(&[(&img,&rows,k)],(-340.,10.),1.,false).unwrap();
+            unsafe{pixels(&g)}
+        };
+        let plain=render(base);
+        for (x,y) in [(80,86),(227,129)]{
+            let icon=R{x:x as f64-340.+0.5-20.,y:y as f64+10.+0.5-20.,w:40.,h:40.};
+            assert_eq!(render(base.with_contact(icon,0.)),plain);
+            let new=render(base.with_contact(icon,0.80));
+            let pos=y*w+x;
+            let center=new[pos];
+            let edge=new[pos+33];
+            assert!(plain[pos][0].abs_diff(plain[pos+1][0])>200);
+            assert!(center[3].abs_diff(153)<=2,"opacity {center:?}");
+            assert!(center[0].abs_diff(new[pos+1][0])<=3,"detail {center:?}");
+            assert!(edge[3]>center[3] && edge[3]<255);
+            let mut max_diff=0;
+            for (i,(a,b)) in new.iter().zip(&plain).enumerate(){
+                if (i%w).abs_diff(x).pow(2)+(i/w).abs_diff(y).pow(2)>59*59 {
+                    for channel in 0..4{max_diff=max_diff.max(a[channel].abs_diff(b[channel]));}
+                }
+                assert!(a[..3].iter().all(|v|*v<=a[3]));
+            }
+            println!("Icon at ({x},{y}), alpha {}/{} at centre/rim. Max change away from icon {max_diff}.",center[3],edge[3]);
+            assert!(max_diff<=1);
+        }
     }
 }

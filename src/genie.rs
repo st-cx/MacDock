@@ -18,6 +18,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod contact;
+pub(crate) use contact::Contact;
 use crate::genie_gpu::{Gpu, Look};
 use crate::gfx::Surface;
 use crate::{push, shell, Ev};
@@ -481,6 +483,7 @@ fn look_of(win: R) -> Look {
     Look {
         w: win.w as f32, h: win.h as f32, margin: (drop + 3.0 * sigma).ceil(),
         radius: if rounded_corners() { CORNER * s } else { 0.0 }, sigma, shadow: SHADOW_ALPHA, drop,
+        contact: Contact::default(),
     }
 }
 
@@ -2134,11 +2137,11 @@ impl Genie {
         if let (Some(g), Some(a)) = (self.gpu.as_mut(), self.gpu_area) {
             let t0 = Instant::now();
             let submitted = if set.len() == 1 {
-                let k = look_of(win);
+                let k = look_of(win).with_contact(icon, p);
                 let mesh = shape_toward(win.grow(k.margin as f64), icon, p, pour);
                 g.draw_many(&[(img, mesh.as_slice(), k)], (a.x,a.y), alpha as f32, pour != Pour::Down)
             } else {
-                let looks: Vec<Look> = set.iter().map(|&(_, w, _)| look_of(w)).collect();
+                let looks: Vec<Look> = set.iter().map(|&(_, w, p)| look_of(w).with_contact(icon, p)).collect();
                 let rows: Vec<_> =
                     set.iter().zip(&looks).map(|(&(_, w, p), k)| shape_toward(w.grow(k.margin as f64), icon, p, pour)).collect();
                 let meshes: Vec<(&Arc<Pixmap>, &[(f64, f64, f64)], Look)> =
@@ -2181,6 +2184,9 @@ impl Genie {
             raster(&mut bytes[start..], stride, area.x + x0 as f64, area.y + y0 as f64, bw as usize, bh as usize, &rows, img);
         } else if start<bytes.len() {
             raster_side(&mut bytes[start..],stride,area.x+x0 as f64,area.y+y0 as f64,bw as usize,bh as usize,&rows,img);
+        }
+        if let Some(region) = bytes.get_mut(start..) {
+            Contact::new(icon, p).apply(region, stride, (area.x + x0 as f64, area.y + y0 as f64), bw as usize, bh as usize);
         }
         let t1 = Instant::now();
         let a8 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -3529,9 +3535,10 @@ mod bench {
         let t0 = Instant::now();
         for f in 0..frames {
             let p = f as f64 / (frames - 1) as f64;
-            let rows = shape(win, icon, p);
+            let rows = shape_toward(win, icon, p, Pour::Down);
             let s = Instant::now();
             raster(&mut buf, w, area.x, area.y, w, h, &rows, &tex);
+            Contact::new(icon, p).apply(&mut buf, w, (area.x, area.y), w, h);
             worst = worst.max(s.elapsed().as_secs_f64() * 1000.0);
         }
         let avg = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;

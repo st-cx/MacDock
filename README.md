@@ -1,12 +1,12 @@
-English · [简体中文](README.zh-CN.md) · [Windows x64 portable ZIP](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip) · [Release notes](docs/release-v50.0.1.md)
+English · [简体中文](README.zh-CN.md) · [Windows x64 portable ZIP](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Windows-x64.zip) · [Release notes](docs/release-v50.0.2.md)
 
-# MacDock for Windows · v50.0.1
+# MacDock for Windows · v50.0.2
 
 A native Rust Dock for Windows. It stays visible alongside desktop apps and moves out of the way for full-screen video, presentations and games. Built with Win32, tiny-skia and Direct3D 11, with glass, hover magnification, media controls, multi-monitor layouts and desktop widgets.
 
 ![The real Dock renderer with demo apps and a synthetic backdrop](docs/preview/dock.png)
 
-**[Download Windows x64](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip.sha256) · [Quick start](docs/quick-start.en.txt) · [使用说明](docs/quick-start.zh-CN.txt) · [Test report in Chinese](docs/QA.zh-CN.md)
+**[Download Windows x64](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Windows-x64.zip.sha256) · [Quick start](docs/quick-start.en.txt) · [使用说明](docs/quick-start.zh-CN.txt) · [Test report in Chinese](docs/QA.zh-CN.md)
 
 Quit older versions, extract the entire ZIP into a new writable folder, keep `fonts` alongside `macdock.exe` and launch the executable as a regular user. By default MacDock hides the Windows taskbar while running. You can turn this off in **Menu Bar**. Choose **Quit Dock** in the top-left menu or right-click an empty area of the Dock to exit.
 
@@ -39,7 +39,9 @@ If the Windows switcher still appears over an elevated window, open Settings →
 
 On first use the app places the bundled Rust component in `%LOCALAPPDATA%\MacDock-StCX\Components`. MacDock compares the file with the bundled bytes before launch and accepts only the process it started. The component sends predefined switcher commands to the normal app. It does not log input or add a service, task or second logon entry. Settings shows its status. In `macdock.exe --switcher-status`, `assist_requested` indicates the preference and `assisted` shows the actual connection. Both executables are unsigned.
 
-Minimizing and restoring follows the live icon as it moves, scales or bounces. MacDock checks the previous window placement before restoring and avoids sending two restore requests for a single operation.
+The minimize animation tracks the live icon as it moves, scales or bounces. The moving window softens and fades locally as it reaches the icon, then regains detail along the same path when restored. MacDock checks the previous window placement before restoring and avoids sending two restore requests for a single operation.
+
+[Watch the 7-second comparison](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Genie.mp4) · [Zoom in on a single frame](docs/preview/genie.png). The renderer draws a sample window at normal speed and in quarter-speed replay.
 
 ![Launchpad and a sample folder](docs/preview/apps-en.png)
 
@@ -49,7 +51,7 @@ Launchpad refreshes installed apps in the background. Right-click to add to My A
 
 Click an empty patch of wallpaper to put the current group aside. Click again to bring it back. Pause at the middle of the left edge. Scroll and select a thumbnail to switch. Shift-click another group or drag its card out to the right to combine groups. Right-click a multi-window thumbnail to separate a window.
 
-[Download the interactive guide in Chinese](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Guide-zh-CN.html). Open it locally and choose **练习台前调度** to try grouping and restoring sample windows without moving your own.
+[Download the interactive guide in Chinese](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Guide-zh-CN.html). Open it locally and choose **练习台前调度** to try grouping and restoring sample windows without moving your own.
 
 Enable it in Desktop. Move the pointer to the middle of the left edge to reveal window groups. The optional sidebar gives way to overlapping windows. Landscape previews now use a continuous, public DWM thumbnail. They slide and scale without the private perspective transform. Inaccessible or stale windows fall back to title cards.
 

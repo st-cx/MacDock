@@ -1,4 +1,4 @@
-MacDock v50.0.1  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.0.2  ·  Windows x64  ·  st-cx/MacDock
 
 Start here
 
@@ -10,6 +10,7 @@ Start here
 
 Make it yours
 
+• When a window folds into the Dock, only the area near its icon softens. Click again to restore it.
 • Hold Ctrl and scroll over the Dock to resize. A plain scroll changes volume if enabled.
 • Appearance controls base size, pointer magnification, inset, position, glass and icon tiles. A long Dock automatically fits the available space. Right-click an app to customize its icon.
 • Dock stays visible for ordinary and maximized windows, and hides in full screen. Leave both auto-hide and edge reveal off for this behavior. You can turn off the right-side quick actions independently.

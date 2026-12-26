@@ -1123,100 +1123,8 @@ pub fn over_sparse(dst: &mut [u8], src: &[u8]) {
 }
 
 
-/// A box blur run three times each way (close to a gaussian of about `radius`). Outside the picture counts as
-/// transparent. The vertical passes walk whole rows with one sum per byte, so they read memory in order and
-/// vectorize; the sums are divided by a multiply. About 4x faster than one window per column (6 Dec 2026).
-pub fn blur(pm: &mut Pixmap, radius: f32) {
-    let r = ((radius / 2.0) * 0.9).round().max(1.0) as usize;
-    let (w, h) = (pm.width() as usize, pm.height() as usize);
-    let data = pm.data_mut();
-    let mut tmp = vec![0u8; data.len()];
-    for _ in 0..3 {
-        box_h(data, &mut tmp, w, h, r);
-        box_v(&tmp, data, w, h, r);
-    }
-}
-
-/// `a / div` as `(a * inv) >> 24`, exact for every sum of at most 255 * div when div < 256 (div^2 * 255 < 2^24).
-fn box_div(div: u32) -> Option<u32> {
-    (div < 256).then(|| (1u32 << 24).div_ceil(div))
-}
-
-fn box_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let div = (2 * r + 1) as u32;
-    let inv = box_div(div);
-    let q = |a: u32| match inv {
-        Some(k) => ((a * k) >> 24) as u8,
-        None => (a / div) as u8,
-    };
-    for (row, out) in src.chunks_exact(w * 4).zip(dst.chunks_exact_mut(w * 4)).take(h) {
-        let px = |i: usize| -> [u32; 4] { [row[i * 4] as u32, row[i * 4 + 1] as u32, row[i * 4 + 2] as u32, row[i * 4 + 3] as u32] };
-        let mut acc = [0u32; 4];
-        for i in 0..=r.min(w - 1) {
-            let p = px(i);
-            for c in 0..4 {
-                acc[c] += p[c];
-            }
-        }
-        for i in 0..w {
-            for c in 0..4 {
-                out[i * 4 + c] = q(acc[c]);
-            }
-            if i + r + 1 < w {
-                let p = px(i + r + 1);
-                for c in 0..4 {
-                    acc[c] += p[c];
-                }
-            }
-            if i >= r {
-                let p = px(i - r);
-                for c in 0..4 {
-                    acc[c] -= p[c];
-                }
-            }
-        }
-    }
-}
-
-fn box_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let stride = w * 4;
-    let div = (2 * r + 1) as u32;
-    let mut acc = vec![0u32; stride];
-    let add = |acc: &mut [u32], y: usize| {
-        for (a, &s) in acc.iter_mut().zip(&src[y * stride..][..stride]) {
-            *a += s as u32;
-        }
-    };
-    let sub = |acc: &mut [u32], y: usize| {
-        for (a, &s) in acc.iter_mut().zip(&src[y * stride..][..stride]) {
-            *a -= s as u32;
-        }
-    };
-    for y in 0..=r.min(h - 1) {
-        add(&mut acc, y);
-    }
-    for y in 0..h {
-        let out = &mut dst[y * stride..][..stride];
-        match box_div(div) {
-            Some(k) => {
-                for (o, &a) in out.iter_mut().zip(&acc) {
-                    *o = ((a * k) >> 24) as u8;
-                }
-            }
-            None => {
-                for (o, &a) in out.iter_mut().zip(&acc) {
-                    *o = (a / div) as u8;
-                }
-            }
-        }
-        if y + r + 1 < h {
-            add(&mut acc, y + r + 1);
-        }
-        if y >= r {
-            sub(&mut acc, y - r);
-        }
-    }
-}
+mod glass_blur;
+pub use glass_blur::blur;
 
 /// Halve a picture with a box filter while it is at least 2w px wide, so it ends between w and 2w (a last
 /// bicubic step after it does not skip pixels and shimmer).
@@ -1658,6 +1566,26 @@ mod tests {
             assert!(a.data() == b.data(), "{w}x{h} radius {radius}");
         }
     }
+
+    #[test]
+    fn streaming_matches_the_original_across_row_wraps_and_radius_cutover() {
+        let cases = [
+            (1, 33, 1), (4, 8, 3), (15, 44, 4), (65, 5, 9), (300, 261, 127),
+            (302, 300, 128), (303, 268, 129), (512, 601, 144), (108, 230, 12), (671, 73, 9),
+        ];
+        for (w, h, r) in cases {
+            let radius = r as f32 / 0.45;
+            let mut a = Pixmap::new(w, h).unwrap();
+            for (n, p) in a.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *p = [(n * 29) as u8, ((n + 11) >> 4) as u8, 255, 255];
+            }
+            let mut b = a.clone();
+            blur(&mut a, radius);
+            blur_reference(&mut b, radius);
+            assert!(a.data() == b.data(), "{w}x{h} radius {r}");
+        }
+    }
+
     #[test]
     fn solid_background_is_the_desktop_colour() {
         let c = unsafe { windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_BACKGROUND) };

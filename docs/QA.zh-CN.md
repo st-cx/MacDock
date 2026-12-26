@@ -1,8 +1,29 @@
-# MacDock v50.0.1 验证记录
+# MacDock v50.0.2 验证记录
 
-本次针对 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 的 Windows x64 分支。验证环境为 Windows 11 build 26100、Rust x64 MSVC。版本号、源码标签和应用内更新标识均为 v50.0.1。
+本次针对 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 的 Windows x64 分支。验证环境为 Windows 11 build 26100、Rust x64 MSVC。版本号、源码标签和应用内更新标识均为 v50.0.2。
 
 **已验证的范围**包括 Rust 单元测试、隔离桌面中的真实窗口、D3D11 渲染读回、便携包自检与更新回退。隔离测试只使用样例窗口。另在 Windows 11 上用普通权限的主程序和可选的管理员快捷键组件做了实际使用测试。不同 Windows 版本、硬件驱动、第三方快捷键工具及长时间日常使用仍有差异。
+
+## v50.0.2 的动画与内存验证
+
+[7 秒并排对比](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Genie.mp4)使用合成窗口和桌面。两边均由同一套 Direct3D 11 网格渲染，左边关闭图标附近的渐变，右边开启。先按正常速度收回和展开，再以四分之一速度放大观察收束位置。
+
+![收回时同一帧的局部对比](preview/genie.png)
+
+- 动画以本帧实际图标的中心为目标。前 20% 保持原图，局部效果逐渐增强，进度到 60% 时达到最大。作用半径是图标短边的 1.45 倍，限制在 26 至 144 个物理像素。时间反向时按同一进度计算，图标本身不参与虚化。
+- 隐藏的 Direct3D 11 交换链分别在两个目标处读回像素。实心测试纹理的中心与外围采样点的透明通道分别为 153 和 197，范围外最大差值为 0。三种方向、360 次图标定位的结果见下文。CPU 回退使用预乘颜色和五行局部缓冲，测试覆盖负坐标、边界、重复反向和无效尺寸。
+- CPU 回退绘制基准独立运行 5 轮，每轮 60 帧，平均耗时的中位数为 0.64 毫秒，所有轮次中最慢的一帧耗时 6.04 毫秒。该测量不含窗口抓图、系统合成、刷新等待或驱动调度。
+- 另用同一输入分别调用 [v50.0.1 的横向和纵向模糊](https://github.com/st-cx/MacDock/blob/v50.0.1/src/gfx.rs) 和[当前实现](../src/gfx/glass_blur.rs)。按原顺序执行三遍。960 组小尺寸及 8 组面板尺寸逐字节一致，包括半径超过边长的情况。下表列出其中 5 组。每组交换执行顺序，预热两次，对三轮各自的中位数再取中位数。缓冲字节数按像素行和列累加器计算，不含输入画面和分配器的额外开销。
+
+| 尺寸，半径 | 每轮次数 | 临时缓冲 v50.0.1 → v50.0.2 | 单次耗时 v50.0.1 → v50.0.2 |
+|---|---:|---:|---:|
+| 1370 × 180，3 | 21 | 1,008,320 → 60,280 字节 | 3.866 → 2.250 毫秒 |
+| 1850 × 255，17 | 19 | 1,916,600 → 288,600 字节 | 7.817 → 4.551 毫秒 |
+| 1920 × 1080，14 | 11 | 8,325,120 → 253,440 字节 | 32.552 → 18.583 毫秒 |
+| 2560 × 1440，17 | 9 | 14,786,560 → 399,360 字节 | 57.802 → 34.515 毫秒 |
+| 3840 × 2160，22 | 5 | 33,239,040 → 752,640 字节 | 135.793 → 84.245 毫秒 |
+
+这些数字只描述玻璃和阴影的模糊步骤。运行时总内存还受可见窗口数、图像预览、图形设备和共享库等影响。启用管理员窗口兼容时，还需计入独立快捷键进程。
 
 ## v50.0.1 的回归测试
 
@@ -65,8 +86,8 @@
 
 ## 发布包检查
 
-- 常规测试通过 325 项（主程序 320 项，快捷键组件 5 项），0 项失败。另有 96 项按需运行的测试，覆盖真实桌面、网络、外设和特定用户环境。未批量执行会改变桌面、读取私人信息或依赖未连接设备的测试。
-- 从按需测试中选择 13 项单独运行，全部通过。12 项覆盖隔离桌面中的窗口、渲染、预览和快捷键连接，另 1 项用最终 ZIP 测试安装前检查和失败回滚。其余 83 项未计入本轮通过数。
+- 常规测试通过 332 项（主程序 327 项，快捷键组件 5 项），0 项失败。另有 97 项按需运行的测试，覆盖真实桌面、网络、外设和特定用户环境。未批量执行会改变桌面、读取私人信息或依赖未连接设备的测试。
+- 从按需测试中选择 15 项单独运行，全部通过。13 项覆盖隔离桌面的窗口、渲染、预览和快捷键连接，1 项为 CPU 动画基准，1 项用最终 ZIP 测试安装前检查和失败回滚。其余 82 项未计入本轮通过数。
 - 离线指南在 320 至 1600 像素之间的 10 种宽度下检查了排版，实测壁纸收起、侧栏、切换和分组。日志示例仅返回允许的字段。用正确的 ZIP、修改单个字节的 ZIP 和截断包分别验证了校验结果。浏览器测试期间没有产生网络请求。
 - `cargo clippy --all-targets --locked` 完成，无错误。仍有代码风格建议，包括固定长度切片遍历、字段初始化和参数数量。
 - 静态链接的 Windows x64 便携包只有白名单指定的 12 个文件。实际解压后的 `--self-test` 通过，四个字体、图标字符和玻璃均正常。导入表未发现额外 VC 运行库依赖。
@@ -83,13 +104,13 @@ cargo test --locked -- --include-ignored --test-threads=1 fly_settings::tests:: 
 $env:MACDOCK_STAGE_CYCLES = '64'
 cargo test --release --locked stage_edge_regression -- --ignored --nocapture --test-threads=1
 cargo test --release --locked render_regression:: -- --ignored --nocapture --test-threads=1
-cargo test --release --locked hidden_d3d_mesh_is_upright -- --ignored --nocapture
+cargo test --release --locked hidden_d3d_ -- --ignored --nocapture --test-threads=1
 $env:MACDOCK_TEST_CHROME = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
 cargo test --locked desktop_tests:: -- --ignored --nocapture --test-threads=1
 
 cargo test --release --locked busy_painter_does_not_block_shortcut_health -- --ignored --nocapture
 cargo test --release --locked nine_window_preview_buffers -- --ignored --nocapture
 cargo test --release --locked genie_bench -- --ignored --nocapture --test-threads=1
-$env:MACDOCK_TEST_PACKAGE = (Resolve-Path '.\dist\MacDock-V50.0.0-Windows-x64.zip').Path
+$env:MACDOCK_TEST_PACKAGE = (Resolve-Path '.\dist\MacDock-V50.0.2-Windows-x64.zip').Path
 cargo test --locked packaged_executable_passes_preflight_and_rollback -- --ignored
 ```

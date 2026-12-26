@@ -1,12 +1,12 @@
-[English](README.md) · 简体中文 · [Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip) · [发布说明](docs/release-v50.0.1.md)
+[English](README.md) · 简体中文 · [Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Windows-x64.zip) · [发布说明](docs/release-v50.0.2.md)
 
-# MacDock for Windows · v50.0.1
+# MacDock for Windows · v50.0.2
 
 让程序坞在桌面上随时可用，在电影、演示和游戏全屏时让出空间。使用 Rust、Win32、tiny-skia 与 Direct3D 11，保留玻璃、图标放大、音乐控制、雨雪、小组件与多屏布局。
 
 ![窗口悬停时的 Dock、音乐控制和可隐藏的快捷按钮](docs/preview/dock.png)
 
-**[下载 Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip)**　[SHA-256 校验文件](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip.sha256)　[快速上手](docs/quick-start.zh-CN.txt)　[验证记录和已知限制](docs/QA.zh-CN.md)
+**[下载 Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Windows-x64.zip)**　[SHA-256 校验文件](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Windows-x64.zip.sha256)　[快速上手](docs/quick-start.zh-CN.txt)　[验证记录和已知限制](docs/QA.zh-CN.md)
 
 先退出旧版，完整解压 ZIP，保留 `fonts` 文件夹，再双击 `macdock.exe`。请使用普通用户权限。首次启动默认会隐藏 Windows 任务栏，想保留它可到「设置 → 菜单栏」关闭「隐藏 Windows 任务栏」。左上角菜单和程序坞空隙的右键菜单都能退出。
 
@@ -30,6 +30,10 @@
 
 ## 窗口切换与动画
 
+收回窗口时，只有靠近图标的区域逐渐变柔、变淡。渐变跟着图标移动，支持底部、左侧和右侧 Dock。点按还原或中途反向点击，清晰度随动画恢复。无需另外打开开关。
+
+[观看 7 秒对比](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Genie.mp4) · [放大图](docs/preview/genie.png)　示例窗口使用实际渲染代码，含正常速度与四分之一速回放。
+
 ![带独立关闭按钮的窗口切换器](docs/preview/switcher.png)
 
 按住 Alt 并点按 Tab，Shift+Tab 反向选择。松开 Alt 确认，Esc 取消。面板出现后，点 ×、中键、Delete、W 或 F4 可请求关闭一个窗口，应用仍能提示保存未完成的工作。分组时操作最前面的窗口。Q 可确认关闭整组。「通用」可以改成每窗口一项、仅当前屏幕，或关闭 Mac 风格的 Alt+Tab。
@@ -52,9 +56,9 @@
 
 单击窗口外露出的空白壁纸收起当前组，再点一次恢复。请避开图标和小组件。把鼠标移到屏幕最左边缘中段，稍等片刻，滚轮浏览并单击缩略图切换。按住 Shift 点击另一组，或将缩略图向右拖出侧栏，可与当前组合并。右键点多窗口组的缩略图可拆出一个窗口。
 
-[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Guide-zh-CN.html)，在浏览器里打开后选择「练习台前调度」。可以直接在示例桌面上练习收起、恢复和分组，不影响正在使用的窗口。
+[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Guide-zh-CN.html)，在浏览器里打开后选择「练习台前调度」。可以直接在示例桌面上练习收起、恢复和分组，不影响正在使用的窗口。
 
-[![点击示意图下载交互练习，图中右侧的白点是窗口外可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Guide-zh-CN.html)
+[![点击示意图下载交互练习，图中右侧的白点是窗口外可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Guide-zh-CN.html)
 
 ![台前调度兼容模式与磨砂设置](docs/preview/stage.png)
 
