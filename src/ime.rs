@@ -1,6 +1,8 @@
 //! Match the system composition UI to our painted text caret.
 //! No text or candidate contents leave the focused flyout.
 use std::cell::{Cell, RefCell};
+
+pub(crate) mod inline;
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT, WPARAM},
     Graphics::Gdi::HBITMAP,

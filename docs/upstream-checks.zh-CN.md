@@ -1,6 +1,32 @@
 # MacDock 上游分支复测记录
 
-基线为 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/commit/4b445d2b7874570b6efb25913cc87c865deb9e97)。以下分支各自在这份基线上构建，不需要先合并其他分支。环境为 Windows 11 x64 build 26100，使用 Rust MSVC 工具链和上游锁定的依赖。下方记录的是分支补丁的测试，与包含更多功能的 [v50.1.0 验证记录](QA.zh-CN.md) 分开。
+## 独立提交与组合测试
+
+单项提交均来自独立分支，保留上游仓库地址、版本和更新流程。下表链接对应受测的提交，审阅、合并与工单状态请以原仓库为准。
+
+| 上游 PR | 该分支覆盖的范围 | 受测提交 |
+|---|---|---|
+| [#12](https://github.com/Yuniuy/MacDock/pull/12) | 输入法组合框、候选位置和光标 | [`08640ea0`](https://github.com/st-cx/MacDock/commit/08640ea0271b71e248acddd974349b2ef0b9a40d) |
+| [#13](https://github.com/Yuniuy/MacDock/pull/13) | 托盘先有回调、后有图像的入口和旧回调清理 | [`f4c091e0`](https://github.com/st-cx/MacDock/commit/f4c091e05da2790c950878871a1b84351ac023c3) |
+| [#14](https://github.com/Yuniuy/MacDock/pull/14) | 工作线程上 WIC 解码前初始化 COM | [`bc6ac47f`](https://github.com/st-cx/MacDock/commit/bc6ac47f6e25b014c26abf4991036ed6de44708b) |
+| [#15](https://github.com/Yuniuy/MacDock/pull/15) | 在编辑页打开内置便签 | [`64e1b5a8`](https://github.com/st-cx/MacDock/commit/64e1b5a8a81577f441d26d6a5b30060fbbbf88e3) |
+| [#16](https://github.com/Yuniuy/MacDock/pull/16) | 小组件与图库统一磨砂背景 | [`18aaf4e6`](https://github.com/st-cx/MacDock/commit/18aaf4e62439e312545ceb3d2e784502ee9c3cef) |
+| [#17](https://github.com/Yuniuy/MacDock/pull/17) | 台前调度左边缘预览失效时的兼容回退 | [`7103503f`](https://github.com/st-cx/MacDock/commit/7103503fcde0b8f7a437538b52f68552f38cd30f) |
+| [#24](https://github.com/Yuniuy/MacDock/pull/24) | 匹配正在运行的 Chrome 资料目录与快捷方式 | [`3ffa53d6`](https://github.com/st-cx/MacDock/commit/3ffa53d694bd7d782020661452e65b3440a0752a) |
+| [#25](https://github.com/Yuniuy/MacDock/pull/25) | 未读通知变化后重新提醒 | [`83011a0d`](https://github.com/st-cx/MacDock/commit/83011a0d67aabace8de92d6917197b31681817a1) |
+| [#27](https://github.com/Yuniuy/MacDock/pull/27) | 菜单栏 Windows 标志居中 | [`d66310dc`](https://github.com/st-cx/MacDock/commit/d66310dcd36d3ecc132cc895e9850cd39c8878f7) |
+| [#28](https://github.com/Yuniuy/MacDock/pull/28) | 单独隐藏程序坞左侧音乐控制 | [`35c644bc`](https://github.com/st-cx/MacDock/commit/35c644bc1522f67b3c0e7ad94e39fdb9bba34123) |
+| [#30](https://github.com/Yuniuy/MacDock/pull/30) | 保留通知区图标原始尺寸与角标 | [`b95b198a`](https://github.com/st-cx/MacDock/commit/b95b198a8cfc5fb1870c4b8c219e6ee5a4408630) |
+
+组合测试使用 [v49.8 的源码](https://github.com/Yuniuy/MacDock/commit/eba48d379a95b2007ab6ea69948ee22e8eabe61c)。逐个合并上表的提交再运行常规测试，331 项通过、107 项默认按需运行。另有 1 项原版 PowerShell 更新助手用例在本机失败，本次过滤了这一项。加入 WIC 修复后，组合分支包含 PNG 往返测试。
+
+- #17 和 #28 都在 `src/fly_settings.rs` 新增一个设置。两项一起应用时保留两边的枚举、开关和分发逻辑。在这个基线上，合并后的 `ALL` 数组为 66 项，各页开关数量为 `[13, 9, 4, 6, 0, 5]`。其他版本应按实际控件重新核对。
+- #13 和 #30 都处理托盘注册。#13 后续提交移除了依赖旧图标句柄的判断，重新登记时清空旧图与回调。#30 负责原始尺寸。两项组合后仍覆盖无图像的占位与角标刷新。
+- Steam 和 Wallpaper Engine 的延迟登记、同一主进程去重与程序坞混合排序留在本分支。#30 只包含图标清晰度修复。
+
+## 首批三个补丁的基线
+
+首批测试使用 [v49.7.1](https://github.com/Yuniuy/MacDock/commit/4b445d2b7874570b6efb25913cc87c865deb9e97)。下方保留当时的基线、修复前后对照和测试范围。#13 首次提交后的补充改动见上表。测试环境为 Windows 11 x64 build 26100 和 Rust MSVC。完整功能分支的测试见 [v50.2.0 验证记录](QA.zh-CN.md)。
 
 ## Launchpad
 

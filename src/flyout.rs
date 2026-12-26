@@ -70,6 +70,12 @@ pub(crate) fn finish_exit(next:Option<crate::menubar::Extra>)->f32 {
     resume
 }
 
+pub(crate) fn fading() -> bool { EXIT.get().is_some() }
+
+pub(crate) fn fade_frame() {
+    if let Some(e) = EXIT.get() { fade_tick(e.hwnd); }
+}
+
 fn fade_tick(h:HWND) {
     let Some(e)=EXIT.get().filter(|e|e.hwnd==h) else {return};
     let opacity=remaining(e);
@@ -195,8 +201,10 @@ pub enum FlyEv {
     /// horizontal wheel: a sideways two-finger swipe on a touchpad (positive = towards the right)
     HWheel(i32),
     Char(char),
+    Composition(Option<String>),
     Key(u32),
     Deactivated,
+    MenuOutside,
     TrayCheck,
     Tick,
     Data,
@@ -267,10 +275,17 @@ fn scaled(img: &Pixmap, app: Option<&std::sync::Arc<Pixmap>>, dw: u32, dh: u32) 
         m.borrow().get(&key).filter(|entry|entry.matches(img,app)).map(|entry|entry.scaled.clone())
     });
     if hit.is_some() {return hit;}
-    let mut small = Pixmap::new(dw, dh)?;
-    let tf = Transform::from_scale(dw as f32 / img.width() as f32, dh as f32 / img.height() as f32);
-    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
-    small.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
+    let small = if app.is_none() && (img.width() > dw.saturating_mul(3)/2 || img.height() > dh.saturating_mul(3)/2)
+        && img.width() >= dw && img.height() >= dh
+    {
+        gfx::resize_area(img, dw, dh)?
+    } else {
+        let mut small = Pixmap::new(dw, dh)?;
+        let tf = Transform::from_scale(dw as f32 / img.width() as f32, dh as f32 / img.height() as f32);
+        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+        small.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
+        small
+    };
     let small = std::rc::Rc::new(small);
     let bytes = small.data().len() + if app.is_some() {0} else {img.data().len()};
     if bytes <= 512*1024 {
@@ -330,7 +345,7 @@ fn catalog_scaling_cache_does_not_keep_apps_alive() {
 /// Drawing context, in DIPs relative to the panel's content box.
 pub struct Ui<'a> {
     ime: Option<crate::ime::Caret>,
-    pm: &'a mut Pixmap,
+    pm: tiny_skia::PixmapMut<'a>,
     s: f32,
     ox: f32,
     oy: f32,
@@ -359,11 +374,42 @@ impl Ui<'_> {
         self.ime=crate::ime::Caret::at(self.ox+x,self.oy+y,h,self.s);
     }
 
+    /// Show the uncommitted syllables directly in the search field. Keep
+    /// composition out of the query and use a single draw for multi-char commits.
+    pub fn composing_search(&mut self, query: &str, x: f32, mid: f32, width: f32,
+                            size: f32, ink: (u8,u8,u8,u8)) -> bool {
+        let Some(part) = crate::ime::inline::pending() else { return false };
+        let width = width.max(1.);
+        // Find a suffix that keeps the input caret on-screen, including when
+        // the query and the current composition together exceed the field.
+        let mut text = String::with_capacity(query.len() + part.text.len());
+        text.push_str(query);
+        text.push_str(&part.text);
+        let cursor = query.len() + part.cursor;
+        let mut start = 0;
+        if self.smooth_label_width(&text[..cursor], size) > width - 2. {
+            let offsets: Vec<usize> = text[..cursor].char_indices().map(|(i,_)| i).collect();
+            let index = offsets.partition_point(|&i| self.smooth_label_width(&text[i..cursor],size) > width-2.);
+            start = offsets.get(index).copied().unwrap_or(cursor);
+        }
+        let prefix = self.smooth_label_width(&text[start..query.len().max(start)],size);
+        let dx = self.smooth_label_width(&text[start..cursor],size).min(width);
+        let end = self.smooth_label_mid(x, mid, &text[start..], size, ink, Some(width)).min(width);
+        let accent = (78, 166, 255, 255);
+        if end > prefix {
+            self.fill(x+prefix,mid+size*0.57,end-prefix,1.,0.5,accent);
+        }
+        let h = size+1.;
+        self.fill(x+dx+0.5,mid-h/2.,1.5,h,0.,accent);
+        self.search_caret(x+dx+0.5,mid-h/2.,h);
+        true
+    }
+
     /// Use the same type and colour pipeline for non-layered native controls.
     pub(crate) fn canvas(pm:&mut Pixmap,s:f32,draw:impl FnOnce(&mut Ui)) {
         let w=pm.width() as f32/s;
         let mut spots=Vec::new();
-        let mut ui=Ui{ ime: None,pm,s,ox:0.,oy:0.,mouse:None,pressed:None,spots:&mut spots,w,fs:s,still:true};
+        let mut ui=Ui{ ime: None,pm:pm.as_mut(),s,ox:0.,oy:0.,mouse:None,pressed:None,spots:&mut spots,w,fs:s,still:true};
         draw(&mut ui);
     }
 
@@ -371,7 +417,7 @@ impl Ui<'_> {
     pub fn light(&mut self, rect:(f32,f32,f32,f32), r:f32, center:(f32,f32),
                  radius:f32, color:(u8,u8,u8,u8), rim:u8) {
         let tf=self.tf();
-        gfx::glass_light(&mut self.pm.as_mut(),tf,rect,r,center,radius,color,rim);
+        gfx::glass_light(&mut self.pm,tf,rect,r,center,radius,color,rim);
     }
 
     fn panel_light(&mut self,px:f32,py:f32,h:f32) {
@@ -432,7 +478,7 @@ impl Ui<'_> {
         let inside = |p: &(f32, f32)| p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h;
         {
             let mut ui = Ui { ime: None,
-                pm: &mut pm, s, ox: self.ox - dx0 / s, oy: self.oy - dy0 / s, mouse: self.mouse.filter(inside),
+                pm: pm.as_mut(), s, ox: self.ox - dx0 / s, oy: self.oy - dy0 / s, mouse: self.mouse.filter(inside),
                 pressed: self.pressed, spots: &mut *self.spots, w: self.w, fs: self.fs, still: self.still,
             };
             f(&mut ui);
@@ -658,9 +704,13 @@ impl Ui<'_> {
     fn image_inner(&mut self,img:&Pixmap,app:Option<&std::sync::Arc<Pixmap>>,x:f32,y:f32,w:f32,h:f32) {
         let (dw, dh) = ((w * self.s).round() as u32, (h * self.s).round() as u32);
         if self.still && dw > 0 && dh > 0 && dw <= 512 && dh <= 512 {
+            let px = ((self.ox + x) * self.s).round() as i32;
+            let py = ((self.oy + y) * self.s).round() as i32;
+            if (img.width(), img.height()) == (dw, dh) {
+                self.pm.draw_pixmap(px, py, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                return;
+            }
             if let Some(small) = scaled(img, app, dw, dh) {
-                let px = ((self.ox + x) * self.s).round() as i32;
-                let py = ((self.oy + y) * self.s).round() as i32;
                 self.pm.draw_pixmap(px, py, (*small).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
                 return;
             }
@@ -714,7 +764,7 @@ impl Ui<'_> {
     /// Wi-Fi bars as a dot and two arcs, dimmed past `bars`.
     pub fn battery(&mut self, x: f32, y: f32, w: f32, h: f32, pct: u8, plugged: bool, charging: bool) {
         let s = self.s;
-        crate::menubar::draw_battery(self.pm, (self.ox + x) * s, (self.oy + y) * s, w * s, h * s, pct, plugged, charging);
+        crate::menubar::draw_battery(&mut self.pm, (self.ox + x) * s, (self.oy + y) * s, w * s, h * s, pct, plugged, charging);
     }
 
     /// Height of one text line at this size.
@@ -763,7 +813,7 @@ impl Ui<'_> {
 
     pub fn wifi(&mut self, x: f32, y: f32, w: f32, h: f32, bars: u8, off: bool) {
         let s = self.s;
-        crate::menubar::draw_wifi(self.pm, (self.ox + x) * s, (self.oy + y) * s, w * s, h * s, bars, off);
+        crate::menubar::draw_wifi(&mut self.pm, (self.ox + x) * s, (self.oy + y) * s, w * s, h * s, bars, off);
     }
 }
 
@@ -819,6 +869,7 @@ pub trait Content {
     fn tick(&mut self) {}
     /// A worker posted WM_FLY_DATA: pick up its results.
     fn data(&mut self) {}
+    fn apps_changed(&mut self) {}
     /// Screen rects of spots, for apps that anchor their popups to a tray icon.
     fn placed(&mut self, _spots: &[Spot], _origin: (i32, i32), _dpi: f32) {}
     fn closing(&mut self) {}
@@ -862,6 +913,12 @@ pub trait Content {
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     crate::ime::event(h,msg,wp,lp.0);
+    if msg == WM_IME_SETCONTEXT {
+        return DefWindowProcW(h, msg, wp, LPARAM(crate::ime::inline::context_flags(h, lp.0)));
+    }
+    if crate::ime::inline::handle(h, msg, lp.0) {
+        return LRESULT(0);
+    }
     let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
         WM_MOUSEMOVE => push(Ev::Fly(h.0 as isize, FlyEv::Move(x, y))),
@@ -900,6 +957,33 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         _ => {}
     }
     DefWindowProcW(h, msg, wp, lp)
+}
+
+/// Fade only the outermost shadow margin. A cropped Gaussian can otherwise
+/// leave a rectangular fringe around the transparent Settings window.
+fn feather_window_shadow(pm: &mut Pixmap, scale: f32) {
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    let band = ((5. * scale).ceil() as usize).min(w / 2).min(h / 2);
+    if band == 0 { return; }
+    let pixels = pm.data_mut();
+    for i in 0..band {
+        let t = i as f32 / band as f32;
+        let alpha = (255. * t * t * (3. - 2. * t)).round() as u32;
+        let mut fade = |x: usize, y: usize| {
+            let start = (y*w + x)*4;
+            for channel in &mut pixels[start..start+4] {
+                *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        };
+        for x in i..w-i {
+            fade(x, i);
+            fade(x, h-i-1);
+        }
+        for y in i+1..h-i-1 {
+            fade(i, y);
+            fade(w-i-1, y);
+        }
+    }
 }
 
 fn create_window(window: bool) -> HWND {
@@ -1001,8 +1085,6 @@ pub struct Flyout {
     press: Option<u32>,
     spots: Vec<Spot>,
     surface: Option<Surface>,
-    /// the Launchpad's frame: the backdrop with the content drawn straight over it
-    stage_pm: Option<Pixmap>,
     // Reuse the unscaled foreground only during the 170ms reveal.
     opening_layer: Option<Pixmap>,
     /// the glass window's body (shadow, lens of the screen behind it, tint), built once when it opens
@@ -1081,10 +1163,13 @@ impl Flyout {
         let origin=(!kind.centred() && !prior.0.is_null()).then(||(prior,crate::shell::window_pid(prior)));
         let resume_ms=finish_exit(Some(kind));
         let hwnd = create_window(window);
+        if matches!(kind, crate::menubar::Extra::Launchpad | crate::menubar::Extra::Spotlight) {
+            crate::ime::inline::enable(hwnd);
+        }
         let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
             hwnd, kind, content, notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
-            press: None, spots: Vec::new(), surface: None, stage_pm: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, window, moved: None,
+            press: None, spots: Vec::new(), surface: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, window, moved: None,
             full: false, view: (dpi as f32, 0.0, 0.0), stage: false, resume_ms, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
             scroll: 0.0, overflow: 0.0,
         };
@@ -1106,6 +1191,12 @@ impl Flyout {
     }
 
     pub fn close(&mut self) {
+        crate::ime::inline::disable(self.hwnd);
+        if self.stage {
+            // The window already owns its final pixels. Keep only the small
+            // blurred seed between openings, not a monitor-sized wallpaper.
+            if let Ok(mut cache) = BACKDROP.try_lock() { cache.take(); }
+        }
         unsafe { let _ = KillTimer(self.hwnd, TIMER_TRAY_MENU); }
         self.content.closing();
         PANEL_CLOSED.with(|t|t.set(Some(std::time::Instant::now())));
@@ -1123,7 +1214,7 @@ impl Flyout {
             SetWindowLongW(self.hwnd,GWL_EXSTYLE,ex|WS_EX_TRANSPARENT.0 as i32);
             let opacity=gfx::reveal(self.born.elapsed().as_secs_f32()*1000./PANEL_IN_MS);
             EXIT.set(Some(Exit{hwnd:self.hwnd,kind:self.kind,began:std::time::Instant::now(),opacity}));
-            if SetTimer(self.hwnd,TIMER_EXIT,10,None)==0 {finish_exit(None);}
+            if SetTimer(self.hwnd,TIMER_EXIT,50,None)==0 {finish_exit(None);}
         }
     }
 
@@ -1264,16 +1355,31 @@ impl Flyout {
             FlyEv::Wheel(d) => self.content.wheel(d),
             FlyEv::HWheel(d) => self.content.hwheel(d),
             FlyEv::Char(c) => cmd = self.content.char(c),
+            FlyEv::Composition(result) => {
+                if let Some(text) = result {
+                    for c in text.chars().filter(|c| !c.is_control()) {
+                        cmd = self.content.char(c);
+                        if !matches!(cmd, Cmd::None) { break; }
+                    }
+                }
+            }
             FlyEv::Key(0x1B) if self.full => self.set_full(false),
             FlyEv::Key(0x1B) => {
                 cmd=self.content.escape();
                 if matches!(cmd,Cmd::Close) {self.restore_focus();}
             }
             FlyEv::Key(vk) => cmd = self.content.key(vk),
+            FlyEv::MenuOutside => return Some(Cmd::Close),
             FlyEv::Deactivated => {
                 // A native file picker runs a nested message loop. Its stale
                 // deactivation arrives here after focus has already returned.
-                if !self.stay_open && self.tray_menu.is_none() && unsafe {GetForegroundWindow()}!=self.hwnd {
+                let fg = unsafe { GetForegroundWindow() };
+                // The owner receives WA_INACTIVE when the context menu opens.
+                // That queued event is stale once focus returns to the panel.
+                if self.kind == crate::menubar::Extra::Launchpad && (fg == self.hwnd || fg.0.is_null()) {
+                    return None;
+                }
+                if !self.stay_open && self.tray_menu.is_none() && fg != self.hwnd {
                     cmd = Cmd::Close;
                 }
             }
@@ -1313,6 +1419,13 @@ impl Flyout {
         None
     }
 
+    pub fn apps_changed(&mut self) {
+        self.content.apps_changed();
+        self.hot = None;
+        self.press = None;
+        self.render();
+    }
+
     pub fn render(&mut self) {
         // A minimized window panel is not drawn: UpdateLayeredWindow with a position puts it back on screen while
         // Windows still has it minimized, a picture that takes no clicks (Settings "froze" after the yellow
@@ -1349,10 +1462,10 @@ impl Flyout {
         self.anim_timer
     }
 
-    /// One animation frame, from the main loop (called once per refresh). At most every 10 ms: every refresh at
-    /// 60 Hz, every other one at 144-165 Hz, still in step with the screen but half the drawing.
+    /// Stage frames already run on the compositor clock. A 10 ms gate on
+    /// that clock discarded every other frame on 120–165 Hz monitors.
     pub fn anim_tick(&mut self) {
-        if self.last_anim.elapsed() < std::time::Duration::from_millis(10) {
+        if !self.stage && self.last_anim.elapsed() < std::time::Duration::from_millis(10) {
             return;
         }
         self.last_anim = std::time::Instant::now();
@@ -1380,30 +1493,61 @@ impl Flyout {
         let s = self.dpi;
         let t = if motion() && self.content.motion() { (self.born.elapsed().as_secs_f32() * 1000.0 / STAGE_IN_MS).min(1.0) } else { 1.0 };
         let e = crate::gfx::reveal(t);
+        if sw <= 0 || sh <= 0 { return; }
         let back = stage_backdrop(pw, ph);
-        if self.stage_pm.as_ref().is_none_or(|p| p.width() != pw || p.height() != ph) {
-            self.stage_pm = Pixmap::new(pw, ph);
+        // Draw directly into the layered DIB. Holding a separate full-size
+        // Pixmap cost a second memory pass and 4*w*h bytes per opening.
+        if self.surface.as_ref().is_none_or(|sf| sf.w != pw || sf.h != ph) {
+            self.surface = Surface::new(pw, ph);
         }
-        let Some(frame) = self.stage_pm.as_mut() else { return };
-        frame.data_mut().copy_from_slice(back.data());
+        let Some(sf) = self.surface.as_mut() else { return };
+        sf.bytes().copy_from_slice(back.data());
         // the icons settle from slightly larger, as on macOS: scale about the screen's centre
         let z = 1.0 + 0.08 * (1.0 - e);
         let (ox, oy) = (sw as f32 / 2.0 * (1.0 - z) / (s * z), sh as f32 / 2.0 * (1.0 - z) / (s * z));
         let mut spots = Vec::new();
         let caret;
         {
-            let mut ui = Ui { ime: None, pm: frame, s: s * z, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: sw as f32 / s, fs: s, still: e >= 1.0 };
+            let mut ui = Ui { ime: None, pm: sf.pixmap(), s: s * z, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: sw as f32 / s, fs: s, still: e >= 1.0 };
             self.content.draw(&mut ui);
             caret=ui.ime;
         }
         self.spots = spots;
-        self.view = (s, 0.0, 0.0);
+        self.view = (s * z, ox, oy);
         self.pos = (0, 0);
+
+        sf.present_alpha(self.hwnd, 0, 0, (e * 255.0).round().clamp(1.0, 255.0) as u8);
+        crate::ime::place(self.hwnd,caret);
+    }
+    #[cfg(test)]
+    fn bench_copy(&mut self, sw: i32, sh: i32, backbuffer:&mut Pixmap) {
+        let (pw, ph) = (sw as u32, sh as u32);
+        let s = self.dpi;
+        let t = if motion() && self.content.motion() { (self.born.elapsed().as_secs_f32() * 1000.0 / STAGE_IN_MS).min(1.0) } else { 1.0 };
+        let e = crate::gfx::reveal(t);
+        if sw <= 0 || sh <= 0 { return; }
+        let back = stage_backdrop(pw, ph);
+        // Previous two-buffer path, used only as a byte-for-byte reference.
         if self.surface.as_ref().is_none_or(|sf| sf.w != pw || sf.h != ph) {
             self.surface = Surface::new(pw, ph);
         }
         let Some(sf) = self.surface.as_mut() else { return };
-        sf.bytes().copy_from_slice(frame.data());
+        backbuffer.data_mut().copy_from_slice(back.data());
+        // the icons settle from slightly larger, as on macOS: scale about the screen's centre
+        let z = 1.0 + 0.08 * (1.0 - e);
+        let (ox, oy) = (sw as f32 / 2.0 * (1.0 - z) / (s * z), sh as f32 / 2.0 * (1.0 - z) / (s * z));
+        let mut spots = Vec::new();
+        let caret;
+        {
+            let mut ui = Ui { ime: None, pm: backbuffer.as_mut(), s: s * z, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: sw as f32 / s, fs: s, still: e >= 1.0 };
+            self.content.draw(&mut ui);
+            caret=ui.ime;
+        }
+        self.spots = spots;
+        self.view = (s * z, ox, oy);
+        self.pos = (0, 0);
+
+        sf.bytes().copy_from_slice(backbuffer.data());
         sf.present_alpha(self.hwnd, 0, 0, (e * 255.0).round().clamp(1.0, 255.0) as u8);
         crate::ime::place(self.hwnd,caret);
     }
@@ -1429,6 +1573,23 @@ impl Flyout {
             p.fill(Color::from_rgba8(0x30, 0x30, 0x34, 0xFF));
             Some(p)
         })
+    }
+
+    fn frost_sample(bg: Pixmap, radius: f32) -> Option<Pixmap> {
+        let (w, h) = (bg.width(), bg.height());
+        let mut small = gfx::resize_area(&bg, w.div_ceil(4), h.div_ceil(4))?;
+        drop(bg);
+        gfx::blur(&mut small, radius / 4.);
+        Some(small)
+    }
+
+    fn frost_backing(bg: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
+        let mut pm = Pixmap::new(w, h)?;
+        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+        let ratio = Transform::from_scale(w as f32 / bg.width() as f32, (h as f32 / bg.height() as f32).max(4.));
+        pm.fill(Color::from_rgba8(48, 48, 52, 255));
+        pm.draw_pixmap(0, 0, bg.as_ref(), &paint, ratio, None);
+        Some(pm)
     }
 
     fn glass_body(under: &Pixmap, pw: u32, ph: u32, w: f32, panel_h: f32, s: f32) -> Option<Pixmap> {
@@ -1488,7 +1649,7 @@ impl Flyout {
         let opening = t * 1000.0 < GLASS_IN_MS;
         let mut caret;
         {
-            let mut ui = Ui { ime: None, pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
+            let mut ui = Ui { ime: None, pm: pm.as_mut(), s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
             self.content.draw(&mut ui);
             caret=ui.ime;
         }
@@ -1548,7 +1709,7 @@ impl Flyout {
         }else{loop {
             let Some(mut scratch)=Pixmap::new(pw,rows) else {return};
             let mut hits=Vec::new();
-            let mut ui=Ui{ ime: None,pm:&mut scratch,s,ox,oy,mouse:self.mouse,pressed:self.press,spots:&mut hits,w:cw,fs:s,still:true};
+            let mut ui=Ui{ ime: None,pm: scratch.as_mut(),s,ox,oy,mouse:self.mouse,pressed:self.press,spots:&mut hits,w:cw,fs:s,still:true};
             let ch=self.content.draw(&mut ui);
             if self.pointer_light() {ui.panel_light(padx,pady,ch);}
             if rows<ph_max && ((ch+2.*oy)*s).ceil() as u32>rows {
@@ -1585,17 +1746,24 @@ impl Flyout {
                 Extra::Tray=>total_h.max(max_px.min((340.*s).ceil() as u32)),
                 _=>total_h.max(max_px)
             };
-            // Store the raw pre-open image. Both opening and live frames
-            // must pass through exactly one blur of the same size.
-            self.under=Self::raw_under(x,y,pw,seed_h);
+            // The widget editor only needs a still frost sample. Live panels
+            // keep the raw backdrop so each update gets exactly one blur.
+            self.under = Self::raw_under(x, y, pw, seed_h).and_then(|bg| match frost {
+                Some(radius) => Self::frost_sample(bg, radius * s),
+                None => Some(bg),
+            });
         }
         if use_glass && (self.glass.as_ref().is_none_or(|p|p.width()!=pw || p.height()!=total_h) || self.glass_h != panel_h) {
             self.glass=None;
             self.glass=self.under.as_ref().and_then(|bg|{
+                if frost.is_some() {
+                    let pm = Self::frost_backing(bg, pw, total_h)?;
+                    return Self::glass_body(&pm, pw, total_h, w, panel_h, s);
+                }
                 let mut pm=Pixmap::new(pw,total_h)?;
                 pm.fill(Color::from_rgba8(48,48,52,255));
                 gfx::blit_over(&mut pm.as_mut(),bg,0,0);
-                gfx::blur(&mut pm,frost.unwrap_or(17.)*s);
+                gfx::blur(&mut pm,17.*s);
                 Self::glass_body(&pm,pw,total_h,w,panel_h,s)
             });
             if self.kind==Extra::Calendar && !crate::backdrop::PANEL_LIVE.load(std::sync::atomic::Ordering::Relaxed) && self.glass.is_some() {self.under=None;}
@@ -1627,8 +1795,13 @@ impl Flyout {
         } else {
             // shadow + panel
             if let Some(path) = gfx::rrect(MARGIN * s, MARGIN * s, w * s, panel_h * s, 16.0 * s) {
-                if let Some((sh, sx, sy)) = gfx::shadow(&path, 13.0 * s, (0, 0, 0, 0x80)) {
-                    pm.draw_pixmap(sx.round() as i32, (sy + 6.0 * s).round() as i32, sh.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                let shadow = if self.window {
+                    gfx::rrect_shadow(MARGIN*s, MARGIN*s + 3.*s, w*s, panel_h*s, 16.*s, 8.*s, (0,0,0,104))
+                } else {
+                    gfx::shadow(&path, 13.0 * s, (0, 0, 0, 0x80)).map(|(sh,x,y)| (sh,x,y+6.*s))
+                };
+                if let Some((sh, sx, sy)) = shadow {
+                    pm.draw_pixmap(sx.round() as i32, sy.round() as i32, sh.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
                 }
                 // clear the panel area so the translucent fill isn't darkened by the shadow under it
                 let mut clear = Paint::default();
@@ -1641,7 +1814,7 @@ impl Flyout {
             }
             if let Some(p) = gfx::rrect(MARGIN * s + 0.5 * s, MARGIN * s + 0.5 * s, w * s - s, panel_h * s - s, 15.5 * s) {
                 let mut paint = Paint::default();
-                paint.set_color(rgba(white(0x2A)));
+                paint.set_color(rgba(white(if self.window {0x0D} else {0x2A})));
                 paint.anti_alias = true;
                 pm.stroke_path(&p, &paint, &Stroke { width: s, ..Default::default() }, Transform::identity(), None);
             }
@@ -1654,7 +1827,7 @@ impl Flyout {
         let mut caret=None;
         if foreground.is_none() {
             spots.clear();
-            let mut ui = Ui { ime: None, pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
+            let mut ui = Ui { ime: None, pm: pm.as_mut(), s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
             if self.overflow > 0.0 {
                 // clipped to the panel, its edges fading where more is to scroll to
                 let (sc, ov) = (self.scroll, self.overflow);
@@ -1667,6 +1840,9 @@ impl Flyout {
                 self.content.draw(&mut ui);
             }
             caret=ui.ime;
+        }
+        if self.window && !use_glass {
+            feather_window_shadow(&mut pm, s);
         }
         self.spots = spots;
         self.view = (s, ox, oy);
@@ -1717,7 +1893,7 @@ impl Flyout {
         let caret;
         {
             let cw = w - 2.0 * padx;
-            let mut ui = Ui { ime: None, pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
+            let mut ui = Ui { ime: None, pm: pm.as_mut(), s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
             self.content.draw(&mut ui);
             caret=ui.ime;
         }
@@ -1744,7 +1920,7 @@ pub fn snapshot_stage(content: &mut dyn Content, w: f32, h: f32, s: f32) -> (u32
     let back = stage_backdrop(pw, ph);
     let mut pm = (*back).clone();
     let mut spots = Vec::new();
-    let mut ui = Ui { ime: None, pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w, fs: s, still: true };
+    let mut ui = Ui { ime: None, pm: pm.as_mut(), s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w, fs: s, still: true };
     content.draw(&mut ui);
     (pw, ph, pm.data().to_vec())
 }
@@ -1764,7 +1940,7 @@ pub fn snapshot_glass(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) 
     }
     let mut pm = Flyout::glass_body(&bg,pw,ph,w,panel_h,s).unwrap();
     let mut spots = Vec::new();
-    let mut ui = Ui { ime: None, pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
+    let mut ui = Ui { ime: None, pm: pm.as_mut(), s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
     content.draw(&mut ui);
     // on a mid-grey so the shadow and the rim show
     let mut out = Pixmap::new(pw, ph).unwrap();
@@ -1785,7 +1961,7 @@ pub fn pointer_preview(content:&mut dyn Content,s:f32,mouse:Option<(f32,f32)>,pr
     let pw = (content.width()*s).ceil() as u32;
     let mut layer=Pixmap::new(pw,(800.*s) as u32).unwrap();
     let mut spots=Vec::new();
-    let mut ui=Ui{ ime: None,pm:&mut layer,s,ox:MARGIN+px,oy:MARGIN+py,
+    let mut ui=Ui{ ime: None,pm: layer.as_mut(),s,ox:MARGIN+px,oy:MARGIN+py,
         mouse,pressed,spots:&mut spots,w:w-2.*px,fs:s,still:true};
     let ch=content.draw(&mut ui);
     ui.panel_light(px,py,ch);
@@ -1814,7 +1990,7 @@ pub fn snapshot(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
     let mut spots = Vec::new();
     let mut scratch = Pixmap::new(pw, (1200.0 * s) as u32).unwrap();
     let ch = {
-        let mut ui = Ui { ime: None, pm: &mut scratch, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
+        let mut ui = Ui { ime: None, pm: scratch.as_mut(), s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
         content.draw(&mut ui)
     };
     let panel_h = ch + 2.0 * pady;
@@ -1827,7 +2003,7 @@ pub fn snapshot(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
         paint.anti_alias = true;
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
-    let mut ui = Ui { ime: None, pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
+    let mut ui = Ui { ime: None, pm: pm.as_mut(), s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
     content.draw(&mut ui);
     (pw, ph, pm.data().to_vec())
 }
@@ -1839,7 +2015,7 @@ fn smooth_labels_measure_the_text_that_is_drawn() {
     for s in [1.0, 1.25, 1.5, 2.0] {
         let mut pm = Pixmap::new(500, 80).unwrap();
         let mut spots = Vec::new();
-        let mut ui = Ui { ime: None, pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 200.0, fs: s, still: true };
+        let mut ui = Ui { ime: None, pm: pm.as_mut(), s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 200.0, fs: s, still: true };
         let chip = "开发工具";
         assert_eq!(ui.smooth_label_mid(8.0, 14.0, chip, 14.0, white(255), None), ui.smooth_label_width(chip, 14.0));
         let limit = ui.smooth_label_width("应用 A…", 17.0);
@@ -1875,5 +2051,107 @@ mod glass_bench {
         let t = std::time::Instant::now();
         crate::gfx::white_wash(&mut g, gy, gh, 0x20, 0x0E);
         println!("wash {:?}", t.elapsed());
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "real layered surface on a private desktop with generated content"]
+fn private_stage_surface_pixels() {
+    use std::time::{Duration, Instant};
+    struct Grid;
+    impl Content for Grid {
+        fn width(&self) -> f32 { 900. }
+        fn stage(&mut self, _:f32, _:f32) -> bool { true }
+        fn draw(&mut self, ui: &mut Ui) -> f32 {
+            for row in 0..4 {
+                for col in 0..8 {
+                    let x = ui.w * (0.15 + 0.09 * col as f32);
+                    let y = 120. + 119. * row as f32;
+                    ui.fill(x,y,70.,70.,17.,(30 + row*43,120 + col*11,210,241));
+                    ui.hit(500+col as u32+8*row as u32,x,y,70.,70.);
+                }
+            }
+            ui.search_caret(407.,60.,18.);
+            676.
+        }
+    }
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)) };
+    let seed = |w:i32,h:i32| {
+        let mut pm = Pixmap::new(w as u32,h as u32).unwrap();
+        pm.fill(Color::from_rgba8(31,37,51,255));
+        *BACKDROP.lock().unwrap()=Some(std::sync::Arc::new(pm));
+    };
+    seed(sw,sh);
+    let mut panel = Flyout::open(crate::menubar::Extra::Launchpad, Box::new(Grid), 0, 0, 1.);
+    panel.born=Instant::now()-Duration::from_secs(1);
+    for (w,h) in [(1920,1080),(2560,1440)] {
+        seed(w,h);
+        panel.render_stage(w,h);
+        let mut scratch=Pixmap::new(w as u32,h as u32).unwrap();
+        let mut times=Vec::new();
+        let mut copies=Vec::new();
+        for n in 0..64 {
+            for old in [n%2==0,n%2!=0] {
+                let t=Instant::now();
+                if old {panel.bench_copy(w, h, &mut scratch);} else {panel.render_stage(w,h);}
+                let elapsed=t.elapsed().as_micros();
+                if n>=4 {if old {copies.push(elapsed);} else {times.push(elapsed);}}
+            }
+            assert!(scratch.data()==panel.surface.as_mut().unwrap().bytes());
+        }
+        times.sort_unstable();copies.sort_unstable();
+        println!("A/B {w}x{h} previous median/p95 {}/{} us, direct {}/{} us. 64/64 byte equal.",copies[30],copies[56],times[30],times[56]);
+        assert_eq!(panel.spots.len(),32);
+        let bytes=panel.surface.as_mut().unwrap().bytes();
+        assert_eq!(bytes.len(),(w*h*4) as usize);
+        let checksum=bytes.as_chunks::<4>().0.iter().fold(0_u64, |acc,p|acc.rotate_left(3).wrapping_add(u32::from_le_bytes(*p) as u64));
+        println!("Stage {w}x{h} digest={checksum:016x} median={} us p95={} us",times[30],times[56]);
+    }
+    panel.close();
+    finish_exit(None);
+    *BACKDROP.lock().unwrap()=None;
+}
+
+
+#[test]
+fn editor_reuses_frost_at_different_heights() {
+    let mut bg = Pixmap::new(663, 903).unwrap();
+    for (i, p) in bg.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let v = if (i % 663) / 24 % 2 == 0 { 42 } else { 221 };
+        p.copy_from_slice(&[v, v, v, 255]);
+    }
+    let sample = Flyout::frost_sample(bg, 32.).unwrap();
+    assert_eq!((sample.width(), sample.height()), (166, 226));
+    let large = Flyout::frost_backing(&sample, 663, 903).unwrap();
+    for height in [287, 640, 899] {
+        let panel = Flyout::frost_backing(&sample, 663, height).unwrap();
+        assert!(panel.data() == &large.data()[..panel.data().len()]);
+        let row = &panel.data()[4 * (663 * 130 + 120)..4 * (663 * 130 + 540)];
+        assert!(row.as_chunks::<4>().0.iter().all(|p| (100..=160).contains(&p[0]) && p[3] == 255));
+    }
+}
+
+#[test]
+fn settings_shadow_has_no_rectangular_edge_or_damage_to_content() {
+    for s in [1., 1.25, 1.5, 1.75, 2., 3.] {
+        let (w,h) = ((120.*s) as u32, (90.*s) as u32);
+        let mut pm = Pixmap::new(w,h).unwrap();
+        pm.fill(Color::from_rgba8(96,128,172,193));
+        let original = pm.pixel(w/2,h/2).unwrap();
+        feather_window_shadow(&mut pm, s);
+        for i in 0..w {
+            assert_eq!(pm.pixel(i,0).unwrap().alpha(),0);
+            assert_eq!(pm.pixel(i,h-1).unwrap().alpha(),0);
+        }
+        for i in 0..h {
+            assert_eq!(pm.pixel(0,i).unwrap().alpha(),0);
+            assert_eq!(pm.pixel(w-1,i).unwrap().alpha(),0);
+        }
+        let inset = (MARGIN*s) as u32;
+        assert_eq!(pm.pixel(inset,inset).unwrap(),original);
+        let alphas = (0..inset).map(|i|pm.pixel(i,h/2).unwrap().alpha());
+        assert!(alphas.is_sorted());
     }
 }

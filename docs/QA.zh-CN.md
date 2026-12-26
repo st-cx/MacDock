@@ -1,8 +1,51 @@
-# MacDock v50.1.0 验证记录
+# MacDock v50.2.0 验证记录
 
-本次针对 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 的 Windows x64 分支。验证环境为 Windows 11 build 26100、Rust x64 MSVC。版本号、源码标签和应用内更新标识均为 v50.1.0。以下区分本次复测和之前版本的专项验证。
+本次针对 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 的 Windows x64 分支。验证环境为 Windows 11 build 26100、Rust x64 MSVC。版本号、源码标签和应用内更新标识均为 v50.2.0。以下区分本次复测和之前版本的专项验证。
 
 **已验证的范围**包括 Rust 单元测试、隔离桌面中的真实窗口、D3D11 渲染读回、便携包自检与更新回退。隔离测试只使用样例窗口。另在 Windows 11 上用普通权限的主程序和可选的管理员快捷键组件做了实际使用测试。不同 Windows 版本、硬件驱动、第三方快捷键工具及长时间日常使用仍有差异。
+
+## v50.2.0 新增验证
+
+基础版本为 v49.7.1，应用面板右键交互参考了 [v49.8](https://github.com/Yuniuy/MacDock/commit/eba48d379a95b2007ab6ea69948ee22e8eabe61c)。以下记录针对本分支的 Windows 11 x64 构建。上游补丁单独在上游代码上检查，详见[上游复测记录](upstream-checks.zh-CN.md)。
+
+| 项目 | 方法与结果 |
+|---|---|
+| 拖动排序 | 用七个混合图标遍历 49 种起止位置，再改变窗口发现顺序并重新布局。检查固定项成员、最近使用、分隔线和关闭重开后的相对顺序。单测还覆盖导入、身份转换、排序记录上限与暂时不可见的应用。 |
+| 隔离桌面 | 3 种停靠方向 × 6 档系统缩放（100% 至 300%）× 2 种动效偏好 × 5 个场景，共 180 组。覆盖帧间快速松手、捕获丢失、后台图标拖出、固定项跨组移动和 1.7 倍悬停放大。使用测试 HWND 和独立配置目录。程序处理按键位置，不接管用户鼠标。 |
+| 实际绘制 | [拖动演示](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Drag.mp4) 取自 Rust 测试渲染器，使用合成壁纸、示例图标与测试窗口，光标和字幕后期叠加。360 组收回动画坐标与图标中心偏差最大 0.707 个物理像素。 |
+| 全屏启动台 | 32 个样例图块，两种路径在同一进程内交替运行。两档分辨率各 64 对，128 对像素完全一致。跳过前 4 对后统计单帧耗时。最终一轮优化构建的 1080p 中位数从 4.39 降至 3.56 ms，1440p 从 6.91 降至 5.38 ms。测量涵盖合成画面绘制和提交，不能直接换算为真实桌面帧率。省去的像素缓冲按宽 × 高 × 4 字节计算。 |
+| 设置与菜单 | 程序坞页保留每行的点击高度，压缩组间距。三种语言、五档缩放下逐项检查开关边界和重叠。隔离窗口右键选择、点击面板、Esc 和点击外部共 16 组。 |
+| 台前调度 | 12 轮边缘计时，另展开 336 次、绘制 1932 帧、注册 279 个实时缩略图。检查 GDI 和 USER 对象计数。不同显卡、窗口类型与原故障机器仍需分别验证。 |
+
+### 后台应用的延迟回复
+
+- 浮窗仅在打开期间接收图标。首条注册后等待约 90 毫秒合并重绘，再按约 24 毫秒合并后续事件。进程内只记住上次最多 128 个位置标识，不从旧位置重放点击。前两秒为可能稍后回复的图标留位，未回复的空位不接收点击。图标到达后用 140 毫秒淡入，关闭动效时直接显示。超时或没有收到程序回复时仍可能发生布局变化。
+- 用 `tray::grid::tests` 回放首次 31 项、Steam 迟到、Wallpaper Engine 重复、下次以相反顺序回复的序列。用 `tray::desktop::tray_batch_on_private_desktop` 在隔离桌面上创建两个消息窗口，发送真实的 WM_COPYDATA、计时器和回调。33 个标识显示 32 格，首批位置不动，淡入首帧有图像，按住时变更登记或回调后不把松手事件发给新入口。
+- 仅将 `steam.exe`、`wallpaper32.exe` 和 `wallpaper64.exe` 的同进程重复登记合并。不按图片相似度、窗口标题或应用名称合并其他图标。模拟发送者使用测试进程，不包含第三方软件实机验收。
+
+### 对应新增的上游反馈
+
+| 反馈 | 本分支处理和局限 |
+|---|---|
+| [#11](https://github.com/Yuniuy/MacDock/issues/11) | 识别 Chrome 快捷方式中的资料目录和 AppID。独立临时资料的两组窗口可匹配对应快捷方式，未复现报告人的闪退。托盘不做永久接管。 |
+| [#18](https://github.com/Yuniuy/MacDock/issues/18) | 「应用」面板在子菜单操作期间保持打开，菜单取消和真正的外部点击分开处理。 |
+| [#19](https://github.com/Yuniuy/MacDock/issues/19) | 左侧音乐开关独立于右侧快捷按钮，配置缺省时保留音乐控制。关闭后不响应隐藏区域点击。 |
+| [#20](https://github.com/Yuniuy/MacDock/issues/20) | 搜索框绘制未上屏的组合文字。系统仍管理候选词。测试 UTF-16 光标、焦点切换、单次提交和 18 组画面。未逐个验证第三方输入法。 |
+| [#21](https://github.com/Yuniuy/MacDock/issues/21) | 全屏启动台减少整帧拷贝，台前调度和全屏过渡跟随系统刷新。高负载、不同显示器的流畅度仍有差异。 |
+| [#22](https://github.com/Yuniuy/MacDock/issues/22) | 设置窗口减弱描边，在阴影边缘逐渐变透明。6 档缩放逐像素检查四边透明、内部不变。仍需报告人的桌面环境确认白边。 |
+| [#23](https://github.com/Yuniuy/MacDock/issues/23) | Windows 标志按分配给它的实际宽度居中。原始上游分支和修复分支各检查 24 组位置及缩放，最大偏差从 22 降至 0.5 个物理像素。 |
+| [#26](https://github.com/Yuniuy/MacDock/issues/26) | 读取通知区域图标原始尺寸，触发刷新时更新角标。用 16、24、32、48 和 64 像素的彩色与单色图标重复读取 320 次。与直接绘制的像素相同，GDI 对象数稳定。小图标本身缺失的细节无法恢复。 |
+| [#29](https://github.com/Yuniuy/MacDock/issues/29) | 同一 Wallpaper Engine 或 Steam 主进程注册多项时，优先显示有效的回调。保留底层注册，删除、隐藏或失效后回退到另一个有效图标。使用两个本地测试窗口、六个注册模拟，其他应用多图标保持原状。未实测 Wallpaper Engine 2.9.0.74 与 Windows build 26300 的组合。 |
+
+### 复测说明
+
+有一次在多项界面测试共用进程时，台前调度测试的 GDI 计数从 56 增至 60，USER 计数保持 51。这个结果超过原有阈值，无法从进程总数定位具体对象。随后在两个独立进程中分别展开 448 和 896 次，绘制 2576 和 5152 次，各轮预热后和结束时均为 GDI 18、USER 15。未复现持续增长。台前调度和托盘的资源计数检查已改为各自启动独立测试进程，原判定阈值保持不变。子进程失败、提前退出或没有运行指定测试时，父测试也会失败。
+
+一次独立的分块渲染试验期间，Windows 记录了图形引擎超时（LiveKernelEvent 141）。此实验代码不在本仓库和便携包中。公开版本不使用该实验路径。
+
+调试和发布配置各有 370 项常规测试通过（主程序 365 项，独立快捷键组件 5 项），0 项失败，主程序另有 108 项按需执行。额外选取 22 项桌面与渲染测试，21 项在发布配置的隔离套件内完成，另 1 项在独立的 Chrome 临时资料下完成。另用最终 ZIP 验证安装预检和失败回退。各项子进程计数只算一次。Clippy 完成检查，项目仍有样式等警告。离线中文指南用 10 档宽度检查 12 页，并验证示例视频、交互练习、日志过滤以及正确、被改动和不完整的 ZIP。
+
+首次检查发现第 13 个开关越过内容边界，修复后把程序坞页加到多语言、多倍率测试。受限环境中的 Chrome 测试进程在创建命名管道时失败，使用独立桌面和临时配置，在普通 Windows 用户会话中单独完成最大化和全屏验证。
 
 ## v50.1.0 新增验证
 
@@ -53,7 +96,7 @@
 
 ## 上游问题逐项对照
 
-2026 年 12 月 26 日复核上游公开 Issue，列表共 10 条。下表描述此 fork 的改动。上游工单状态由上游维护者决定。
+下表是最初 10 项公开反馈的处理记录。新增 9 项见上方 v50.2.0 一节。上游工单状态由上游维护者决定。
 
 | 报告 | 在哪里使用 | 覆盖范围与限制 |
 |---|---|---|
@@ -103,7 +146,7 @@
 
 **交互参考**采用 [macOS 的 Dock 设置](https://support.apple.com/en-me/guide/mac-help/mchlp1119/mac)中基础尺寸与放大分离的思路，参考 [AltTab](https://github.com/lwouis/alt-tab-macos) 的窗口操作、[AppSwitcherBar](https://github.com/adamecr/AppSwitcherBar) 的 Windows 固定项处理及 [Seelen UI](https://github.com/eythaann/Seelen-UI/issues/1686) 的多屏体验反馈。实现沿用本仓库的 Rust 和 Win32 渲染链。
 
-## 发布包检查
+## v50.1.0 发布包检查
 
 - 调试版和发布版常规测试各通过 349 项（主程序 344 项，快捷键组件 5 项），0 项失败。另有 101 项按需运行的测试，覆盖真实桌面、网络、外设和特定用户环境。未批量执行会改变桌面、读取私人信息或依赖未连接设备的测试。
 - 本次另行运行 15 项界面与桌面测试，并用最终 ZIP 独立检查安装预检和失败回滚。其余按需测试不计入常规测试通过数。
@@ -123,7 +166,7 @@ cargo test --locked -- --include-ignored --test-threads=1 fly_settings::tests:: 
 $env:MACDOCK_STAGE_CYCLES = '64'
 cargo test --release --locked stage_edge_regression -- --ignored --nocapture --test-threads=1
 cargo test --release --locked render_regression:: -- --ignored --nocapture --test-threads=1
-cargo test --release --locked hidden_d3d_ -- --ignored --nocapture --test-threads=1
+cargo test --release --locked -- --ignored --nocapture --test-threads=1 native_icons_on_private_desktop tray_batch_on_private_desktop preedit_on_private_desktop private_stage_surface_pixels
 $env:MACDOCK_TEST_CHROME = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
 cargo test --locked desktop_tests:: -- --ignored --nocapture --test-threads=1
 
@@ -131,6 +174,6 @@ cargo test --release --locked busy_painter_does_not_block_shortcut_health -- --i
 cargo test --release --locked -- --ignored --nocapture --test-threads=1 private_ime_anchors expanded_settings auto_hide_overlay
 cargo test --release --locked nine_window_preview_buffers -- --ignored --nocapture
 cargo test --release --locked genie_bench -- --ignored --nocapture --test-threads=1
-$env:MACDOCK_TEST_PACKAGE = (Resolve-Path '.\dist\MacDock-V50.1.0-Windows-x64.zip').Path
+$env:MACDOCK_TEST_PACKAGE = (Resolve-Path '.\dist\MacDock-V50.2.0-Windows-x64.zip').Path
 cargo test --locked packaged_executable_passes_preflight_and_rollback -- --ignored
 ```

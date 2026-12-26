@@ -205,17 +205,23 @@ fn load_categories() -> Option<Categories> {
     }
 }
 
-// Return true only when the user chose Keep in Dock.
-pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usize) -> bool {
+pub enum MenuChange {
+    TogglePin,
+    Metadata,
+    Dismissed,
+}
+
+pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usize, pinned: bool) -> MenuChange {
+    use MenuChange::*;
     use crate::menu::{Entry, Anchor};
     let categories = load_categories();
     let writable = categories.is_some();
     let mut overrides = categories.unwrap_or_default();
     let mut point = windows::Win32::Foundation::POINT::default();
-    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.is_err() { return false; }
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.is_err() { return Dismissed; }
     let (_, scale) = crate::display::cursor_work_area();
     let mut recent = load_recents();
-    let mut rows = vec![Entry::item("Keep in Dock"),
+    let mut rows = vec![Entry::item(if pinned { "Remove from Dock" } else { "Keep in Dock" }),
         Entry::item("Remove from Recently Opened").enabled(recent.iter().any(|s| s == spec)),
         Entry::Sep, Entry::item("Automatic Category").checked(!overrides.contains_key(spec))];
     rows.extend(CATS.iter().enumerate().map(|(i, c)| Entry::item(c.0).checked(i == current)));
@@ -226,30 +232,37 @@ pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usiz
     rows.push(Entry::Sep);
     rows.push(Entry::item(if favorite {"Remove from My Apps"}else{"Add to My Apps"}));
     if portable {rows.push(Entry::item("Remove portable shortcut"));}
-    match crate::menu::popup(owner, &rows, Anchor::Point(point.x, point.y), scale) {
-        Some(0) => return true,
+    match crate::menu::apps_popup(owner, &rows, Anchor::Point(point.x, point.y), scale) {
+        Some(0) => return TogglePin,
         Some(1) => {
             recent.retain(|s| s != spec);
-            let _ = std::fs::write(recents_path(), recent.join("\n"));
-            return false;
+            if crate::config::write_file(std::path::Path::new(&recents_path()), recent.join("\n").as_bytes()).is_ok() {
+                RECENT_EPOCH.fetch_add(1, Ordering::Relaxed);
+                return Metadata;
+            }
+            return Dismissed;
         }
         Some(3) => { overrides.remove(spec); }
         Some(i) if (4..end).contains(&i) => { overrides.insert(spec.to_string(), CATS[i - 4].0.into()); }
-        Some(i) if i==end+1 => {set_member(FAVORITES,spec,!favorite);return false;}
-        Some(i) if i==end+2 && portable => {
-            set_member(PORTABLE,spec,false);
-            set_member(FAVORITES,spec,false);
-            overrides.remove(spec);
+        Some(i) if i==end+1 => {
+            return if set_member(FAVORITES,spec,!favorite) { Metadata } else { Dismissed };
         }
-        _ => return false,
+        Some(i) if i==end+2 && portable => {
+            if !set_member(PORTABLE,spec,false) { return Dismissed; }
+            set_member(FAVORITES,spec,false);
+            refresh();
+            if !writable || overrides.remove(spec).is_none() { return Metadata; }
+        }
+        _ => return Dismissed,
     }
-    if !writable { return false; }
-    let path = categories_path();
-    let tmp = path.with_extension("tmp");
-    if let Ok(bytes) = serde_json::to_vec_pretty(&overrides) {
-        if std::fs::write(&tmp, bytes).is_ok() { let _ = std::fs::rename(tmp, path); }
+    if !writable { return Dismissed; }
+    if serde_json::to_vec_pretty(&overrides)
+        .is_ok_and(|bytes| crate::config::write_file(&categories_path(), &bytes).is_ok())
+    {
+        Metadata
+    } else {
+        Dismissed
     }
-    false
 }
 
 /// Where the apps opened from here are remembered, newest first.
@@ -632,7 +645,9 @@ impl Apps {
         let caret = (ACCENT.0, ACCENT.1, ACCENT.2, 255);
         let tx = fx + 6.0;
         let max = fw - 14.0;
-        if self.query.is_empty() {
+        if ui.composing_search(&self.query, tx, my, max, 17., self.ink(0xF5)) {
+            // Keep the settings button below available during composition.
+        } else if self.query.is_empty() {
             // a category picked shows its name; the placeholder dims a little once it has the typing
             let a = if self.cat.is_some() { 0xF2 } else { (0xF2 as f32 - 0x40 as f32 * ease_out(self.focus_t)) as u8 };
             ui.smooth_label_mid(tx, my, self.title(), 17.0, self.ink(a), Some(max));
@@ -870,6 +885,22 @@ impl Content for Apps {
 
     fn data(&mut self) {
         self.pick_up();
+    }
+
+    fn apps_changed(&mut self) {
+        // Reclassify existing entries in place. Keep the query, selection and
+        // scroll position. Folder indices may change after removing a member.
+        let folder = self.cat.and_then(|c| c.checked_sub(CATS.len()))
+            .and_then(|i| self.folders.get(i)).cloned();
+        self.favorites = crate::launchpad::list(crate::launchpad::FAVORITES);
+        self.recent_specs = load_recents();
+        if let Some(overrides) = load_categories() { self.overrides = overrides; }
+        self.sort_out();
+        if let Some(name) = folder {
+            self.cat = Some(self.folders.iter().position(|s| s == &name)
+                .map_or(MY_APPS, |i| CATS.len() + i));
+            self.filter();
+        }
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
@@ -1130,6 +1161,18 @@ pub(crate) mod tests {
         let mut a = Apps::empty(list, rec, false);
         a.sort_out();
         a
+    }
+
+    #[test]
+    fn applying_menu_metadata_does_not_reset_the_search_or_scroll() {
+        let mut a = apps(&["Terminal","Test","Tools"], &[]);
+        a.set_query("te".into());
+        let displayed = a.shown.clone();
+        a.apps_changed();
+        assert_eq!(a.query,"te");
+        assert_eq!(a.shown,displayed);
+        assert!(matches!(a.escape(), Cmd::None));
+        assert!(a.query.is_empty());
     }
 
     #[test]

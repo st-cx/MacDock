@@ -1,4 +1,4 @@
-MacDock v50.1.0  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.2.0  ·  Windows x64  ·  st-cx/MacDock
 
 Start here
 
@@ -13,7 +13,10 @@ Make it yours
 • When a window folds into the Dock, only the area near its icon softens. Click again to restore it.
 • Hold Ctrl and scroll over the Dock to resize. A plain scroll changes volume if enabled.
 • Appearance controls base size, pointer magnification, inset, position, reflections and icon tiles. A long Dock automatically fits the available space. Right-click an app to customize its icon.
-• Dock stays visible for ordinary and maximized windows, and hides in full screen. Leave both auto-hide and edge reveal off for this behavior. You can turn off the right-side quick actions independently.
+• Drag any icon left or right to reorder it. Background and minimized apps can sit between pins. Use vertical dragging on side Docks. Release to save. This changes only MacDock. Tray-only apps stay in Background Apps.
+• A space in Background Apps can be reserved briefly for Steam or Wallpaper Engine. It becomes clickable only after the app replies. Duplicate entries from the same main process share one cell.
+• Dragging a pin far away from the Dock still unpins it. Dragging an unpinned tile out cancels the move.
+• Auto-hide and full-screen edge reveal are independent. The defaults keep the Dock visible with ordinary and maximized apps. Upgrades keep your choices. Show or hide the left music controls and right shortcuts separately.
 • Menu Bar offers the Windows logo, Apple or a custom image, optional background icons and a top-edge auto-hide mode that overlays windows. The background apps panel can also show the Windows notification area for about 20 seconds. The network panel shows adapter counters and the local IP. Only clicking the public IP item contacts ipify.org.
 • Clock & input controls the input method indicator, volume, network speed, battery percentage and time format. Try yyyy-MM-dd ddd HH:mm:ss and press Enter to apply or Esc to cancel.
 • Motion has separate minimize and restore sliders from 0.15 to 1.50 seconds. Reduce Motion takes precedence. Choose continuous bouncing here if desired.

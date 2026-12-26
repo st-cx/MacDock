@@ -1,23 +1,31 @@
-English · [简体中文](README.zh-CN.md) · [改进汇总](docs/changes.zh-CN.md) · [Windows x64 portable ZIP](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Windows-x64.zip) · [Release notes](docs/release-v50.1.0.md)
+English · [简体中文](README.zh-CN.md) · [改进汇总](docs/changes.zh-CN.md) · [Windows x64 portable ZIP](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Windows-x64.zip) · [Release notes](docs/release-v50.2.0.md)
 
-# MacDock for Windows · v50.1.0
+# MacDock for Windows · v50.2.0
 
-A native Rust Dock for Windows. It stays visible alongside desktop apps and moves out of the way for full-screen video, presentations and games. Built with Win32, tiny-skia and Direct3D 11, with glass, hover magnification, media controls, multi-monitor layouts and desktop widgets.
+A native Rust Dock for Windows. Choose when to hide the Dock on the desktop and whether to reveal it at the screen edge during full-screen video, presentations and games. Built with Win32, tiny-skia and Direct3D 11, with glass, hover magnification, media controls, multi-monitor layouts and desktop widgets.
 
 ![The real Dock renderer with demo apps and a synthetic backdrop](docs/preview/dock.png)
 
-**[Download Windows x64](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Windows-x64.zip.sha256) · [Quick start](docs/quick-start.en.txt) · [使用说明](docs/quick-start.zh-CN.txt) · [Test report in Chinese](docs/QA.zh-CN.md)
+**[Download Windows x64](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Windows-x64.zip.sha256) · [Quick start](docs/quick-start.en.txt) · [使用说明](docs/quick-start.zh-CN.txt) · [Test report in Chinese](docs/QA.zh-CN.md)
 
 Quit older versions, extract the entire ZIP into a new writable folder, keep `fonts` alongside `macdock.exe` and launch the executable as a regular user. By default MacDock hides the Windows taskbar while running. You can turn this off in **Menu Bar**. Choose **Quit Dock** in the top-left menu or right-click an empty area of the Dock to exit.
 
 Window and rendering tests ran on a private Windows 11 x64 desktop. The Windows 10 22H2 x64 compatibility path still needs testing on real Windows 10 hardware. Binaries are unsigned. Compare the ZIP digest with the release asset before running it.
+
+## Drag apps into place
+
+[Watch the 6-second demo](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Drag.mp4). Hold a visible icon, drag left or right and release at the outlined slot. Pinned apps, unpinned background windows, minimized groups and utility tiles can share the same order. Drag vertically on a side Dock. The saved order follows recognized apps across refreshes and restarts.
+
+This changes only MacDock. Tray-only apps remain in Background Apps. Dropping a pinned icon far outside the Dock still unpins it. Dragging an unpinned icon out cancels the move.
+
+**Background Apps** groups replies during opening. Delayed icons from Steam and Wallpaper Engine can fill reserved, initially inactive cells. Multiple registrations from one main process of either app share one visible menu. Other apps can still show more than one account or service. If an app replies after the two-second reservation, its icon may appear later.
 
 ## Make it yours
 
 | Setting | What it does |
 |---|---|
 | Appearance | Hold Ctrl and scroll over the Dock or drag the size slider. Choose 16–128 logical pixels, 1–3× magnification and 0–24 logical pixels of inset. Long Docks fit the available space. Right-click an app for per-icon controls. |
-| Dock | Leave auto-hide and full-screen edge reveal off to keep the Dock visible with ordinary maximized apps. Hide the right-side shortcuts independently of media controls. Plain wheel events can adjust volume. |
+| Dock | Leave auto-hide and full-screen edge reveal off to keep the Dock visible with ordinary maximized apps. Show or hide left-side music controls and right-side shortcuts independently. Plain wheel events can adjust volume. |
 | Menu Bar | Select the Windows mark, Apple or a personal image. Turn on auto-hide to reveal the bar at the top edge of the primary display without moving windows. The background apps panel can also open the Windows notification area for portable apps. When the taskbar is hidden, this makes it available for about 20 seconds. |
 | Clock & input | Pick a clock preset or type a pattern such as `yyyy-MM-dd ddd HH:mm:ss`. Preview the result, then press Enter to apply or Esc to cancel. Enable the foreground input method and mode, volume, network speed or battery readings here. |
 | Motion | Adjust minimize and restore separately from 0.15 to 1.50 seconds. Existing profiles inherit the original duration for both directions. Reduce Motion takes precedence. |
@@ -50,7 +58,7 @@ On first use the app places the bundled Rust component in `%LOCALAPPDATA%\MacDoc
 
 The minimize animation tracks the live icon as it moves, scales or bounces. The moving window softens and fades locally as it reaches the icon, then regains detail along the same path when restored. MacDock checks the previous window placement before restoring and avoids sending two restore requests for a single operation.
 
-[Watch the 7-second comparison](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Genie.mp4) · [Zoom in on a single frame](docs/preview/genie.png). The renderer draws a sample window at normal speed and in quarter-speed replay.
+[Watch the 7-second comparison](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Genie.mp4) · [Zoom in on a single frame](docs/preview/genie.png). The renderer draws a sample window at normal speed and in quarter-speed replay.
 
 ![Launchpad and a sample folder](docs/preview/apps-en.png)
 
@@ -60,7 +68,7 @@ Launchpad refreshes installed apps in the background. Right-click to add to My A
 
 Click an empty patch of wallpaper to put the current group aside. Click again to bring it back. Pause at the middle of the left edge. Scroll and select a thumbnail to switch. Shift-click another group or drag its card out to the right to combine groups. Right-click a multi-window thumbnail to separate a window.
 
-[Download the interactive guide in Chinese](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Guide-zh-CN.html). Open it locally and choose **练习台前调度** to try grouping and restoring sample windows without moving your own.
+[Download the interactive guide in Chinese](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Guide-zh-CN.html). Open it locally and choose **练习台前调度** to try grouping and restoring sample windows without moving your own.
 
 Enable it in Desktop. Move the pointer to the middle of the left edge to reveal window groups. The optional sidebar gives way to overlapping windows. Landscape previews now use a continuous, public DWM thumbnail. They slide and scale without the private perspective transform. Inaccessible or stale windows fall back to title cards.
 

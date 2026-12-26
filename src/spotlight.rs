@@ -587,6 +587,7 @@ impl Spotlight {
         ui.hit(ID_FIELD, 0.0, 0.0, cw, BAR);
         let tx = 30.0;
         let max = cw - tx - 8.0;
+        if ui.composing_search(&self.query, tx, my, max, 21., white(0xF5)) { return; }
         let caret_on = (self.blink.elapsed().as_millis() / BLINK_MS) % 2 == 0;
         let caret = (ACCENT.0, ACCENT.1, ACCENT.2, 255);
         let end = if self.query.is_empty() {

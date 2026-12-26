@@ -226,6 +226,7 @@ struct App {
 impl App {
     fn awake(&self) -> bool {
         self.dock.awake || desktop_slide::active() || overview::awake() || overview::opening()
+            || stage::animating() || flyout::fading()
             || self.secondary.iter().any(|d| d.awake)
             || self.genie.as_ref().is_some_and(|g| g.busy())
             || self.fly.as_ref().is_some_and(|f| f.animating())
@@ -888,7 +889,9 @@ impl App {
             }
             Ev::Fly(h, fe) => {
                 if let Some(cmd) = self.fly.as_mut().filter(|f| f.hwnd.0 as isize == h).and_then(|f| f.handle(fe)) {
-                    self.close_flyout();
+                    if !matches!(cmd, flyout::Cmd::Manage(..) | flyout::Cmd::Pin(_)) {
+                        self.close_flyout();
+                    }
                     match cmd {
                         flyout::Cmd::Launch(t) => {
                             let mon=display::cursor_work_area().0;
@@ -901,9 +904,22 @@ impl App {
                         flyout::Cmd::Overview => overview::open(),
                         flyout::Cmd::Stage => return self.on_settings(fly_settings::Change::Set(fly_settings::Key::Stage,if stage::enabled(){0.}else{1.},true)),
                         flyout::Cmd::Notices => push(Ev::Notices),
-                        flyout::Cmd::Pin(t) => self.dock.pin(&t),
+                        flyout::Cmd::Pin(t) => {
+                            self.dock.pin(&t);
+                            self.sync_config(self.dock.hwnd, true);
+                        }
                         flyout::Cmd::Manage(t, c) => {
-                            if apps::manage(self.dock.hwnd, &t, c) { self.dock.pin(&t); }
+                            let pinned = self.dock.cfg.pinned.iter().any(|p| shell::eq_ic(p, &t));
+                            match apps::manage(HWND(h as *mut _), &t, c, pinned) {
+                                apps::MenuChange::TogglePin => {
+                                    if pinned { self.dock.unpin_spec(&t); } else { self.dock.pin(&t); }
+                                    self.sync_config(self.dock.hwnd, true);
+                                }
+                                apps::MenuChange::Metadata => {
+                                    if let Some(f) = self.fly.as_mut() { f.apps_changed(); }
+                                }
+                                apps::MenuChange::Dismissed => {}
+                            }
                         }
                         flyout::Cmd::Copy(s) => {
                             shell::copy_text(&s);
@@ -1372,7 +1388,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         let mut msg = MSG::default();
         let mut scans = Vec::new();
         'run: loop {
-            let animating = desktop_slide::active() || app.genie.as_ref().is_some_and(|g|g.busy());
+            let animating = desktop_slide::active() || stage::animating() || app.genie.as_ref().is_some_and(|g|g.busy());
             widgets::window_motion(animating);
             // Run before blocking in GetMessage after the last animation frame.
             if app.desktop_pending && !animating && !app.genie.as_ref().is_some_and(|g|g.cover_armed()) {
@@ -1435,7 +1451,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     break;
                 }
                 for e in events {
-                    let busy = desktop_slide::active() || app.genie.as_ref().is_some_and(|g|g.busy());
+                    let busy = desktop_slide::active() || stage::animating() || app.genie.as_ref().is_some_and(|g|g.busy());
                     // Defer shell enumeration until the entire animation burst ends.
                     if let Ev::Dock(source, DockEv::Refresh) = &e {
                         if busy {
@@ -1460,6 +1476,8 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     app.dock.frame();
                 }
                 for d in &mut app.secondary { if d.awake { d.frame(); } }
+                if stage::animating() { stage::frame(); }
+                flyout::fade_frame();
                 // an opening or moving flyout steps with the screen too
                 for f in [app.fly.as_mut(), app.win.as_mut()].into_iter().flatten() {
                     if f.animating() {
@@ -1477,7 +1495,10 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 }
                 let t2 = std::time::Instant::now();
                 hang::mark(hang::FLUSH, 0, 0);
-                let _ = DwmFlush(); // pace to the compositor, one frame per refresh
+                if DwmFlush().is_err() {
+                    // Remote or disconnected desktops may have no compositing clock.
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
                 genie::loop_times((t1 - t0).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
             }
         }

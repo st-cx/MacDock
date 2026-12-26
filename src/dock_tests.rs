@@ -305,3 +305,276 @@ fn empty_dock_and_materials() {
         }
     }
 }
+
+#[test]
+#[ignore = "real layered Dock on an isolated desktop with a synthetic pointer"]
+fn mixed_order_on_private_desktop() {
+    fn point(d: &Dock, i: usize) -> (f64, f64) {
+        let item = &d.items[i];
+        let (x, y) = d.icon_xy(item.slot_x, item.size, 0.);
+        (x + item.size * 0.5, y + item.size * 0.5)
+    }
+    fn button(d: &mut Dock, p: (f64, f64), down: bool) {
+        let (x, y) = ((p.0 * d.dpi).round() as i32, (p.1 * d.dpi).round() as i32);
+        let event = if down {
+            DockEv::Down(x, y)
+        } else {
+            DockEv::Up(x, y)
+        };
+        assert!(
+            d.handle(event).is_none(),
+            "a drag dispatched a window action"
+        );
+    }
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    crate::gfx::load_fonts();
+    let hwnd = super::create_window();
+    let mut samples = 0;
+    for edge in ["bottom", "left", "right"] {
+        for dpi in [1., 1.25, 1.5, 1.75, 2., 3.] {
+            for reduce in [false, true] {
+                let mut d = setup(hwnd, edge, dpi, 48.);
+                d.cfg.reduce_motion = reduce;
+                d.cfg.magnify = 1.;
+                d.cfg.pinned = vec!["A".into(), "B".into()];
+                for key in [
+                    "pin:a",
+                    "pin:b",
+                    "run:chat",
+                    "run:music",
+                    "run:browser",
+                    "trash",
+                ] {
+                    let mut it = Item::new(
+                        key.into(),
+                        "Demo".into(),
+                        crate::gfx::monogram(key, 80).map(Rc::new),
+                        1.,
+                    );
+                    it.trash = key == "trash";
+                    if key.starts_with("run:") {
+                        it.wins.push(marker_window(hwnd));
+                        it.dot = 1.;
+                    }
+                    d.items.push(it);
+                }
+                order::divider(&mut d.items);
+                d.fit_icons();
+                d.fit_window();
+                draw(&mut d, (-10., -10.));
+                let music = point(&d, 3);
+                let dest = point(&d, 1);
+                button(&mut d, music, true);
+                assert_eq!(d.pressed.as_deref(), Some("run:music"));
+                // Down and up may both be delivered before the next paint.
+                button(&mut d, dest, false);
+                assert_eq!(d.items[1].key, "run:music");
+                assert_eq!(d.cfg.pinned, ["A", "B"]);
+                assert_eq!(
+                    crate::config::read_disk().unwrap()["DockOrder"],
+                    serde_json::json!(order::visible(&d.items))
+                );
+                assert!(d.config_dirty);
+                let _ = std::mem::take(&mut d.config_dirty);
+                samples += 1;
+                draw(&mut d, (-10., -10.));
+                let chat = point(&d, 3);
+                let start = point(&d, 0);
+                let before = order::visible(&d.items);
+                button(&mut d, chat, true);
+                draw(&mut d, start);
+                assert!(d.dragging && !d.drag_out, "edge={edge}, dpi={dpi}, reduce={reduce}, press={:?} chat={chat:?} start={start:?} items={:?}", d.pressed, d.items.iter().map(|it| (&it.key,it.x,it.slot_x,it.size)).collect::<Vec<_>>());
+                assert_eq!(d.items[0].key, "run:chat");
+                assert_eq!(
+                    crate::config::read_disk().unwrap()["DockOrder"],
+                    serde_json::json!(before)
+                );
+                d.release_pointer();
+                d.handle(DockEv::CancelPress);
+                assert_eq!(order::visible(&d.items), before);
+                assert!(!d.dragging && d.pressed.is_none() && !d.config_dirty);
+                samples += 1;
+                draw(&mut d, (-10., -10.));
+                let music = point(&d, 1);
+                let out = match edge {
+                    "left" => (d.win_w + 200., music.1),
+                    "right" => (-200., music.1),
+                    _ => (music.0, -200.),
+                };
+                button(&mut d, music, true);
+                draw(&mut d, out);
+                button(&mut d, out, false);
+                assert_eq!(order::visible(&d.items), before);
+                assert!(!d.dragging && !d.config_dirty);
+                samples += 1;
+                draw(&mut d, (-10., -10.));
+                let a = point(&d, 0);
+                let last_app = point(&d, 4);
+                button(&mut d, a, true);
+                draw(&mut d, last_app);
+                button(&mut d, last_app, false);
+                assert_eq!(d.items[4].key, "pin:a");
+                assert_eq!(
+                    crate::config::read_disk().unwrap()["Pinned"],
+                    serde_json::json!(["B", "A"])
+                );
+                assert_eq!(d.items.iter().filter(|it| it.running()).count(), 3);
+                samples += 1;
+
+                // Move a background group after it has fully magnified, then
+                // release above the first slot without removing either pin.
+                d.cfg.magnify = 1.7;
+                d.fit_window();
+                for _ in 0..4 {
+                    draw(&mut d, (-100., -100.));
+                }
+                let browser_idx = d.index_of("run:browser").unwrap();
+                let from = point(&d, browser_idx);
+                let dest = point(&d, 0);
+                for _ in 0..10 {
+                    draw(&mut d, from);
+                }
+                assert!(d.items[browser_idx].size > 1.3 * d.b());
+                let press = point(&d, browser_idx);
+                button(&mut d, press, true);
+                assert_eq!(d.pressed.as_deref(), Some("run:browser"));
+                for n in 1..=8 {
+                    let t = f64::from(n) / 8.;
+                    draw(
+                        &mut d,
+                        (
+                            press.0 + (dest.0 - press.0) * t,
+                            press.1 + (dest.1 - press.1) * t,
+                        ),
+                    );
+                }
+                button(&mut d, dest, false);
+                assert_eq!(
+                    d.items[0].key, "run:browser",
+                    "edge={edge}, dpi={dpi}, reduce={reduce}"
+                );
+                assert_eq!(d.cfg.pinned, ["B", "A"]);
+                assert_eq!(
+                    crate::config::read_disk().unwrap()["DockOrder"],
+                    serde_json::json!(order::visible(&d.items))
+                );
+                samples += 1;
+            }
+        }
+    }
+    println!("Isolated desktop button/drag/cancel cases passed={samples}");
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com {
+            CoUninitialize();
+        }
+    }
+    POINTER.set(None);
+}
+
+/// Synthetic wallpaper, demo names and a local test HWND only.
+/// For a documentation video set MACDOCK_DEMO_DIR to an empty folder.
+#[test]
+#[ignore]
+fn mixed_drag_demo() {
+    use std::io::Write;
+
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    crate::gfx::load_fonts();
+    let hwnd = super::create_window();
+    let mut d = setup(hwnd, "bottom", 1.75, 59.);
+    d.cfg.quick_actions = false;
+    d.cfg.music_controls = false;
+    d.cfg.magnify = 1.48;
+    d.cfg.pinned.clear();
+    let demo = crate::apps::tests::demo_items(true);
+    for (i, index) in [0, 1, 3, 7, 4, 8, 2, 5, 9].into_iter().enumerate() {
+        let (name, spec) = &demo[index];
+        let icon = crate::shell::icon(spec, 160)
+            .map(|p| crate::tile::native(p, 160))
+            .or_else(|| crate::gfx::monogram(name, 160));
+        let key = if i < 5 {
+            d.cfg.pinned.push(i.to_string());
+            format!("pin:{i}")
+        } else {
+            format!("run:{index}")
+        };
+        let mut it = Item::new(key, name.clone(), icon.map(Rc::new), 1.);
+        if i >= 5 || i == 1 {
+            it.wins.push(marker_window(hwnd));
+            it.dot = 1.;
+        }
+        if i == 2 {
+            it.icon = super::apps_icon().map(Rc::new);
+            it.name = "启动台".into();
+        }
+        d.items.push(it);
+    }
+    let out = std::env::var_os("MACDOCK_DEMO_DIR").map(std::path::PathBuf::from);
+    let mut writer = out.as_ref().map(|path| {
+        std::io::BufWriter::new(std::fs::File::create_new(path.join("drag.bgra")).unwrap())
+    });
+    let mut records = Vec::new();
+    d.fit_icons();
+    d.fit_window();
+    draw(&mut d, (-100., -100.));
+    let point = |i: usize| {
+        let it = &d.items[i];
+        let (x, y) = d.icon_xy(it.slot_x, it.size, 0.);
+        (x + it.size * 0.5, y + it.size * 0.5)
+    };
+    let (ax, ay) = point(6);
+    let (bx, _) = point(1);
+    let curve = |x: f64| {
+        let x = x.clamp(0., 1.);
+        x * x * (3. - 2. * x)
+    };
+    let mut dims = (0, 0);
+    for frame in 0..=269 {
+        let f = f64::from(frame);
+        let x = ax + 68. * (1. - curve((f - 7.) / 37.)) + (bx - ax) * curve((f - 83.) / 112.);
+        let y = ay
+            - 165. * (1. - curve((f - 7.) / 37.))
+            - 15. * ((curve((f - 83.) / 112.) * std::f64::consts::PI).sin())
+            - 160. * curve((f - 222.) / 34.);
+        let (px, py) = ((x * d.dpi).round() as i32, (y * d.dpi).round() as i32);
+        if frame == 68 {
+            assert!(d.handle(DockEv::Down(px, py)).is_none());
+            assert_eq!(d.pressed.as_deref(), Some("run:2"));
+        } else if frame == 204 {
+            assert!(d.handle(DockEv::Up(px, py)).is_none());
+            assert_eq!(d.items[1].key, "run:2");
+            assert_eq!(d.cfg.pinned, ["0", "1", "2", "3", "4"]);
+        }
+        draw(&mut d, (x, y));
+        if let Some(w) = writer.as_mut() {
+            // The idle Dock hands the last frame to DWM and frees its DIB.
+            // Repaint for export without changing that production policy.
+            if d.surface.is_none() {
+                let bottom = d.win_h - d.bottom_gap();
+                d.drawn.clear();
+                d.render(bottom - d.plate_h(), bottom);
+            }
+            let sf = d.surface.as_mut().unwrap();
+            if frame == 0 {
+                dims = (sf.w, sf.h);
+            }
+            assert_eq!(dims, (sf.w, sf.h));
+            records.push((px, py, d.dragging));
+            w.write_all(sf.bytes()).unwrap();
+        }
+    }
+    if let Some(path) = out {
+        let value = serde_json::json!({"dimensions":dims, "points":records});
+        std::fs::write(path.join("drag.json"), value.to_string()).unwrap();
+    }
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com {
+            CoUninitialize();
+        }
+    }
+    POINTER.set(None);
+}

@@ -1809,7 +1809,7 @@ impl MenuBar {
                     self.draw_text(&mut content, &t, self.font(400), cx, mid);
                     let gx = cx + if t.is_empty(){0.}else{(self.text_w(&t,self.font(400)) as f32+6.)*dpi};
                     if let Some((pct, ac, charging)) = self.battery {
-                        draw_battery(&mut content, gx, mid - 6.25 * dpi, 26.0 * dpi, 12.5 * dpi, pct, ac, charging);
+                        draw_battery(&mut content.as_mut(), gx, mid - 6.25 * dpi, 26.0 * dpi, 12.5 * dpi, pct, ac, charging);
                     } else {
                         self.draw_text(&mut content, "\u{E83F}", self.glyph_font(17.), cx+4.*dpi, mid);
                     }
@@ -1825,9 +1825,9 @@ impl MenuBar {
                 Item::Mini(_) => {}
                 Item::Net => match self.net {
                     Net::Wired => draw_wired(&mut content,cx,mid,dpi),
-                    Net::Wifi(b) => draw_wifi(&mut content, cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, b, false),
+                    Net::Wifi(b) => draw_wifi(&mut content.as_mut(), cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, b, false),
                     Net::WifiLimited => {
-                        draw_wifi(&mut content, cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, 0, true);
+                        draw_wifi(&mut content.as_mut(), cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, 0, true);
                         draw_bang(&mut content, cx + (17.0 + NET_BANG as f32 * 0.55) * dpi, mid - 6.25 * dpi, 12.5 * dpi);
                     }
                     Net::WiredLimited => {
@@ -2168,8 +2168,9 @@ fn draw_image(pm: &mut Pixmap, icon: &Pixmap, x: f32, mid: f32, size: f32) {
 fn draw_windows(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
     let edge = (15.*dpi).round();
     let pane = ((edge - (1.2*dpi).max(1.)) / 2.).floor();
+    let left = (x + 7.5 * dpi - edge * 0.5).round();
     for (i, j) in [(0.,0.),(1.,0.),(0.,1.),(1.,1.)] {
-        if let Some(path) = gfx::rrect(x.round()+i*(edge-pane), (mid-edge/2.).round()+j*(edge-pane), pane, pane, 0.45*dpi) {
+        if let Some(path) = gfx::rrect(left+i*(edge-pane), (mid-edge/2.).round()+j*(edge-pane), pane, pane, 0.45*dpi) {
             pm.fill_path(&path,&white(255),FillRule::Winding,Transform::identity(),None);
         }
     }
@@ -2216,7 +2217,7 @@ fn draw_cc(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
 }
 
 /// Wi-Fi as a dot and two arcs (macOS style); missing bars dimmed.
-pub fn draw_wifi(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, bars: u8, off: bool) {
+pub fn draw_wifi(pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, h: f32, bars: u8, off: bool) {
     let (cx, cy) = (x + w / 2.0, y + h * 0.95);
     let width = (h * 0.14).max(1.2);
     let stroke = Stroke { width, line_cap: LineCap::Round, ..Default::default() };
@@ -2260,7 +2261,7 @@ pub fn draw_bang(pm: &mut Pixmap, x: f32, y: f32, h: f32) {
 
 /// Wi-Fi with nothing connected: the dimmed fan crossed out.
 pub fn draw_wifi_slashed(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32) {
-    draw_wifi(pm, x, y, w, h, 0, true);
+    draw_wifi(&mut pm.as_mut(), x, y, w, h, 0, true);
     let width = (h * 0.14).max(1.2);
     let stroke = Stroke { width, line_cap: LineCap::Round, ..Default::default() };
     let (cx, s) = (x + w / 2.0, h * 0.5);
@@ -2312,7 +2313,7 @@ fn draw_wired(pm:&mut Pixmap,x:f32,mid:f32,dpi:f32) {
 }
 
 /// macOS battery: outline, fill by charge, terminal nub, bolt while plugged in.
-pub fn draw_battery(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, pct: u8, plugged: bool, charging: bool) {
+pub fn draw_battery(pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, h: f32, pct: u8, plugged: bool, charging: bool) {
     let nub_w = (w * 0.07).max(1.5);
     let body_w = w - nub_w - w * 0.03;
     let stroke = (h * 0.10).max(1.0);
@@ -2381,11 +2382,11 @@ mod net_icon_tests {
         let mut pm = Pixmap::new(w, h).unwrap();
         pm.fill(Color::from_rgba8(40, 44, 52, 255));
         let (y, ih) = (6.0 * s, 12.5 * s);
-        draw_wifi(&mut pm, 6.0 * s, y, 17.0 * s, ih, 3, false);
-        draw_wifi(&mut pm, 36.0 * s, y, 17.0 * s, ih, 0, true);
+        draw_wifi(&mut pm.as_mut(), 6.0 * s, y, 17.0 * s, ih, 3, false);
+        draw_wifi(&mut pm.as_mut(), 36.0 * s, y, 17.0 * s, ih, 0, true);
         draw_bang(&mut pm, (36.0 + 17.0 + NET_BANG as f32 * 0.55) * s, y, ih);
         draw_wifi_slashed(&mut pm, 66.0 * s, y, 17.0 * s, ih);
-        draw_wifi(&mut pm, 96.0 * s, y, 17.0 * s, ih, 1, false);
+        draw_wifi(&mut pm.as_mut(), 96.0 * s, y, 17.0 * s, ih, 1, false);
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
         let path = format!(r"{}/target/net_icons.png", env!("CARGO_MANIFEST_DIR"));
         assert!(crate::gfx::save_png(&path, w, h, pm.data()));
@@ -2445,4 +2446,32 @@ fn auto_hide_overlay_does_not_reserve_or_displace(){
         assert!(!unsafe{IsWindowVisible(hwnd).as_bool()});
     }
     b.shutdown();
+}
+
+#[test]
+fn windows_glyph_is_centered_in_the_highlight_slot() {
+    let mut worst = 0_f32;
+    for scale in [1., 1.25, 1.5, 1.75, 2., 2.25, 2.5, 3.] {
+        for left in [3., 6.5, 12.] {
+            let mut pm = Pixmap::new(256, 128).unwrap();
+            let origin = (left + PAD_X) as f32 * scale;
+            let mid = H as f32 * 0.5 * scale;
+            draw_windows(&mut pm, origin, mid, scale);
+            let (mut l, mut t, mut r, mut b) = (256, 128, 0, 0);
+            for (n, p) in pm.pixels().iter().enumerate() {
+                if p.alpha() == 0 { continue; }
+                let (x, y) = (n % 256, n / 256);
+                l = l.min(x);
+                t = t.min(y);
+                r = r.max(x + 1);
+                b = b.max(y + 1);
+            }
+            let center = (left + (2. * PAD_X + 15.) * 0.5) as f32 * scale;
+            assert!(r > l && b > t && r - l == b - t);
+            worst = worst.max(((l + r) as f32 * 0.5 - center).abs())
+                .max(((t + b) as f32 * 0.5 - mid).abs());
+        }
+    }
+    println!("24 logo placements, worst center error {worst:.3} px");
+    assert!(worst <= 0.501);
 }

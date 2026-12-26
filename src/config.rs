@@ -2,9 +2,13 @@
 
 use serde_json::{json, Map, Value};
 
+/// Empty until the first manual reordering. Bound stale entries across sessions.
+pub const ORDER_LIMIT: usize = 256;
+
 #[derive(Clone)]
 pub struct Config {
     pub pinned: Vec<String>,
+    pub dock_order: Vec<u64>,
     pub icon_size: f64,
     pub magnify: f64,
     /// Gap between the dock and the screen edge it sits on, in DIPs (0: the plate touches the edge).
@@ -28,6 +32,7 @@ pub struct Config {
     /// Slide the dock away until the pointer touches the bottom edge (no space reserved for it).
     pub auto_hide: bool,
     pub quick_actions: bool,
+    pub music_controls: bool,
     pub wheel_volume: bool,
     pub menu_logo: String,
     pub show_volume: bool,
@@ -352,6 +357,7 @@ impl Default for Config {
             .iter()
             .map(|s| s.to_string())
             .collect(),
+            dock_order: Vec::new(),
             icon_size: 38.0,
             magnify: 1.55,
             dock_gap: 5.0,
@@ -371,6 +377,7 @@ impl Default for Config {
             icon_tiles: false,
             auto_hide: false,
             quick_actions: true,
+            music_controls: true,
             wheel_volume: true,
             menu_logo: "windows".into(),
             show_volume: true,
@@ -505,6 +512,7 @@ impl Config {
         b("IconTiles", &mut c.icon_tiles);
         b("AutoHide", &mut c.auto_hide);
         b("QuickActions", &mut c.quick_actions);
+        b("MusicControls", &mut c.music_controls);
         b("WheelVolume", &mut c.wheel_volume);
         b("ShowVolume", &mut c.show_volume);
         b("NetSpeed", &mut c.net_speed);
@@ -617,6 +625,11 @@ impl Config {
         if let Some(Value::Object(o)) = v.remove("IconOverrides") {
             c.icon_overrides = o;
         }
+        if let Some(Value::Array(order)) = v.remove("DockOrder") {
+            for key in order.iter().filter_map(Value::as_u64).take(ORDER_LIMIT) {
+                if !c.dock_order.contains(&key) { c.dock_order.push(key); }
+            }
+        }
         if let Some(Value::Array(p)) = v.remove("Pinned") {
             c.pinned = p.iter().filter_map(|s| s.as_str().map(String::from)).collect();
         }
@@ -710,7 +723,11 @@ impl Config {
         }
         // written apart: one more key in the json! above overflows the macro's recursion limit
         m.insert("StageIconsOnly".into(),json!(self.stage_icons_only));
+        if !self.dock_order.is_empty() {
+            m.insert("DockOrder".into(), json!(self.dock_order));
+        }
         m.insert("QuickActions".into(), json!(self.quick_actions));
+        if !self.music_controls { m.insert("MusicControls".into(), json!(false)); }
         m.insert("WheelVolume".into(), json!(self.wheel_volume));
         m.insert("MenuLogo".into(), json!(self.menu_logo));
         m.insert("ShowVolume".into(), json!(self.show_volume));
@@ -950,6 +967,34 @@ mod tests {
         let bottom_small = icon_cross(DockEdge::Bottom, 800.0, 8.0, 40.0, 0.0);
         let bottom_big = icon_cross(DockEdge::Bottom, 800.0, 8.0, 70.0, 0.0);
         assert!(bottom_big < bottom_small);
+    }
+
+    #[test]
+    fn music_and_quick_actions_roundtrip_independently() {
+        for music in [true, false] {
+            for quick in [true, false] {
+                let v = json!({"AppsInDock":true,"QuickActions":quick,"MusicControls":music});
+                let c = Config::from_value(Some(v)).unwrap();
+                let c = Config::from_value(Some(c.to_value())).unwrap();
+                assert_eq!((c.music_controls,c.quick_actions),(music,quick));
+            }
+        }
+    }
+
+    #[test]
+    fn manual_order_is_opt_in_bounded_and_independent_of_pin_membership() {
+        let mut old = json!({"AppsInDock":true,"Pinned":["A.exe","B.exe"],"Custom":42});
+        let first = Config::from_value(Some(old.clone())).unwrap();
+        assert!(first.dock_order.is_empty() && first.to_value().get("DockOrder").is_none());
+        old["DockOrder"] = json!([u64::MAX,1,1,null,"unknown",-2,2]);
+        let restored = Config::from_value(Some(old)).unwrap();
+        assert_eq!(restored.dock_order, [u64::MAX,1,2]);
+        assert_eq!(restored.pinned, first.pinned);
+        let output = restored.to_value();
+        assert_eq!(output["Custom"],42);
+        assert_eq!(Config::from_value(Some(output)).unwrap().dock_order, restored.dock_order);
+        let huge = json!({"AppsInDock":true,"DockOrder":(0..4096).collect::<Vec<_>>()});
+        assert_eq!(Config::from_value(Some(huge)).unwrap().dock_order.len(), ORDER_LIMIT);
     }
 
     #[test]

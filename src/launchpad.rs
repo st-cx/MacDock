@@ -733,7 +733,9 @@ impl Content for Launchpad {
         let my = sy + SEARCH_H / 2.0;
         let caret_on = self.focus && (self.blink.elapsed().as_millis() / BLINK_MS) % 2 == 0;
         let caret = (ACCENT.0, ACCENT.1, ACCENT.2, 255);
-        if self.query.is_empty() {
+        if ui.composing_search(&self.query, sx + 30., my, SEARCH_W - 44., 13., white(0xF2)) {
+            ui.glyph(sx + 16., my, '\u{E721}', 11.5, white(0xB3));
+        } else if self.query.is_empty() {
             let label = t("Search");
             let lw = ui.text_w(label, 13.0, 400);
             let (centre, left) = ((w - lw - 20.0) / 2.0, sx + 10.0);

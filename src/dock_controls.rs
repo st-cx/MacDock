@@ -40,7 +40,7 @@ impl Button {
 
 #[derive(Clone,Copy)]
 pub(super) struct Layout {
-    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, wing:f64, rise:f64, compact:bool, quick:bool,
+    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, wing:f64, rise:f64, compact:bool, quick:bool, music:bool,
 }
 
 impl Layout {
@@ -50,13 +50,26 @@ impl Layout {
         let inset=((free-3.*pitch-12.)*0.32).clamp(12.,22.);
         if free<inset+3.*pitch+26. {return None;}
         let anchor=free-8.;
-        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,wing:0.,rise:0.,compact:false,quick:true})
+        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,wing:0.,rise:0.,compact:false,quick:true,music:true})
     }
 
     pub(super) fn quick_actions(mut self, enabled:bool) -> Self {
         self.quick = enabled;
         if !enabled { self.wing = 0.; }
         self
+    }
+
+    pub(super) fn music_controls(mut self, enabled: bool) -> Self {
+        self.music = enabled;
+        if !enabled {
+            self.extra = 0.;
+            self.rise = 0.;
+        }
+        self
+    }
+
+    fn enabled(self, idx: usize) -> bool {
+        if idx == 0 { self.music } else { self.quick }
     }
 
     pub fn wave_visible(self)->bool {self.extra>=118. && self.height>=43.}
@@ -113,7 +126,7 @@ impl Layout {
         }
         if (y-self.cy).abs()>self.height*0.5 {return None}
         for (idx,(start,_)) in self.groups().into_iter().enumerate(){
-            if idx == 1 && !self.quick { continue; }
+            if !self.enabled(idx) { continue; }
             let left=if idx==0 {self.left}else{start};
             let width=self.width(idx);
             if (left..=left+width).contains(&x) {
@@ -128,7 +141,7 @@ impl Layout {
     }
 
     fn groups(self)->[(f64,&'static [Button]);2] {
-        [(self.left+self.transport(),&[Previous,PlayPause,Next]),(self.right,if !self.quick {&[]} else if self.wing>0. {&[Desktop,Overview,Snip,Lock]}else{&[Desktop,Overview]})]
+        [(self.left+self.transport(),if self.music {&[Previous,PlayPause,Next]} else {&[]}),(self.right,if !self.quick {&[]} else if self.wing>0. {&[Desktop,Overview,Snip,Lock]}else{&[Desktop,Overview]})]
     }
 
     pub(super) fn hit(self,x:f64,y:f64)->Option<Button> {
@@ -314,7 +327,7 @@ impl Panels {
         let mut next=[0.;2];
         if let Some(l)=layout {
             for (i,cx) in [l.free-8.,l.right].into_iter().enumerate() {
-                if i == 1 && !l.quick {continue;}
+                if !l.enabled(i) {continue;}
                 let dist=((x-cx)/128.).hypot((y-l.cy)/(l.height*1.22));
                 let t=(1.-dist).clamp(0.,1.) as f32;
                 next[i]=t*t*(3.-2.*t);
@@ -471,7 +484,7 @@ impl Panels {
     fn prepare(&mut self,layout:Layout,base:Transform,dpi:f32,scene:Option<(&Pixmap,f32,f32)>,generation:u64,tint:Tint) {
         let h=layout.height as f32;
         for (idx,(start,_)) in layout.groups().into_iter().enumerate() {
-            if idx == 1 && !layout.quick { self.layers[1] = None; continue; }
+            if !layout.enabled(idx) { self.layers[idx] = None; continue; }
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
@@ -537,7 +550,8 @@ impl Panels {
                             hwnd:windows::Win32::Foundation::HWND,dpi:f32,
                             scene:Option<(&Pixmap,f32,f32)>,generation:u64,tint:Tint)->bool {
         use windows::Win32::Foundation::RECT;
-        if self.layers[0].as_ref().is_none_or(|v|v.0.h!=((layout.height+layout.rise) as f32*dpi).round() as u32) {return false;}
+        if self.layers[0].is_some() != layout.music { return false; }
+        if layout.music && self.layers[0].as_ref().is_none_or(|v|v.0.h!=((layout.height+layout.rise) as f32*dpi).round() as u32) {return false;}
         let mut dirty=[RECT::default();2];
         // Resize just the right glass. Clear the union so retracting never leaves a tail.
         if self.layers[1].is_some() != layout.quick { return false; }
@@ -551,8 +565,9 @@ impl Panels {
         let stride=surface.w as usize*4;
         // Only the left group breathes. Pointer, press and reveal changes still
         // invalidate both groups, even when they fall on the same tick as a beat.
-        let count=if !layout.quick || (old_width==new_width && self.last_composite==Some(self.revision)) {1}else{2};
+        let count=if !layout.quick || (layout.music && old_width==new_width && self.last_composite==Some(self.revision)) {1}else{2};
         for (idx,slot) in self.layers.iter().take(count).enumerate(){
+            if !layout.enabled(idx) { continue; }
             let Some((k,_,_,_))=slot else{return false};
             let width=if idx==1 {old_width.max(k.w)}else{k.w};
             let r=RECT{left:k.x,top:k.y,right:k.x+width as i32,bottom:k.y+k.h as i32};
@@ -565,7 +580,7 @@ impl Panels {
             }
         }
         self.composite(layout,&mut surface.pixmap(),dpi,count);
-        let ok=dirty.into_iter().take(count).all(|r|surface.present_dirty(hwnd,r));
+        let ok=dirty.into_iter().take(count).filter(|r|r.right>r.left && r.bottom>r.top).all(|r|surface.present_dirty(hwnd,r));
         self.last_composite=ok.then_some(self.revision);
         ok
     }
@@ -573,7 +588,7 @@ impl Panels {
     fn composite(&mut self,layout:Layout,pm:&mut PixmapMut,dpi:f32,count:usize){
         let h=layout.height as f32;
         for (idx,(_,buttons)) in layout.groups().into_iter().take(count).enumerate() {
-            if idx == 1 && !layout.quick { self.layers[1] = None; continue; }
+            if !layout.enabled(idx) { self.layers[idx] = None; continue; }
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
@@ -1359,4 +1374,29 @@ fn hide_quick_actions_keeps_player_and_releases_hit_targets() {
     assert!(hidden.hit(right, 64.).is_none());
     assert!(hidden.light_at(right, 64.).is_none());
     assert!(hidden.hit(hidden.left + 16., 64.).is_some());
+}
+
+#[test]
+fn left_and_right_groups_have_independent_hit_and_paint_areas() {
+    let base = Layout::new(1250., 110., 48., 350.).unwrap().expanded(true).extend(1.).lift(1.);
+    for music in [true, false] {
+        for quick in [true, false] {
+            let layout = base.music_controls(music).quick_actions(quick);
+            let x = base.groups()[0].0 + 12.;
+            let y = base.cy;
+            assert_eq!(layout.hit(x, y).is_some(), music);
+            assert_eq!(layout.light_at(x, y).is_some(), music);
+            assert_eq!(layout.over_song(x, y), music);
+            assert_eq!(layout.wave_visible(), music);
+            assert_eq!(layout.hit(base.right + 12., y).is_some(), quick);
+            assert_eq!(layout.light_at(base.right + 12., y).is_some(), quick);
+            let mut panels = Panels::default();
+            let mut pm = Pixmap::new(1250, 160).unwrap();
+            panels.draw(layout, &mut pm.as_mut(), Transform::identity(), 1., None, 1, None);
+            let visible = |left: bool| pm.data().as_chunks::<4>().0.iter().enumerate()
+                .any(|(i,p)| p[3] != 0 && ((i % 1250 < 625) == left));
+            assert_eq!(visible(true), music);
+            assert_eq!(visible(false), quick);
+        }
+    }
 }

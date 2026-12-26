@@ -19,7 +19,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use crate::display::Display;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA};
 
 use crate::config::DockEdge;
@@ -35,6 +35,7 @@ use crate::{push, taskbar, tile, Ev};
 // Bottom plate at 38 DIP: 47 pitch, 61 high, 12 DIP end caps before
 // the transparent pixels of each icon. Leave space below for running dots.
 mod material;
+mod order;
 const PAD: f64 = 9.0;
 const RADIUS: f64 = 26.0;
 const PAD_X: f64 = 12.0;
@@ -98,8 +99,9 @@ const DOT_STEP: f64 = 6.5;
 
 pub enum DockEv {
     Wake,
-    Down,
-    Up,
+    Down(i32, i32),
+    Up(i32, i32),
+    CancelPress,
     RightUp,
     /// the wheel button was let go: another window of the app under it
     MiddleUp,
@@ -328,8 +330,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             if TRACKING.get() == h.0 as isize { TRACKING.set(0); }
             ev(h, DockEv::Wake);
         }
-        WM_LBUTTONDOWN => ev(h, DockEv::Down),
-        WM_LBUTTONUP => ev(h, DockEv::Up),
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let x = l.0 as i16 as i32;
+            let y = (l.0 >> 16) as i16 as i32;
+            ev(h, if msg == WM_LBUTTONDOWN { DockEv::Down(x, y) } else { DockEv::Up(x, y) });
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => ev(h, DockEv::CancelPress),
         WM_RBUTTONUP => ev(h, DockEv::RightUp),
         WM_MBUTTONUP => ev(h, DockEv::MiddleUp),
         WM_MOUSEWHEEL => {
@@ -499,7 +505,7 @@ struct Item {
     /// the last flash of this app's request; a flash soon after its bounces ended is the same request
     attention_last: Option<Instant>,
     attention_pending: bool,
-    last_badge: Option<(u32,i64)> ,
+    last_badge: Option<(u32, i64)>,
     dot: f64,
     /// how many running dots are drawn, eased towards the window count (1.0 ..= MAX_DOTS)
     dots: f64,
@@ -510,15 +516,31 @@ struct Item {
 }
 
 impl Item {
-    fn alert(&mut self,now:Instant,new_message:bool,reduce:bool)->bool{
-        if !new_message && (self.attention || self.attention_last.is_some_and(|t|
-            now.saturating_duration_since(t)<Duration::from_secs_f64(ATTENTION_CYCLE*5.))) {return false;}
-        self.attention_last=Some(now);
-        self.attention_pending=true;
-        self.attention_started=now;
+    // Repeated FlashWindowEx timer pulses alone do not distinguish messages.
+    // A rising unread count or a newer toast is a separate, stronger signal.
+    fn alert(&mut self, now: Instant, new_message: bool, reduce: bool) -> bool {
+        let previous = self.attention_last.replace(now);
+        if !new_message && (self.attention || previous.is_some_and(|t|
+            now.saturating_duration_since(t) < Duration::from_millis(1800))) {
+            return false;
+        }
+        self.attention_pending = true;
+        self.attention_started = now;
         self.attention = !reduce;
         true
     }
+
+    fn new_unread(&mut self, title_count: u32, latest: i64) -> bool {
+        // The first notification poll is asynchronous. Do not replay older
+        // Action Center history, even if it arrives after the window list.
+        let Some((count, at)) = self.last_badge else {
+            self.last_badge = Some((title_count, latest.max(badges::now_filetime())));
+            return false;
+        };
+        self.last_badge = Some((title_count, at.max(latest)));
+        title_count > count || latest > at
+    }
+
     fn acknowledge(&mut self){
         self.attention=false;
         self.attention_pending=false;
@@ -1086,6 +1108,7 @@ pub struct Dock {
     pressed: Option<String>,
     press_pt: (f64, f64),
     dragging: bool,
+    drag_origin: Vec<u64>,
     drag_out: bool,
     drag_x: f64,
     // the last foreground window that isn't ours
@@ -1355,7 +1378,7 @@ impl Dock {
             fullscreen: false, full_owner: None, fs_edge_since: None,
             sig: String::new(), refreshes: 0, appbar: false, reserved: None,
             hide: 0.0, peek_until: now, last_near: now, last_cross: None,
-            control_press: None, control_hover: None, panels:Default::default(), pressed: None, press_pt: (0.0, 0.0), dragging: false, drag_out: false, drag_x: 0.0,
+            control_press: None, control_hover: None, panels:Default::default(), pressed: None, press_pt: (0.0, 0.0), dragging: false, drag_origin: Vec::new(), drag_out: false, drag_x: 0.0,
             last_app: unsafe { GetForegroundWindow() },
             seen: None, toasts: Arc::default(), look_pending: false, fan_hover: None, spring: None, snow: crate::dock_snow::Pile::new(), batt_drawn: (u64::MAX, 0, false), tiles_seen: 0, dl_dir: None, dl_icon: None, trash_icon: None,
         }
@@ -1498,7 +1521,7 @@ impl Dock {
     pub fn mirror_config(&mut self, cfg: &Config, relayout: bool) {
         let old = std::mem::replace(&mut self.cfg, cfg.clone());
         self.settings_changed(&old, relayout);
-        if old.pinned != cfg.pinned || old.recent != cfg.recent || old.icon_overrides != cfg.icon_overrides {
+        if old.pinned != cfg.pinned || old.dock_order != cfg.dock_order || old.recent != cfg.recent || old.icon_overrides != cfg.icon_overrides {
             self.refresh(false);
             for i in 0..self.items.len() {
                 let key = &self.items[i].key;
@@ -1546,7 +1569,14 @@ impl Dock {
             self.drawn.clear();
             self.wake();
         }
-        if old.quick_actions != self.cfg.quick_actions {
+        if old.quick_actions != self.cfg.quick_actions || old.music_controls != self.cfg.music_controls {
+            if !self.cfg.music_controls {
+                self.music_clock(false);
+                self.panels.sync(self.hwnd, false);
+                self.panels.inside = false;
+            }
+            self.drawn.clear();
+            self.wake();
             self.control_press = None;
             self.control_hover = None;
             self.panels.point(None);
@@ -1832,12 +1862,9 @@ impl Dock {
     /// Take the dock off the screen under a full-screen app.
     fn conceal(&mut self) {
         previews_hide();
-        if self.pressed.take().is_some() {
-            unsafe {
-                let _ = ReleaseCapture();
-            }
+        if self.pressed.is_some() || self.control_press.is_some() {
+            self.cancel_drag();
         }
-        self.dragging = false;
         self.hovered = None;
         self.music_clock(false);
         self.panels.sync(self.hwnd,false);
@@ -2132,6 +2159,28 @@ impl Dock {
                 continue;
             }
             let mut it = old.remove(&key).unwrap_or_else(|| self.running_item(key, app));
+            // A profile AppID identifies a window, but is not necessarily a
+            // launchable shell target. Use the same shortcut for drawing and
+            // "Keep in Dock". Do not alter the running window's grouping key.
+            if let Some(pin) = app.exe.as_deref().zip(app.window_aumid.as_deref())
+                .and_then(|(exe, id)| crate::pins::running_link(exe, id))
+            {
+                if it.launch.as_ref() != Some(&pin.path) {
+                    if let Some(icon) = self.app_icon(&it.key, &pin.path, app.exe.as_deref()) {
+                        it.icon = Some(icon);
+                    }
+                    it.launch = Some(pin.path);
+                    it.profile_directory = Some(pin.directory);
+                    self.drawn.clear();
+                }
+            } else if it.profile_directory.take().is_some() {
+                // A previously matched pin disappeared, changed target or
+                // became ambiguous. Stop using the old shortcut immediately.
+                let original = self.running_item(it.key.clone(), app);
+                it.launch = original.launch;
+                it.icon = original.icon;
+                self.drawn.clear();
+            }
             it.wins.clear();
             it.wins.push(w);
             next.push(it);
@@ -2189,8 +2238,6 @@ impl Dock {
                 next.push(d);
             }
         }
-        // A single divider separates apps from Downloads, batteries and Trash.
-        let tail = next.len();
         if self.cfg.show_trash {
             let mut trash = old.remove("trash").unwrap_or_else(|| {
                 let mut t = Item::new("trash".into(), "Recycle Bin".into(), self.trash_icon.clone(), 1.0);
@@ -2203,15 +2250,17 @@ impl Dock {
             }
             next.push(trash);
         }
-        for it in &mut next {
-            it.sep_before = false;
+        // Keep stable group ownership while matching windows. Rearrange
+        // only the final tiles, including when a slow drag spans a refresh.
+        for it in &mut next { it.leaving = false; }
+        if self.dragging {
+            let live: Vec<_> = old_order.iter().map(|s| order::id(s)).collect();
+            order::arrange(&mut next, &live);
+        } else {
+            order::arrange(&mut next, &self.cfg.dock_order);
         }
 
-        let first_tail = next[..tail].iter().position(|i| i.batteries || i.stack).unwrap_or(tail);
-        if let Some(first)=next.get_mut(first_tail){first.sep_before=first_tail>0;}
-
         for it in &mut next {
-            it.leaving = false;
             if initial {
                 it.presence = 1.0;
                 it.presence_velocity = 0.;
@@ -2238,7 +2287,8 @@ impl Dock {
             if let Some(mut gone) = old.remove(key) {
                 gone.leaving = true;
                 gone.wins.clear();
-                let at=i.min(next.len().saturating_sub(usize::from(self.cfg.show_trash)));
+                let at = i.min(next.len());
+                gone.sep_before = false;
                 next.insert(at, gone);
             }
         }
@@ -2367,6 +2417,7 @@ impl Dock {
             let mut n = it.wins.iter().map(|w| badges::from_title(&w.title)).max().unwrap_or(0);
             let front=it.wins.iter().any(|w|w.hwnd==fg || w.hwnd==root);
             let mut latest=0;
+            let title_count = n;
             if let Some(a) = &it.aumid {
                 // While in front, the app owns its own unread state.
                 let at = seen.at(a);
@@ -2381,10 +2432,7 @@ impl Dock {
                 }
                 n = n.max(fresh);
             }
-            // Do not replay existing notifications at startup. A newer
-            // timestamp counts even when a toast replaced an older one.
-            let rising=it.last_badge.replace((n,latest)).is_some_and(|(count,at)|
-                n>count || (at>0 && latest>at));
+            let rising = it.new_unread(title_count, latest);
             if front || it.wins.is_empty() {
                 if it.attention_pending{it.acknowledge();changed=true;}
             } else if rising && !it.leaving {
@@ -2406,7 +2454,7 @@ impl Dock {
             return;
         }
         let Some(it) = self.items.iter_mut().find(|i| !i.leaving && i.wins.iter().any(|w| w.hwnd == h)) else { return };
-        // Periodic flash messages must not keep moving the debounce deadline.
+        // A sustained timer request counts once until a quiet gap or a genuine new message.
         if !it.alert(Instant::now(),false,self.cfg.reduce_motion){return;}
         self.peek(ATTENTION_CYCLE * 5.0);
         self.wake();
@@ -2426,7 +2474,11 @@ impl Dock {
 
     fn item_at(&self, x: f64) -> Option<usize> {
         let g = self.gap() / 2.0;
+        // Prefer the icon that is actually visible. A very fast second grab
+        // can land in the gap of the settling spring before it gets there.
         self.items.iter().position(|i| !i.leaving && x >= i.x - g && x < i.x + i.size * i.wide + g)
+            .or_else(|| self.items.iter().position(|i| i.displaced && !i.leaving
+                && x >= i.slot_x && x < i.slot_x + i.size * i.wide))
     }
 
     fn index_of(&self, key: &str) -> Option<usize> {
@@ -2434,7 +2486,7 @@ impl Dock {
     }
 
     fn controls(&self) -> Option<controls::Layout> {
-        if self.edge().vertical() || self.fullscreen {return None;}
+        if self.edge().vertical() || self.fullscreen || !(self.cfg.music_controls || self.cfg.quick_actions) {return None;}
         let rest=(self.win_w-self.width(|_|1.))*0.5-self.along_pad();
         let zoom=self.profile.zoom.unwrap_or(self.cfg.magnify);
         // Keep both groups fixed even when an end icon is magnified.
@@ -2442,7 +2494,7 @@ impl Dock {
         let free=(rest-reserve).min(self.plate_left)
             .min(self.win_w-self.plate_left-self.plate_w);
         let cy=self.win_h-self.bottom_gap()-self.plate_h()*0.5;
-        controls::Layout::new(self.win_w,cy,self.plate_h(),free).map(|l|l.expanded(self.panels.media.is_some()).extend(self.panels.wing()).lift(self.panels.lift()).quick_actions(self.cfg.quick_actions))
+        controls::Layout::new(self.win_w,cy,self.plate_h(),free).map(|l|l.expanded(self.panels.media.is_some()).extend(self.panels.wing()).lift(self.panels.lift()).quick_actions(self.cfg.quick_actions).music_controls(self.cfg.music_controls))
     }
 
     fn music_clock(&mut self, active:bool) {
@@ -2469,9 +2521,9 @@ impl Dock {
         })
     }
 
-    fn on_down(&mut self) {
+    fn on_down(&mut self, p: (f64, f64)) {
+        if self.dragging { self.cancel_drag(); }
         previews_hide();
-        let p = self.cursor();
         self.press_pt = p;
         self.control_press=self.control_at(p);
         // Do not fire an invisible transport button on a fast click into the title.
@@ -2497,58 +2549,58 @@ impl Dock {
         self.wake();
     }
 
-    /// Called every frame while an item is pressed: start a drag, follow it, reorder pinned items.
-    fn track_drag(&mut self) {
-        let Some(key) = self.pressed.clone() else { return };
-        let Some(from) = self.index_of(&key) else {
-            self.pressed = None;
+    fn release_pointer(&self) {
+        unsafe {
+            if GetCapture() == self.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    fn cancel_drag(&mut self) {
+        self.pressed = None;
+        self.control_press = None;
+        if self.dragging {
+            order::arrange(&mut self.items, &self.drag_origin);
+            for it in &mut self.items { it.displaced = true; }
+        }
+        self.dragging = false;
+        self.drag_out = false;
+        self.drag_origin.clear();
+        self.release_pointer();
+        self.wake();
+    }
+
+    /// Use the button position even if down and up occur between two frames.
+    fn track_drag(&mut self, (mx, my): (f64, f64), release: bool) {
+        let Some(key) = self.pressed.as_ref() else { return };
+        let Some(from) = self.index_of(key).filter(|&i| !self.items[i].leaving) else {
+            self.cancel_drag();
             return;
         };
-        let (mx, my) = self.cursor();
         if !self.dragging {
-            let (dx, dy) = ((mx - self.press_pt.0).abs(), (my - self.press_pt.1).abs());
-            if self.items[from].pinned() && (dx > 8.0 || dy > 8.0) {
-                self.dragging = true;
-            } else {
-                return;
-            }
+            let dx = (mx - self.press_pt.0).abs();
+            let dy = (my - self.press_pt.1).abs();
+            if dx <= 8. && dy <= 8. { return; }
+            self.drag_origin = order::visible(&self.items);
+            self.dragging = true;
+            self.fan_hover = None;
         }
         self.drag_x = self.along(mx, my);
         let (px, py, pw, _) = self.plate_box();
         self.drag_out = match self.edge() {
-            DockEdge::Bottom => my < py - 60.0,
-            DockEdge::Left => mx > px + pw + 60.0,
-            DockEdge::Right => mx < px - 60.0,
+            DockEdge::Bottom => my < py - 60. && self.press_pt.1 - my > 40.,
+            DockEdge::Left => mx > px + pw + 60. && mx - self.press_pt.0 > 40.,
+            DockEdge::Right => mx < px - 60. && self.press_pt.0 - mx > 40.,
         };
-        // reorder as the dragged icon passes a neighbour's centre
-        if self.drag_out { return; }
-        let mut dest = from;
-        for oi in 0..self.items.len() {
-            let other = &self.items[oi];
-            if oi == from || !other.pinned() || other.leaving {
-                continue;
-            }
-            let c = other.slot_x + other.size / 2.0;
-            let dead_zone = (other.size * 0.075).min(4.);
-            if (oi > from && self.drag_x > c + dead_zone) || (oi < from && self.drag_x < c - dead_zone) {
-                if oi.abs_diff(from)>dest.abs_diff(from) { dest = oi; }
-            }
-        }
-        if from != dest {
-            for item in &mut self.items[from.min(dest)..=from.max(dest)] {
-                item.displaced = item.key != key;
-            }
-            let it = self.items.remove(from);
-            self.items.insert(dest, it);
+        if !self.drag_out {
+            order::slide(&mut self.items, from, self.drag_x, release);
         }
     }
 
-    fn on_up(&mut self) -> Option<Act> {
-        unsafe {
-            let _ = ReleaseCapture();
-        }
-        if let Some(button)=self.control_press.take() {
-            let p=self.cursor();
+    fn on_up(&mut self, p: (f64, f64)) -> Option<Act> {
+        self.release_pointer();
+        if let Some(button) = self.control_press.take() {
             if self.control_at(p)==Some(button) && (p.0-self.press_pt.0).hypot(p.1-self.press_pt.1)<8. {
                 self.panels.skip(button);
                 button.run(self.panels.media.as_ref());
@@ -2556,24 +2608,33 @@ impl Dock {
             self.wake();
             return None;
         }
+        self.track_drag(p, true);
         let key = self.pressed.take()?;
         self.wake();
         let idx = self.index_of(&key)?;
         if self.dragging {
-            self.dragging = false;
             if self.drag_out {
-                self.unpin(idx);
+                // Dragging out may unpin a pin. Never quit a background app,
+                // erase a recent item or hide a system tile by accident.
+                let pinned = self.items[idx].pinned();
+                self.cancel_drag();
+                if pinned {
+                    if let Some(i) = self.index_of(&key) { self.unpin(i); }
+                }
             } else {
+                self.dragging = false;
                 let item = &mut self.items[idx];
-                item.x = self.drag_x - item.size*0.5;
+                item.x = self.drag_x - item.size * item.wide * 0.5;
                 item.shift_velocity = 0.;
                 item.displaced = true;
-                self.cfg.pinned = self.items.iter().filter(|i| i.pinned() && !i.leaving).filter_map(|i| i.launch.clone()).collect();
-                self.persist();
+                if order::commit(&mut self.cfg, &self.items, &self.drag_origin) {
+                    self.persist();
+                }
+                self.drag_origin.clear();
             }
             return None;
         }
-        let (mx, my) = self.cursor();
+        let (mx, my) = p;
         let outside = match self.edge() {
             DockEdge::Bottom => my < 0.0 || my > self.win_h + 2.0,
             DockEdge::Left | DockEdge::Right => mx < 0.0 || mx > self.win_w + 2.0 || my < 0.0 || my > self.win_h + 2.0,
@@ -2770,6 +2831,8 @@ impl Dock {
 
     fn unpin(&mut self, i: usize) {
         let Some(l) = self.items[i].launch.clone() else { return };
+        let run = self.items[i].wins.first().map(|w| format!("run:{}", running_identity(w)));
+        order::transfer(&mut self.cfg, &self.items[i].key, run.as_deref());
         self.cfg.pinned.retain(|p| !eq_ic(p, &l));
         self.persist();
         self.items[i].leaving = true;
@@ -2778,10 +2841,19 @@ impl Dock {
 
     /// Keep an app (shell:AppsFolder\… or a path) in the dock, at the end of the pinned ones.
     pub fn replace_pins(&mut self, list: Vec<String>) {
-        self.cfg.pinned = list;
+        order::replace_pins(&mut self.cfg, list);
         self.persist();
         self.refresh(true);
         self.wake();
+    }
+
+    pub fn unpin_spec(&mut self, spec: &str) {
+        if let Some(i) = self.items.iter().position(|it|
+            it.pinned() && !it.leaving && it.launch.as_deref().is_some_and(|s| eq_ic(s, spec)))
+        {
+            self.unpin(i);
+            self.wake();
+        }
     }
 
     pub fn pin(&mut self, spec: &str) {
@@ -2796,6 +2868,8 @@ impl Dock {
 
     fn keep(&mut self, i: usize) {
         let Some(l) = self.items[i].launch.clone() else { return };
+        let pin = format!("pin:{}", l.to_lowercase());
+        order::transfer(&mut self.cfg, &self.items[i].key, Some(&pin));
         self.cfg.pinned.push(l);
         self.persist();
         // it reappears as a pinned item right away, in the same spot of the running list's order
@@ -3311,7 +3385,7 @@ impl Dock {
             return;
         }
         if self.pressed.is_some() {
-            self.track_drag();
+            self.track_drag(self.cursor(), false);
         }
         let t = self.clock.elapsed().as_secs_f64();
         let dt = (t - self.last_t).clamp(0.0, 0.05);
@@ -3461,7 +3535,7 @@ impl Dock {
         settled &= self.focus_shift == goal;
         self.plate_left = margin + self.focus_shift;
         // A temporary change in magnification must not drop the player subscription.
-        let wants_music=!self.edge().vertical() && !self.fullscreen && self.win_w>=360.;
+        let wants_music=self.cfg.music_controls && !self.edge().vertical() && !self.fullscreen && self.win_w>=360.;
         #[cfg(test)]
         let wants_music=wants_music && render_regression::POINTER.get().is_none();
         self.panels.sync(self.hwnd,wants_music);
@@ -4126,12 +4200,29 @@ impl Dock {
             if let Some(r) = r {
                 let mut paint = Paint::default();
                 paint.set_color(if dark_ink { Color::from_rgba8(32,32,32,0x66) } else { white(0x74) });
-                pm.fill_rect(r, &paint, base, None);
+                // A one-DIP divider may straddle two pixels with no fully
+                // covered pixel. Avoid tiny-skia's empty hairline span.
+                pm.fill_path(&PathBuilder::from_rect(r), &paint, FillRule::Winding, base, None);
             }
         }
 
         // the dragged icon is drawn last so it floats over its neighbours
         let last=pressed_key.as_ref().and_then(|k|self.items.iter().position(|i| &i.key==k));
+        if self.dragging && !self.drag_out {
+            if let Some(it) = last.and_then(|i| self.items.get(i)) {
+                let (x,y) = icon_at(it.slot_x, it.size, 0.);
+                let size = it.size as f32;
+                let w = size * it.wide as f32;
+                if let Some(slot) = gfx::rrect(x as f32, y as f32, w, size, size * 0.23) {
+                    let mut paint = Paint::default();
+                    paint.set_color(Color::from_rgba8(20, 18, 16, 40));
+                    pm.fill_path(&slot, &paint, FillRule::Winding, base, None);
+                    paint.set_color(white(118));
+                    let edge = tiny_skia::Stroke { width: (1.25 / dpi) as f32, ..Default::default() };
+                    pm.stroke_path(&slot, &paint, &edge, base, None);
+                }
+            }
+        }
         let order=(0..self.items.len()).filter(|&i| Some(i)!=last).chain(last);
         let mut badges_to_draw = Vec::new();
         // Explicit festive mode retains coloured lights; automatic weather
@@ -4144,7 +4235,7 @@ impl Dock {
             }
             let is_pressed = pressed_key.as_deref() == Some(it.key.as_str());
             let bounce = it.bounce_offset(b);
-            let along = if is_pressed && self.dragging { self.drag_x - it.size / 2.0 } else { it.x };
+            let along = if is_pressed && self.dragging { self.drag_x - it.size * it.wide / 2.0 } else { it.x };
             let (ix, iy) = icon_at(along, it.size, bounce);
             let opacity = if is_pressed {
                 if self.dragging { if self.drag_out { 0.45 } else { 0.9 } } else { 0.6 }
@@ -4333,8 +4424,15 @@ impl Dock {
     pub fn handle(&mut self, e: DockEv) -> Option<Act> {
         match e {
             DockEv::Wake => self.wake(),
-            DockEv::Down => self.on_down(),
-            DockEv::Up => return self.on_up(),
+            DockEv::Down(x,y) => self.on_down((x as f64 / self.dpi, y as f64 / self.dpi)),
+            DockEv::Up(x,y) => return self.on_up((x as f64 / self.dpi, y as f64 / self.dpi)),
+            DockEv::CancelPress => {
+                // ReleaseCapture posts a notification for an ordinary up too.
+                // It can only cancel an active press that no longer owns capture.
+                if (self.pressed.is_some() || self.control_press.is_some()) && unsafe { GetCapture() } != self.hwnd {
+                    self.cancel_drag();
+                }
+            }
             DockEv::RightUp => return self.context_menu(),
             DockEv::Refresh => {
                 // Keep event-driven updates immediate, stagger periodic scans when idle.
@@ -4964,17 +5062,37 @@ mod apps_icon_tests {
 mod render_regression;
 
 #[test]
-fn attention_deadline_is_not_postponed_by_flashing(){
-    let mut item=Item::new("sample".into(),"Sample".into(),None,1.);
-    let t=Instant::now();
-    assert!(item.alert(t,false,false));
-    for i in 1..=5{assert!(!item.alert(t+Duration::from_secs(i),false,false));}
-    item.attention=false;
+fn periodic_flash_is_not_a_new_message_but_a_new_unread_is() {
+    let mut item = Item::new("sample".into(), "Sample".into(), None, 1.);
+    let t = Instant::now();
+    assert!(item.alert(t, false, false));
+    for second in 1..=10 {
+        if second == 6 { item.attention = false; }
+        assert!(!item.alert(t + Duration::from_secs(second), false, false));
+    }
     assert!(item.attention_pending);
-    assert!(item.alert(t+Duration::from_millis(5600),false,false));
-    assert!(item.alert(t+Duration::from_millis(5700),true,false));
+    assert!(item.alert(t + Duration::from_millis(10100), true, false));
+    assert!(item.attention);
+    item.attention = false;
+    assert!(item.alert(t + Duration::from_secs(13), false, false));
     item.acknowledge();
     assert!(!item.attention && !item.attention_pending);
-    assert!(item.alert(t+Duration::from_secs(6),false,true));
+    assert!(item.alert(t + Duration::from_secs(14), false, true));
     assert!(!item.attention && item.attention_pending);
+}
+
+#[test]
+fn newer_toast_counts_even_with_the_same_total() {
+    let mut item = Item::new("sample".into(), "Sample".into(), None, 1.);
+    assert!(!item.new_unread(2, 0));
+    let baseline = item.last_badge.unwrap().1;
+    assert!(!item.new_unread(2, baseline - 100));
+    assert!(item.new_unread(2, baseline + 1));
+    assert!(!item.new_unread(2, baseline + 1));
+    assert!(item.new_unread(2, baseline + 2));
+    // Clearing or a temporary loss of the notification feed must not cause replay.
+    assert!(!item.new_unread(0, 0));
+    assert!(!item.new_unread(0, baseline + 2));
+    assert!(item.new_unread(1, 0));
+    assert!(!item.new_unread(1, 0));
 }

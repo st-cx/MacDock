@@ -25,6 +25,7 @@ pub enum Key {
     Magnify,
     AutoHide,
     QuickActions,
+    MusicControls,
     WheelVolume,
     MenuLogo,
     ShowVolume,
@@ -265,6 +266,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::Stage => Some(&mut c.stage_manager),
         Key::AutoHide => Some(&mut c.auto_hide),
         Key::QuickActions => Some(&mut c.quick_actions),
+        Key::MusicControls => Some(&mut c.music_controls),
         Key::WheelVolume => Some(&mut c.wheel_volume),
         Key::ShowVolume => Some(&mut c.show_volume),
         Key::NetSpeed => Some(&mut c.net_speed),
@@ -464,6 +466,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 S(Batteries,"Show battery when a supported device connects"), S(Badges,"Notification badges"),
             ]));
             v.push(("Shortcuts", vec![
+                S(MusicControls, "Show left-side music controls"),
                 S(QuickActions, "Show right-side quick actions"),
                 S(WindowDots, "One indicator per window"),
             ]));
@@ -1033,6 +1036,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::Stage => b(c.stage_manager),
         Key::AutoHide => b(c.auto_hide),
         Key::QuickActions => b(c.quick_actions),
+        Key::MusicControls => b(c.music_controls),
         Key::WheelVolume => b(c.wheel_volume),
         Key::ShowVolume => b(c.show_volume),
         Key::NetSpeed => b(c.net_speed),
@@ -1075,7 +1079,7 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 69] = [
+const ALL: [Key; 70] = [
     Key::BarAutoHide, Key::InputState, Key::ShowTrash, Key::ConfirmClose, Key::Reflections,
     Key::PlateOpacity, Key::DockMaterial, Key::ClockFormat, Key::RestoreMs,
     Key::QuickActions, Key::WheelVolume, Key::MenuLogo, Key::ShowVolume, Key::NetSpeed, Key::InlineTray, Key::WidgetFrost,
@@ -1087,7 +1091,7 @@ const ALL: [Key; 69] = [
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
-    Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck,
+    Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck, Key::MusicControls,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -1374,7 +1378,10 @@ impl Content for Settings {
             if rows.iter().any(|row|matches!(row,Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
                 rows.push(Row::Note("no Claude Code login"));
             }
-            y = self.group(ui, x, y, pw, title, &rows) + 18.0;
+            // Thirteen switches on the Dock page need room for the final
+            // hit target. Keep full-size rows and tighten only the two gaps.
+            let gap = if self.pane == 0 { 10.0 } else { 18.0 };
+            y = self.group(ui, x, y, pw, title, &rows) + gap;
             if matches!(rows.first(),Some(Row::Switch(Key::Widgets,_))) && self.cfg.desktop_widgets && self.started[1] {
                 action(ui,ID_WIDGETS,x,y-10.,pw,'\u{E70F}',"Edit Widgets…",false);
                 y+=48.;
@@ -1769,7 +1776,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,7,4,8,2,4,4,1,4].into_iter().enumerate(){
+        for (page,count) in [13,7,4,8,2,4,4,1,4].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1787,7 +1794,8 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),46);
+        assert_eq!(seen.len(),47);
+        assert!(seen.contains(&Key::MusicControls) && seen.contains(&Key::QuickActions));
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }
@@ -1907,7 +1915,7 @@ mod tests {
             c.ai_usage=true;c.claude_usage_oauth=true;c.app_switcher=true;
             let mut s=Settings::new(&c);
             s.claude_login=false;
-            for page in [1,5,7,8]{
+            for page in [0,1,5,7,8]{
                 s.click(ID_PANE+page,0.);
                 if page==8{s.click(ID_PATTERN,0.);}
                 for scale in [1.,1.25,1.5,1.75,2.]{
@@ -1917,6 +1925,12 @@ mod tests {
                         for b in &spots[i+1..]{
                             assert!(a.x+a.w<=b.x+0.01 || b.x+b.w<=a.x+0.01 || a.y+a.h<=b.y+0.01 || b.y+b.h<=a.y+0.01,
                                 "overlapping controls {} and {}",a.id,b.id);
+                        }
+                    }
+                    if page==0{
+                        for key in [Key::MusicControls,Key::QuickActions,Key::WindowDots] {
+                            let a=spots.iter().find(|a| a.id==id_of(key)).unwrap();
+                            assert!(a.h>0. && a.y+a.h <= TITLE_H+14.+PANE_H-4.);
                         }
                     }
                     if page==8{

@@ -68,6 +68,9 @@ pub fn tap(p:POINT,down:bool){
 const LIMIT:usize=5;
 const CLOSE:usize=1;
 const MOTION:usize=2;
+// The regular loop calls frame() just before DwmFlush. Native modal loops
+// can suspend that pump, so keep a low-frequency one-shot fallback as well.
+const FRAME_FALLBACK: u32 = 55;
 const FOLLOW:usize=3;
 const EDGE:usize=4;
 const REVEAL:usize=5;
@@ -541,7 +544,7 @@ struct Rail{
     shell:shell::Shell,first:usize,full_owner:Option<Id>,expanded:bool,spread:Spring,scroll:Scroll,
     host:HWND, overlay:Option<HWND>, badge_buf:Option<gfx::Surface>, screen:RECT, scale:f32, area:RECT, groups:Vec<Group>, thumbs:Vec<Fan>,
     rows:RowMotion,scratch:Option<gfx::Surface>,
-    reveal:Spring, lift:[Spring;LIMIT], tick:Instant, closing:bool,
+    reveal:Spring, lift:[Spring;LIMIT], tick:Instant, closing:bool, reveal_pending:bool,
     icons:Vec<(Id,Option<tiny_skia::Pixmap>)>,page:usize,visible:usize,hot:Option<usize>,drag:Option<(Id,POINT)>,
     probe:guard::Probe,
     peek:Option<Id>,open:bool,blocked:bool,engaged:bool,flight:Option<Flight>,follow:Option<Id>,
@@ -580,7 +583,7 @@ impl Rail {
             let host=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_LAYERED,class,
                 w!("台前调度"),WS_POPUP,0,0,1,1,None,None,instance,None).ok()?;
             let mut r=Self{probe:guard::Probe::default(),shell:shell::Shell::default(),first:0,full_owner:None,expanded:false,spread:Spring::default(),scroll:Scroll::default(),host,overlay:None,badge_buf:None,screen:d.rect,area:d.rect,scale:(d.scale as f32).clamp(0.8,2.5),groups:vec![],
-                thumbs:vec![],rows:RowMotion::default(),scratch:None,reveal:Spring::default(),lift:Default::default(),tick:Instant::now(),closing:false,icons:vec![],page:0,visible:0,hot:None,drag:None,peek:None,open:false,blocked:false,engaged:false,flight:None,follow:None};
+                thumbs:vec![],rows:RowMotion::default(),scratch:None,reveal:Spring::default(),lift:Default::default(),tick:Instant::now(),closing:false,reveal_pending:false,icons:vec![],page:0,visible:0,hot:None,drag:None,peek:None,open:false,blocked:false,engaged:false,flight:None,follow:None};
             r.collapse();
             Some(r)
         }
@@ -590,6 +593,7 @@ impl Rail {
         if let Some(o)=self.overlay.take(){unsafe{let _=DestroyWindow(o);}}
         self.thumbs.clear();self.visible=0;self.first=0;self.scroll=Scroll::default();self.badge_buf=None;self.spread=Spring::default();self.expanded=false;self.open=false;self.hot=None;self.drag=None;self.icons.clear();self.page=0;
         self.scratch=None;
+        self.reveal_pending=false;
         self.rows=RowMotion::default();self.reveal=Spring::default();self.lift=Default::default();self.closing=false;
         for t in [CLOSE,EDGE,REVEAL]{cancel(self.host,t);}
         self.area=rect(self.screen.left,self.screen.top+height(self.screen)/4,self.px(4.).max(3),height(self.screen)/2);
@@ -808,7 +812,13 @@ impl Rail {
             return;
         }
         self.paint();
-        if more || self.rows.start.is_some(){timer(self.host,REVEAL,15);}else{cancel(self.host,REVEAL);self.scratch=None;}
+        self.reveal_pending = more || self.rows.start.is_some();
+        if self.reveal_pending {
+            timer(self.host, REVEAL, FRAME_FALLBACK);
+        } else {
+            cancel(self.host,REVEAL);
+            self.scratch=None;
+        }
     }
     fn paint(&mut self){
         if !self.open {return;}
@@ -830,7 +840,10 @@ impl Rail {
             (!self.arc() || !self.expanded) && crate::flyout::motion();
         let was_moving=self.rows.start.is_some();
         self.rows.update(ids,Instant::now(),glide,&mut self.lift);
-        if !was_moving && self.rows.start.is_some(){timer(self.host,REVEAL,15);}
+        if !was_moving && self.rows.start.is_some(){
+            self.reveal_pending = true;
+            timer(self.host, REVEAL, FRAME_FALLBACK);
+        }
         let wide=self.wide();
         let _probe=self.probe.begin(!entries.is_empty() && !ICONS_ONLY.get());
         sync_previews(&mut self.thumbs,self.host,entries,wide);
@@ -1028,7 +1041,7 @@ impl Rail {
         let Some(group)=self.groups.first_mut() else{return;};
         if !group.iter().all(|e|e.id.valid() && !e.id.marked() && unsafe{eligible(e.id.0) && !IsIconic(e.id.0).as_bool()}){return;}
         self.flight=Flight::sweep(self.screen,group,false);
-        if self.flight.is_some(){timer(self.host,MOTION,16);}
+        if self.flight.is_some(){timer(self.host,MOTION,FRAME_FALLBACK);}
         for e in group.iter_mut(){e.remember();e.id.park();}
         if group.iter().all(|e|e.id.marked()){self.peek=Some(group[0].id);}
         else{for e in group.iter(){e.restore();}}
@@ -1051,7 +1064,7 @@ impl Rail {
         if let Some(f)=self.flight.as_mut().filter(|_|id.marked()){
             f.pending=Some((id,focus));
             f.start=Instant::now();
-            if unsafe{SetTimer(self.host,MOTION,12,None)}!=0 {
+            if unsafe{SetTimer(self.host,MOTION,FRAME_FALLBACK,None)}!=0 {
                 self.peek=None;
                 // Give the compositor a frame with both the old window and
                 // its stationary preview before minimizing the source.
@@ -1075,19 +1088,19 @@ impl Rail {
         let Some(f)=self.flight.as_mut() else{return;};
         if f.priming {
             if f.start.elapsed().as_millis()<16 {
-                timer(self.host,MOTION,10);
+                timer(self.host,MOTION,FRAME_FALLBACK);
                 return;
             }
             f.priming=false;
             f.start=Instant::now();
             self.park_background();
-            timer(self.host,MOTION,12);
+            timer(self.host,MOTION,FRAME_FALLBACK);
             return;
         }
         if let Some(at)=f.restoring{
             if at.elapsed().as_millis()<180 && f.tracks.iter().any(|(_,id,_,_)|
                 Some(*id)!=f.outgoing && id.valid() && unsafe{IsIconic(id.0).as_bool()}){
-                timer(self.host,MOTION,12);
+                timer(self.host,MOTION,FRAME_FALLBACK);
                 return;
             }
             // Restore latency must never consume the crossfade budget.
@@ -1099,7 +1112,7 @@ impl Rail {
             if f.pending.is_some() && f.outgoing.is_some() && !f.arrived{
                 // Allow the final geometry to reach the compositor first.
                 f.arrived=true;
-                timer(self.host,MOTION,16);
+                timer(self.host,MOTION,FRAME_FALLBACK);
                 return;
             }
             if let Some((id,focus))=f.pending.take(){
@@ -1115,7 +1128,7 @@ impl Rail {
                     if self.open{self.paint();}
                     self.sync_sidebar();
                     timer(self.host,SETTLE,110);
-                    timer(self.host,MOTION,12);
+                    timer(self.host,MOTION,FRAME_FALLBACK);
                     return;
                 }
                 self.flight=None;
@@ -1127,7 +1140,7 @@ impl Rail {
             if f.outgoing.is_some() && f.pending.is_some() && f.progress()>0.68 && self.open && !self.closing {
                 self.paint();
             }
-            timer(self.host,MOTION,12);
+            timer(self.host,MOTION,FRAME_FALLBACK);
         }
     }
     fn return_slot(&self)->RECT{
@@ -1274,6 +1287,27 @@ impl Rail {
         }
     }
 }
+pub(crate) fn animating() -> bool {
+    RAILS.with(|rails| rails.try_borrow().is_ok_and(|list|
+        list.iter().any(|r| !r.blocked && (r.flight.is_some() || (r.open && r.reveal_pending)))
+    ))
+}
+
+pub(crate) fn frame() {
+    RAILS.with(|rails| {
+        let Ok(mut list) = rails.try_borrow_mut() else { return };
+        for rail in list.iter_mut().filter(|r| !r.blocked) {
+            if rail.flight.is_some() {
+                rail.motion_tick();
+                if rail.flight.is_none() { cancel(rail.host, MOTION); }
+            }
+            if rail.open && rail.reveal_pending {
+                rail.animate();
+            }
+        }
+    });
+}
+
 pub fn event(h:HWND,msg:u32,wp:usize){
     RAILS.with(|v|{
         let Ok(mut rails)=v.try_borrow_mut() else{return};
@@ -1597,6 +1631,10 @@ mod tests{
     #[test]
     #[ignore="private Win32 desktop with temporary test windows"]
     fn stage_edge_regression(){
+        crate::desktop_tests::resource_test("stage::tests::stage_edge_regression", measure_stage_edge_regression);
+    }
+
+    fn measure_stage_edge_regression() {
         let _desktop=crate::desktop_tests::Desktop::isolated();
         let display=display::Display::primary();
         let pid=std::process::id();

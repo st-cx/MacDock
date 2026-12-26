@@ -11,6 +11,33 @@ use windows::{
     },
 };
 
+/// GetGuiResources is per process, even on an isolated desktop. Keep other
+/// tests and their worker threads out of the delta without relaxing the limit.
+/// The child executes this same test with the same cycle count and assertions.
+pub(crate) fn resource_test(name: &str, run: impl FnOnce()) {
+    const CHILD: &str = "MACDOCK_RESOURCE_TEST_CHILD";
+    if let Some(marker) = std::env::var_os(CHILD) {
+        assert_eq!(marker, name);
+        run();
+        println!("isolated resource check complete: {name}");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+        .env(CHILD, name)
+        .output()
+        .expect("launch isolated resource test");
+    let log = String::from_utf8_lossy(&output.stdout);
+    print!("{log}");
+    assert!(
+        output.status.success()
+            && log.contains(&format!("isolated resource check complete: {name}")),
+        "{name} did not finish successfully ({})\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 pub(crate) struct Desktop {
     previous: HDESK,
     handle: HDESK,
@@ -282,4 +309,35 @@ fn chrome_on_private_desktop() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "context menu on a private, non-input desktop only"]
+fn apps_context_private_desktop() {
+    use crate::menu::{apps_popup, Anchor, Entry, APP_PROBE};
+    let _desktop = Desktop::isolated();
+    crate::gfx::load_fonts();
+    unsafe {
+        let owner = CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("Demo library"), WS_POPUP,
+            52, 60, 640, 520, HWND::default(), HMENU::default(), GetModuleHandleW(None).unwrap(), None
+        ).unwrap();
+        let _ = ShowWindow(owner, SW_SHOWNORMAL);
+        let entries = [Entry::item("Keep in Dock"),Entry::item("Automatic Category")];
+        for scale in [1.,1.25,1.5,2.] {
+            for action in [1,2,4,3] {
+                crate::EVENTS.with(|q| q.borrow_mut().clear());
+                APP_PROBE.set(action);
+                let chosen = apps_popup(owner,&entries,Anchor::Point(340,170),scale);
+                let closed = crate::EVENTS.with(|q| q.borrow().iter().any(|e|
+                    matches!(e,crate::Ev::Fly(h,crate::flyout::FlyEv::MenuOutside) if *h==owner.0 as isize)));
+                assert_eq!(chosen, (action == 1).then_some(0), "scale={scale} action={action}");
+                assert_eq!(closed, action == 3, "scale={scale} action={action}");
+                assert!(IsWindowVisible(owner).as_bool());
+                assert!(windows::Win32::UI::Input::KeyboardAndMouse::GetCapture().0.is_null());
+            }
+        }
+        DestroyWindow(owner).unwrap();
+    }
+    println!("Private apps menu: 16 choices, owner clicks, Esc and outside clicks passed");
 }

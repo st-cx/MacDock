@@ -17,6 +17,10 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+pub(crate) mod grid;
+#[cfg(test)]
+mod desktop;
+
 #[derive(Clone)]
 pub struct Icon {
     pub hwnd: u32,
@@ -24,10 +28,12 @@ pub struct Icon {
     pub guid: Option<GUID>,
     pub callback: u32,
     pub version: u32,
-    pub hicon: u32,
     pub tip: String,
     /// the owning app's friendly name, for icons without a tooltip
     pub name: String,
+    /// Only known single-menu hosts share slots. Other applications can
+    /// legitimately show several accounts or services at the same time.
+    menu_pid: u32,
     hidden: bool,
     deleted: bool,
     withdrawn_at: Option<Instant>,
@@ -48,6 +54,10 @@ impl Icon {
         !self.hidden && !self.deleted
     }
 
+    pub(crate) fn owner_matches(&self) -> bool {
+        self.menu_pid == 0 || crate::shell::window_pid(HWND(self.hwnd as usize as *mut _)) == self.menu_pid
+    }
+
     fn update_withdrawal(&mut self, was_visible: bool, now: Instant) {
         if self.active() {
             self.withdrawn_at = None;
@@ -61,6 +71,8 @@ struct Host {
     hwnd: HWND,
     icons: Vec<Icon>,
     notify: isize, // the flyout to wake on changes
+    pending: bool,
+    delivered: bool,
 }
 
 thread_local! {
@@ -103,6 +115,7 @@ pub fn shortcuts()->Vec<Shortcut> {
 }
 
 const TIMER_TOP: usize = 1;
+const TIMER_BATCH: usize = 2;
 
 fn taskbar_created() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
@@ -121,36 +134,49 @@ fn told(exe: Option<&str>) -> bool {
 
 /// Ask every app to (re-)add its icons to whichever Shell_TrayWnd is on top now. The same top-level windows
 /// HWND_BROADCAST reaches, minus DONT_TELL's.
-fn broadcast() {
+fn broadcast(opening: bool) -> Vec<u32> {
     struct S {
         shell: crate::shell::Shell,
         msg: u32,
+        opening: bool,
+        expected: Vec<u32>,
     }
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows::Win32::Foundation::BOOL {
         let s = &mut *(lp.0 as *mut S);
         let pid = crate::shell::window_pid(h);
-        if pid != 0 && told(s.shell.process_info(pid).0.as_deref()) {
+        if pid == 0 { return true.into(); }
+        let (exe, _) = s.shell.process_info(pid);
+        if s.opening && exe.as_deref().is_some_and(single_menu)
+            && s.expected.len() < 8 && !s.expected.contains(&pid)
+        {
+            // Only reserve a position. The owning application must supply its
+            // own icon and callback before any mouse action is allowed.
+            s.expected.push(pid);
+        }
+        if told(exe.as_deref()) {
             let _ = SendNotifyMessageW(h, s.msg, WPARAM(0), LPARAM(0));
         }
         true.into()
     }
-    let mut s = S { shell: crate::shell::Shell::default(), msg: taskbar_created() };
+    let mut s = S { shell: crate::shell::Shell::default(), msg: taskbar_created(), opening, expected: Vec::new() };
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut s as *mut S as isize));
     }
+    s.expected
 }
 
 pub fn running() -> bool {
     HOST.with(|h| h.try_borrow().map(|h| h.is_some()).unwrap_or(true))
 }
 
-/// Start hosting; `notify` gets WM_FLY_DATA whenever the icons change.
 pub fn owns_window(hwnd: HWND) -> bool {
     HOST.with(|cell| cell.try_borrow().ok().is_some_and(|h| h.as_ref().is_some_and(|h| h.hwnd == hwnd)))
 }
 
-pub fn start(notify: isize) -> bool {
+/// Wake the flyout after each batch of notification messages.
+pub fn start(notify: isize, grid: &mut grid::Grid) -> bool {
     if running() {
+        grid.prime(Vec::new());
         HOST.with(|h| {
             if let Ok(mut h) = h.try_borrow_mut() {
                 if let Some(h) = h.as_mut() {
@@ -171,30 +197,33 @@ pub fn start(notify: isize) -> bool {
             return false;
         };
         LAST_RESTORE.with(|slot| slot.set(None));
-        HOST.with(|h| *h.borrow_mut() = Some(Host { hwnd, icons: Vec::new(), notify }));
+        HOST.with(|h| *h.borrow_mut() = Some(Host { hwnd, icons: Vec::new(), notify, pending: false, delivered: false }));
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetTimer(hwnd, TIMER_TOP, 500, None);
-        broadcast();
+        grid.prime(broadcast(true));
     }
     true
 }
 
 pub fn stop() {
     let host = HOST.with(|h| h.borrow_mut().take());
-    if let Some(h) = host {
+    if let Some(mut h) = host {
         if INLINE.get() {
-            let cached=h.icons.into_iter().filter(|i|i.active() && i.callback!=0).filter_map(|mut ic|{
-                let window=HWND(ic.hwnd as usize as *mut _);
-                let pid=crate::shell::window_pid(window);
-                let image=std::rc::Rc::new(ic.image.take()?);
-                Some(Shortcut{window,pid,image,icon:Some(std::rc::Rc::new(ic))})
-            }).filter(Shortcut::valid).take(4).collect();
+            let cached = presented(&h.icons, Instant::now()).into_iter().filter_map(|i| {
+                let ic = &mut h.icons[i];
+                if !ic.active() || ic.callback == 0 { return None; }
+                let window = HWND(ic.hwnd as usize as *mut _);
+                let pid = crate::shell::window_pid(window);
+                if pid == 0 { return None; }
+                let image = std::rc::Rc::new(ic.image.take()?);
+                Some(Shortcut { window, pid, image, icon: Some(std::rc::Rc::new(ic.clone())) })
+            }).take(4).collect();
             RECENT.with(|r| *r.borrow_mut()=cached);
         }
         unsafe {
             let _ = DestroyWindow(h.hwnd);
         }
-        broadcast(); // everything goes back to Explorer
+        let _ = broadcast(false); // everything goes back to Explorer
     }
 }
 
@@ -227,10 +256,40 @@ fn guid_at(b: &[u8], o: usize) -> Option<GUID> {
     (g != GUID::zeroed()).then_some(g)
 }
 
-fn app_name(hwnd: u32) -> String {
+fn single_menu(exe: &str) -> bool {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    name.eq_ignore_ascii_case("wallpaper32.exe")
+        || name.eq_ignore_ascii_case("wallpaper64.exe")
+        || name.eq_ignore_ascii_case("steam.exe")
+}
+
+fn app_owner(hwnd: u32) -> (String, u32) {
     let pid = crate::shell::window_pid(HWND(hwnd as usize as *mut _));
     let exe = crate::shell::Shell::default().process_info(pid).0;
-    exe.map(|e| crate::shell::friendly_name(Some(&e), None, "")).unwrap_or_default()
+    let grouped = exe.as_deref().is_some_and(single_menu);
+    let name = exe.map(|e| crate::shell::friendly_name(Some(&e), None, "")).unwrap_or_default();
+    (name, if grouped { pid } else { 0 })
+}
+
+/// Keep original (HWND, uID, GUID) registrations for modify, delete, hit
+/// testing and callbacks. Collapse only the presented cells. A still-active
+/// receiver must win over a later hidden or withdrawn duplicate.
+pub(crate) fn presented(icons: &[Icon], now: Instant) -> Vec<usize> {
+    let mut slots: Vec<usize> = Vec::new();
+    for (index, item) in icons.iter().enumerate().filter(|(_, icon)| icon.visible(now)) {
+        if item.menu_pid != 0 {
+            if !item.owner_matches() {
+                continue;
+            }
+            if let Some(slot) = slots.iter_mut().find(|s| icons[**s].menu_pid == item.menu_pid) {
+                let rank = |i: &Icon| (i.active(), i.callback >= WM_USER);
+                if rank(item) >= rank(&icons[*slot]) { *slot = index; }
+                continue;
+            }
+        }
+        slots.push(index);
+    }
+    slots
 }
 
 /// Shell_NotifyIcon arriving as WM_COPYDATA (dwData 1): SHELLTRAYDATA { signature, message, NOTIFYICONDATA32 }.
@@ -253,8 +312,9 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             let i = match pos {
                 Some(p) => p,
                 None => {
+                    let (name, menu_pid) = app_owner(hwnd);
                     host.icons.push(Icon {
-                        hwnd, uid, guid, callback: 0, version: 0, hicon: 0, tip: String::new(), name: app_name(hwnd), hidden: false, deleted: false, withdrawn_at: None, image: None, place: RECT::default(),
+                        hwnd, uid, guid, callback: 0, version: 0, tip: String::new(), name, menu_pid, hidden: false, deleted: false, withdrawn_at: None, image: None, place: RECT::default(),
                     });
                     host.icons.len() - 1
                 }
@@ -268,9 +328,19 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
                 ic.callback = 0;
                 ic.version = 0;
                 ic.tip.clear();
-                if ic.hwnd!=hwnd || ic.uid!=uid {ic.image=None;}
             }
             if msg == 0 {
+                // A new receiver can register a previous GUID without a
+                // matching delete. Only the cell position survives that change.
+                if ic.hwnd != hwnd || ic.uid != uid {
+                    ic.hidden = false;
+                    ic.withdrawn_at = None;
+                    ic.image = None;
+                    ic.callback = 0;
+                    ic.version = 0;
+                    (ic.name, ic.menu_pid) = app_owner(hwnd);
+                    ic.tip.clear();
+                }
                 ic.hwnd = hwnd;
                 ic.uid = uid;
                 ic.guid = guid;
@@ -280,11 +350,10 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             }
             if flags & 2 != 0 {
                 let hicon = u32_at(n, 20);
-                if hicon != ic.hicon || ic.image.is_none() || msg==0 {
-                    if let Some(image) = crate::gfx::icon_pixmap(HICON(hicon as usize as *mut _), 32) {
-                        ic.hicon = hicon;
-                        ic.image = Some(image);
-                    }
+                // NIF_ICON is a refresh, including when a recycled handle has
+                // a different badge. Retain the last image if a source exits.
+                if let Some(image) = crate::gfx::tray_icon(HICON(hicon as usize as *mut _)) {
+                    ic.image = Some(image);
                 }
             }
             if flags & 4 != 0 {
@@ -298,7 +367,9 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             }
             // Portable apps sometimes supply only a tooltip and callback
             // until their next icon refresh. Keep a clickable fallback cell.
-            if ic.active() && ic.image.is_none() && ic.callback>=WM_USER && ic.hwnd!=0 {
+            if ic.active() && ic.image.is_none() && ic.callback >= WM_USER
+                && unsafe { IsWindow(HWND(ic.hwnd as usize as *mut _)).as_bool() }
+            {
                 let label=if ic.name.is_empty(){&ic.tip}else{&ic.name};
                 ic.image=crate::gfx::monogram(label,32);
             }
@@ -311,7 +382,6 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
                 let ic = &mut host.icons[p];
                 let was_visible = ic.visible(now);
                 ic.deleted = true;
-                ic.hicon = 0;
                 ic.update_withdrawal(was_visible, now);
                 true
             } else {
@@ -362,8 +432,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 match cds.dwData {
                     1 => {
                         let ok = on_notify(host, bytes);
-                        if ok {
-                            let _ = PostMessageW(HWND(host.notify as *mut _), crate::flyout::WM_FLY_DATA, WPARAM(0), LPARAM(0));
+                        if ok && !host.pending {
+                            // Do not redraw and reblur the entire grid once per
+                            // TaskbarCreated reply. Keep the deadline of the
+                            // first reply even if other apps keep sending data.
+                            let ms = if host.delivered { 24 } else { 90 };
+                            host.pending = SetTimer(h, TIMER_BATCH, ms, None) != 0;
+                            if !host.pending {
+                                host.delivered = true;
+                                let _ = PostMessageW(HWND(host.notify as *mut _), crate::flyout::WM_FLY_DATA, WPARAM(0), LPARAM(0));
+                            }
                         }
                         Some(LRESULT(ok as isize))
                     }
@@ -384,6 +462,18 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
             });
             return r.unwrap_or(LRESULT(0));
+        }
+        WM_TIMER if wp.0 == TIMER_BATCH => {
+            let _ = KillTimer(h, TIMER_BATCH);
+            HOST.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if let Some(host) = slot.as_mut().filter(|s| s.hwnd == h && s.pending) {
+                        host.pending = false;
+                        host.delivered = true;
+                        let _ = PostMessageW(HWND(host.notify as *mut _), crate::flyout::WM_FLY_DATA, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
         }
         WM_TIMER => {
             let now = Instant::now();
@@ -491,7 +581,7 @@ mod tests {
                 0, 0, 0, 0, HWND_MESSAGE, HMENU::default(), instance, None).unwrap()
         };
         let pid = std::process::id();
-        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0, pending: false, delivered: false };
         let mut packet = [0u8; 816];
         packet[12..16].copy_from_slice(&(hwnd.0 as usize as u32).to_le_bytes());
         packet[16] = 7;
@@ -515,8 +605,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "measure process-wide GDI counts in isolation"]
+    fn native_icons_on_private_desktop() {
+        crate::desktop_tests::resource_test("tray::tests::native_icons_on_private_desktop", measure_native_icons_on_private_desktop);
+    }
+
+    fn measure_native_icons_on_private_desktop() {
+        let _desktop = crate::desktop_tests::Desktop::isolated();
+        #[link(name = "user32")]
+        extern "system" { fn GetGuiResources(process: isize, kind: u32) -> u32; }
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0, pending: false, delivered: false };
+        let mut packet = [0u8; 296];
+        packet[20] = 2; // NIF_ICON
+        let mut count = 0;
+        for size in [16, 24, 32, 48, 64] {
+            let mask = vec![0u8; ((size + 15) / 16 * 2 * size) as usize];
+            let color = [0x11u8,0xb7,0x48,0xff].repeat((size*size) as usize);
+            let pattern = vec![0x5Au8; mask.len()];
+            let application = unsafe { CreateIcon(None, size, size, 1, 32, mask.as_ptr(), color.as_ptr()).unwrap() };
+            let mono = unsafe { CreateIcon(None, size, size, 1, 1, mask.as_ptr(), pattern.as_ptr()).unwrap() };
+            for handle in [application, mono] {
+                let expected = crate::gfx::icon_pixmap(handle, size as u32).unwrap();
+                assert!(expected.data().iter().any(|v| *v != 0));
+                packet[28..32].copy_from_slice(&(handle.0 as usize as u32).to_le_bytes());
+                assert!(on_notify(&mut host, &packet));
+                packet[4] = 1; // NIM_MODIFY
+                let start = unsafe { GetGuiResources(-1, 0) };
+                for _ in 0..32 {
+                    host.icons[0].image = Pixmap::new(1, 1); // simulate recycled handle
+                    assert!(on_notify(&mut host, &packet));
+                    let image = host.icons[0].image.as_ref().unwrap();
+                    assert_eq!((image.width(), image.height()), (size as u32, size as u32));
+                    assert!(image.data() == expected.data());
+                    count += 1;
+                }
+                assert_eq!(unsafe { GetGuiResources(-1, 0) }, start);
+            }
+            unsafe { DestroyIcon(mono).unwrap(); DestroyIcon(application).unwrap(); }
+        }
+        println!("{count} native tray captures, colour and monochrome, 16–64px, GDI stable");
+    }
+
+    #[test]
     fn transient_updates_keep_the_icon_cell() {
-        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0, pending: false, delivered: false };
         let mut packet = [0u8; 296];
         assert!(on_notify(&mut host, &packet)); // add
         host.icons[0].image = Pixmap::new(1, 1);
@@ -547,15 +679,112 @@ mod tests {
     }
 
     #[test]
-    fn callback_without_a_valid_bitmap_gets_a_fallback_cell() {
-        let mut host=Host { hwnd: HWND::default(),icons:Vec::new(),notify:0 };
-        let mut packet=[0u8;296];
-        packet[12..16].copy_from_slice(&1u32.to_le_bytes());
-        packet[20..24].copy_from_slice(&1u32.to_le_bytes());
-        packet[24..28].copy_from_slice(&(WM_APP+7).to_le_bytes());
-        assert!(on_notify(&mut host,&packet));
-        assert_eq!(host.icons[0].image.as_ref().unwrap().width(),32);
+    fn fallback_requires_a_live_receiver_and_yields_to_a_real_icon() {
+        let hwnd = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0),
+                0, 0, 0, 0, HWND_MESSAGE, None, None, None).unwrap()
+        };
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0, pending: false, delivered: false };
+        let mut packet = [0u8; 296];
+        packet[12..16].copy_from_slice(&(hwnd.0 as usize as u32).to_le_bytes());
+        packet[20] = 3; // message + NULL icon
+        assert!(on_notify(&mut host, &packet));
+        assert!(!host.icons[0].visible(Instant::now()));
+
+        packet[4] = 1;
+        packet[24..28].copy_from_slice(&(WM_APP + 42).to_le_bytes());
+        assert!(on_notify(&mut host, &packet));
         assert!(host.icons[0].visible(Instant::now()));
+        packet[20] = 8;
+        packet[288] = 1;
+        packet[292] = 1;
+        assert!(on_notify(&mut host, &packet));
+        assert!(!host.icons[0].active());
+        assert!(!host.icons[0].visible(Instant::now() + WITHDRAW_GRACE));
+        packet[288] = 0;
+        assert!(on_notify(&mut host, &packet));
+        assert!(host.icons[0].visible(Instant::now()));
+
+        let icon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap() };
+        packet[20] = 2;
+        packet[28..32].copy_from_slice(&(icon.0 as usize as u32).to_le_bytes());
+        assert!(on_notify(&mut host, &packet));
+        assert_eq!(host.icons.len(), 1);
+        assert!(host.icons[0].image.as_ref().unwrap().data() == crate::gfx::tray_icon(icon).unwrap().data());
+        unsafe { DestroyWindow(hwnd).unwrap(); }
+        host.icons[0].image = None;
+        packet[20] = 1;
+        assert!(on_notify(&mut host, &packet));
+        assert!(!host.icons[0].visible(Instant::now()));
+    }
+
+    #[test]
+    fn reusing_a_guid_does_not_reuse_a_stale_action_or_picture() {
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0, pending: false, delivered: false };
+        let mut packet = [0u8; 960];
+        packet[20] = 0x21; // NIF_GUID | NIF_MESSAGE
+        packet[944] = 7;
+        packet[24..28].copy_from_slice(&(WM_APP + 12).to_le_bytes());
+        assert!(on_notify(&mut host, &packet));
+        host.icons[0].image = Pixmap::new(1, 1);
+        packet[16] = 2; // same GUID, new uID, no callback yet
+        packet[20] = 0x20;
+        assert!(on_notify(&mut host, &packet));
+        assert_eq!(host.icons.len(), 1);
+        assert_eq!(host.icons[0].callback, 0);
+        assert!(!host.icons[0].visible(Instant::now()));
+    }
+
+    #[test]
+    fn repeated_wallpaper_registrations_keep_one_live_action() {
+        assert!(single_menu(r"C:\Apps\Wallpaper_Engine\WallPaper64.EXE"));
+        assert!(single_menu("wallpaper32.exe"));
+        assert!(single_menu(r"C:\Games\Steam\STEAM.EXE"));
+        assert!(!single_menu("steamwebhelper.exe"));
+        assert!(!single_menu("steamservice.exe"));
+        assert!(!single_menu("mywallpaper32.exe"));
+        assert!(!single_menu("wallpaper64.exe/another.exe"));
+        let make = || unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0),
+                0, 0, 0, 0, HWND_MESSAGE, None, None, None).unwrap()
+        };
+        let (first, second) = (make(), make());
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0, pending: false, delivered: false };
+        let mut packet = [0u8; 296];
+        packet[20] = 3;
+        packet[24..28].copy_from_slice(&(WM_APP + 23).to_le_bytes());
+        let icon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap() };
+        packet[28..32].copy_from_slice(&(icon.0 as usize as u32).to_le_bytes());
+        for id in 1..=6 {
+            let hwnd = if id <= 2 { first } else { second };
+            packet[12..16].copy_from_slice(&(hwnd.0 as usize as u32).to_le_bytes());
+            packet[16] = id;
+            assert!(on_notify(&mut host, &packet));
+        }
+        let now = Instant::now();
+        assert_eq!(presented(&host.icons, now), [0, 1, 2, 3, 4, 5]);
+        // Mark only the test registrations of the synthetic wallpaper owner.
+        let pid = std::process::id();
+        for i in [0, 2, 3, 5] { host.icons[i].menu_pid = pid; }
+        assert_eq!(presented(&host.icons, now), [5, 1, 4]);
+        packet[4] = 2;
+        assert!(on_notify(&mut host, &packet)); // delete the newest registration
+        assert_eq!(presented(&host.icons, Instant::now()), [3, 1, 4]);
+        packet[4] = 1;
+        packet[16] = 4;
+        packet[20] = 8;
+        packet[288] = 1;
+        packet[292] = 1;
+        assert!(on_notify(&mut host, &packet)); // hide the next one
+        assert_eq!(presented(&host.icons, Instant::now()), [2, 1, 4]);
+        host.icons[2].callback = 0;
+        assert_eq!(presented(&host.icons, Instant::now()), [0, 1, 4]);
+        host.icons[2].callback = WM_APP + 23;
+        unsafe { DestroyWindow(second).unwrap(); }
+        assert_eq!(presented(&host.icons, Instant::now()), [0, 1, 4]);
+        assert_eq!(host.icons.len(), 6);
+        unsafe { DestroyWindow(first).unwrap(); }
+        assert_eq!(presented(&host.icons, Instant::now()), [1, 4]);
     }
 
     #[test]

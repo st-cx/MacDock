@@ -116,36 +116,58 @@ fn tray_menu_click_does_not_become_an_outside_click_when_the_menu_disappears() {
     assert!(watch.outside_press(true, || false));
 }
 
+/// A held mouse button must not follow a slot to a new receiver. A GUID
+/// can change owner and a (HWND, uID) can change callback without moving.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Target {
+    hwnd: u32,
+    uid: u32,
+    guid: Option<windows::core::GUID>,
+    callback: u32,
+    version: u32,
+}
+
+impl Target {
+    fn of(ic: &tray::Icon) -> Self {
+        Self { hwnd: ic.hwnd, uid: ic.uid, guid: ic.guid, callback: ic.callback, version: ic.version }
+    }
+}
+
 pub struct TrayFly {
     opened: Instant,
     hosted: bool,
-    /// (hwnd, uid) per drawn cell, so a click finds its icon even if the list changed since
-    shown: Vec<(u32, u32)>,
+    shown: Vec<Option<Target>>,
+    held: Option<Target>,
+    grid: tray::grid::Grid,
+    ready: bool,
     hot: Option<u32>,
     recall: Option<crate::wechat::Session>,
 }
 
 impl TrayFly {
     pub fn new() -> TrayFly {
-        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), hot: None, recall: None }
+        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), held: None, grid: Default::default(), ready: false, hot: None, recall: None }
     }
 
     pub fn for_wechat(session: crate::wechat::Session) -> TrayFly {
         TrayFly { recall: Some(session), ..Self::new() }
     }
 
-    fn dispatch(&self, id: u32, event: Input) {
+    fn dispatch(&self, id: u32, event: Input) -> bool {
+        let mut matched = false;
         self.with_icon(id, |ic| {
+            matched = true;
             for &msg in messages(event, crate::wechat::is_tray_receiver(ic.hwnd), ic.version) {
                 tray::send_mouse(ic, msg);
             }
         });
+        matched
     }
 
     fn with_icon(&self, id: u32, f: impl FnOnce(&tray::Icon)) {
-        let Some(&(h, u)) = self.shown.get(id.wrapping_sub(ID_ICON) as usize) else { return };
+        let Some(&Some(target)) = self.shown.get(id.wrapping_sub(ID_ICON) as usize) else { return };
         tray::with_icons(|icons| {
-            if let Some(ic) = icons.and_then(|v| v.iter().find(|i| i.hwnd == h && i.uid == u && i.active())) {
+            if let Some(ic) = icons.and_then(|v| v.iter().find(|i| Target::of(i) == target && i.active() && i.owner_matches())) {
                 f(ic);
             }
         });
@@ -159,13 +181,15 @@ impl Content for TrayFly {
 
     fn opened(&mut self, hwnd: isize) {
         crate::taskbar::end_native_tray();
-        self.hosted = tray::start(hwnd);
+        self.hosted = tray::start(hwnd, &mut self.grid);
+        self.opened = Instant::now();
     }
 
     fn closing(&mut self) {
         if let Some(id) = self.hot.take() {
             self.dispatch(id, Input::Leave);
         }
+        if self.hosted && self.ready { self.grid.remember(); }
         tray::stop();
     }
 
@@ -174,7 +198,17 @@ impl Content for TrayFly {
         if self.recall.is_some() { 120 } else { 500 }
     }
 
+    fn data(&mut self) {
+        self.ready = true;
+    }
+
+    fn animating(&self) -> bool {
+        crate::flyout::motion() && self.grid.fading()
+    }
+
     fn tick(&mut self) {
+        // A periodic fallback also covers a failed timer or a quiet desktop.
+        self.ready |= self.opened.elapsed().as_millis() >= 200;
         // Let the receiver finish NIM_ADD and NIM_SETVERSION before choosing the message layout.
         if self.recall.is_some_and(|s| self.opened.elapsed().as_millis() > 1400 || s.invoke_tray()) {
             self.recall = None;
@@ -186,10 +220,13 @@ impl Content for TrayFly {
         let mut shown = Vec::new();
         let h = tray::with_icons(|icons| {
             let now = Instant::now();
-            let visible: Vec<&tray::Icon> = icons.map(|v| v.iter().filter(|i| i.visible(now)).collect()).unwrap_or_default();
+            let icons = icons.map(|v| v.as_slice()).unwrap_or_default();
+            let elapsed = self.opened.elapsed().as_millis() as u64;
+            let visible = if self.ready { tray::presented(icons, now) } else { Vec::new() };
+            if self.ready { self.grid.update(icons, &visible, elapsed); }
             let n = visible.len();
             // header: the hovered icon's tooltip, else the title; count on the right
-            let hot_tip = self.hot.and_then(|id| visible.get(id.wrapping_sub(ID_ICON) as usize)).map(|i| match i.tip.lines().next().map(str::trim).filter(|t| !t.is_empty()) { Some(t) => t.to_string(), None => i.name.clone() }).filter(|t| !t.is_empty());
+            let hot_tip = self.hot.and_then(|id| self.grid.index(id.wrapping_sub(ID_ICON) as usize)).and_then(|i| icons.get(i)).map(|i| match i.tip.lines().next().map(str::trim).filter(|t| !t.is_empty()) { Some(t) => t.to_string(), None => i.name.clone() }).filter(|t| !t.is_empty());
             if n > 0 {
                 let cw = ui.text_w(&n.to_string(), 11.5, 400);
                 ui.text_mid(w - 2.0 - cw, 9.0, &n.to_string(), 11.5, 400, white(0x80), cw + 2.0);
@@ -197,7 +234,7 @@ impl Content for TrayFly {
             let title = hot_tip.unwrap_or_else(|| crate::i18n::t("Background apps").into());
             ui.text_mid(2.0, 9.0, &title, 13.0, 600, white(0xF2), w - 34.0);
             let mut y = 22.0;
-            if n == 0 {
+            if n == 0 && (!self.hosted || self.grid.len()==0) {
                 let msg = if !self.hosted {
                     crate::i18n::t("The notification area could not be hosted.")
                 } else if self.opened.elapsed().as_secs_f32() < 1.4 {
@@ -210,18 +247,31 @@ impl Content for TrayFly {
                 return y + lh + 2.0;
             }
             let ch = CELL - 6.0;
-            for (i, ic) in visible.iter().enumerate() {
+            for i in 0..self.grid.len() {
                 let (cx, cy) = ((i % 5) as f32 * CELL, y + (i / 5) as f32 * ch);
+                let Some(ic) = self.grid.index(i).and_then(|index| icons.get(index)) else {
+                    // Empty reservations are deliberately not clickable.
+                    ui.fill(cx+(CELL-16.)*0.5, cy+(ch-16.)*0.5,16.,16.,5.,white(22));
+                    shown.push(None);
+                    continue;
+                };
                 let id = ID_ICON + i as u32;
-                if ui.hit(id, cx, cy, CELL, ch) {
+                if ic.active() && ui.hit(id, cx, cy, CELL, ch) {
                     ui.fill(cx, cy, CELL, ch, 9.0, white(0x24));
                 }
                 if let Some(img) = &ic.image {
-                    ui.image(img, cx + (CELL - 20.0) / 2.0, cy + (ch - 20.0) / 2.0, 20.0, 20.0);
+                    let x = cx + (CELL - 20.0) / 2.0;
+                    let y = cy + (ch - 20.0) / 2.0;
+                    let alpha = if crate::flyout::motion() { self.grid.opacity(i,elapsed) } else { 1. };
+                    if alpha < 1. {
+                        ui.layer(x,y,20.,20.,alpha,1.,[0.;4], |ui| ui.image(img,x,y,20.,20.));
+                    } else {
+                        ui.image(img,x,y,20.,20.);
+                    }
                 }
-                shown.push((ic.hwnd, ic.uid));
+                shown.push(ic.active().then_some(Target::of(ic)));
             }
-            y += n.div_ceil(5) as f32 * ch;
+            y += self.grid.len().div_ceil(5) as f32 * ch;
             y
         });
         self.shown = shown;
@@ -240,8 +290,8 @@ impl Content for TrayFly {
         tray::with_icons(|icons| {
             let Some(icons) = icons else { return };
             for s in spots.iter().filter(|s| s.id >= ID_ICON) {
-                let Some(&(h, u)) = shown.get((s.id - ID_ICON) as usize) else { continue };
-                if let Some(ic) = icons.iter_mut().find(|i| i.hwnd == h && i.uid == u) {
+                let Some(&Some(target)) = shown.get((s.id - ID_ICON) as usize) else { continue };
+                if let Some(ic) = icons.iter_mut().find(|i| Target::of(i) == target) {
                     let (l, t) = (origin.0 + (s.x * dpi) as i32, origin.1 + (s.y * dpi) as i32);
                     ic.place = windows::Win32::Foundation::RECT { left: l, top: t, right: l + (s.w * dpi) as i32, bottom: t + (s.h * dpi) as i32 };
                 }
@@ -265,6 +315,7 @@ impl Content for TrayFly {
 
     fn press(&mut self, id: u32, _fx: f32) {
         self.recall = None;
+        self.held = self.shown.get(id.wrapping_sub(ID_ICON) as usize).copied().flatten();
         self.dispatch(id, Input::Press);
     }
 
@@ -273,7 +324,10 @@ impl Content for TrayFly {
         if id < ID_ICON {
             return Cmd::None;
         }
-        self.dispatch(id, Input::Click);
+        // A registration can disappear or change callback while held.
+        let Some(held) = self.held.take() else { return Cmd::None };
+        if self.shown.get((id-ID_ICON) as usize) != Some(&Some(held)) { return Cmd::None; }
+        if !self.dispatch(id, Input::Click) { return Cmd::None; }
         // a left click usually opens the app's window: get out of its way
         Cmd::Close
     }

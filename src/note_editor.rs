@@ -56,11 +56,20 @@ struct Document {
     original: Option<String>,
 }
 fn read(path: &Path) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => Ok(Some(s)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    use std::io::Read;
+    // UTF-8 requires at most three bytes per UTF-16 unit, plus a possible
+    // BOM. Bound the read itself, including when another editor appends data.
+    let limit = (MAX_UNITS * 3 + 3) as u64;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::new();
+    if file.take(limit + 1).read_to_string(&mut text)? as u64 > limit {
+        return Err(io::Error::new(ErrorKind::InvalidData, "Note too long"));
     }
+    Ok(Some(text))
 }
 fn newlines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
@@ -87,7 +96,7 @@ impl Document {
         if original.starts_with('\u{feff}') {
             out.insert(0, '\u{feff}');
         }
-        if self.original.as_ref() != Some(&out) {
+        if overwrite || self.original.as_ref() != Some(&out) {
             config::write_file(&self.path, out.as_bytes())?;
             self.original = Some(out);
         }
@@ -643,6 +652,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[x] done");
         doc.save("中文\nEnglish", true).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "\u{feff}中文\nEnglish");
+    }
+
+    #[test]
+    fn confirmed_overwrite_also_restores_text_unchanged_in_the_editor() {
+        let path = test_path("restore");
+        config::write_file(&path, b"original").unwrap();
+        let (mut doc, text) = Document::open(path.clone(), "").unwrap();
+        config::write_file(&path, b"external").unwrap();
+        assert_eq!(doc.save(&text, false).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+        doc.save(&text, true).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
     }
 
     #[test]
