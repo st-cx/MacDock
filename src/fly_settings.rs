@@ -85,6 +85,7 @@ pub enum Key {
 pub enum Change {
     /// a switch (value 0/1), a slider value or a choice; `done` is false while a slider is still being dragged
     Set(Key, f64, bool),
+    Pins(Vec<String>),
     ResetAnimations,
     /// every setting in this window back to its default (pinned apps, icons and widget layout stay)
     ResetAll,
@@ -320,6 +321,17 @@ enum Row {
     Swatches(Key, &'static str),
 }
 
+const ID_IMPORT: u32 = 300;
+const ID_CANCEL_PINS: u32 = 301;
+const ID_ADD_PINS: u32 = 302;
+const ID_REPLACE_PINS: u32 = 303;
+const ID_PREV_PINS: u32 = 304;
+const ID_NEXT_PINS: u32 = 305;
+const ID_UNDO_PINS: u32 = 306;
+const ID_ALL_PINS: u32 = 308;
+const ID_PIN: u32 = 320;
+const PIN_PAGE: usize = 7;
+
 const ID_CHECK: u32 = 116;
 const ID_RESTART: u32 = 100;
 const ID_RESET_ALL: u32 = 103;
@@ -440,7 +452,19 @@ fn font_name(index: usize) -> &'static str {
     if index == 0 { t("Auto") } else { &crate::gfx::interface_fonts()[index] }
 }
 
+#[derive(Default)]
+struct PinBrowser {
+    pending: Option<std::sync::mpsc::Receiver<Vec<crate::pins::Pin>>>,
+    rows: Vec<crate::pins::Pin>,
+    page: usize,
+    confirm: bool,
+    undo: Option<Vec<String>>,
+    opened: bool,
+    status: &'static str,
+}
+
 pub struct Settings {
+    pins: PinBrowser,
     claude_login:bool,
     cfg: Config,
     /// the restart-only settings as this process started with them
@@ -453,12 +477,58 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(cfg: &Config) -> Settings {
-        Settings { claude_login:claude_login_present(), cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
+        Settings { pins: PinBrowser::default(), claude_login:claude_login_present(), cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
     }
 
     /// The restart-only settings this process is actually running with.
     pub fn set_started(&mut self, started: [bool; 4]) {
         self.started = started;
+    }
+
+    fn draw_pins(&self, ui: &mut Ui, x:f32, w:f32) {
+        let state = &self.pins;
+        let label = if state.pending.is_some() { "Reading Windows pins…" }
+            else if state.rows.is_empty() { "No Windows taskbar apps found" }
+            else { "Choose apps in Windows taskbar order" };
+        ui.text_mid(x+4.,91.,t(label),15.,600,white(250),w-145.);
+        button(ui,ID_CANCEL_PINS,x+w-104.,76.,104.,t("Back"),false);
+        for (i,p) in state.rows.iter().skip(state.page*PIN_PAGE).take(PIN_PAGE).enumerate() {
+            let y = 123.+i as f32*51.;
+            let hover = ui.hit(ID_PIN+i as u32,x,y,w,47.);
+            ui.fill(x,y,w,47.,12.,white(if hover {32} else {14}));
+            let cy=y+23.5;
+            if let Some(img) = &p.icon {ui.image(img,x+14.,cy-15.,30.,30.);}
+            ui.text_mid(x+55.,cy,&p.name,13.5,500,white(245),w-195.);
+            if p.existing {ui.text_mid(x+w-129.,cy,t("In Dock"),12.,450,white(162),84.);}
+            ui.fill(x+w-35.,cy-9.,18.,18.,5.,if p.selected{(38,133,254,255)}else{white(32)});
+            if p.selected {ui.glyph(x+w-26.,cy,'\u{E73E}',12.,white(255));}
+        }
+        let count=state.rows.iter().filter(|p|p.selected).count();
+        let n=state.rows.len();
+        if n==0 {return;}
+        let pages=n.div_ceil(PIN_PAGE);
+        let label=format!("{} / {}    ·    {} {}/{}",state.page+1,pages,t("Selected"),count,n);
+        ui.text_mid(x+4.,499.,&label,13.,500,white(204),w-312.);
+        button(ui,ID_ALL_PINS,x+w-304.,484.,96.,t(if count==n {"Clear all"} else {"Select all"}),false);
+        if state.page>0 {button(ui,ID_PREV_PINS,x+w-200.,484.,94.,t("Previous"),false);}
+        if state.page+1<pages {button(ui,ID_NEXT_PINS,x+w-98.,484.,98.,t("Next"),false);}
+        ui.text_mid(x+4.,542.,t("Only the Dock will change. Windows pins stay untouched."),12.5,400,white(179),w-8.);
+        let half=(w-12.)*0.5;
+        if count>0 {
+            button(ui,ID_REPLACE_PINS,x,569.,half,t(if state.confirm{"Confirm replacement"}else{"Replace Dock pins"}),false);
+            button(ui,ID_ADD_PINS,x+half+12.,569.,half,t("Add selected"),true);
+        }
+    }
+
+    fn import(&mut self, replace:bool) {
+        if replace && !self.pins.confirm { self.pins.confirm = true; return; }
+        if let Some(list) = crate::pins::selected(&self.cfg.pinned,&self.pins.rows,replace) {
+            self.pins.undo = Some(std::mem::replace(&mut self.cfg.pinned,list.clone()));
+            push(Ev::Settings(Change::Pins(list)));
+            self.pins.status = "Dock pins updated";
+        } else { self.pins.status = "No new apps to add"; }
+        self.pins.opened=false;
+        self.pins.rows.clear();
     }
 
     fn restart_due(&self) -> bool {
@@ -906,10 +976,26 @@ fn action(ui:&mut Ui,id:u32,x:f32,y:f32,w:f32,icon:char,title:&str,danger:bool){
 }
 
 impl Content for Settings {
+    fn data(&mut self) {
+        if let Some(pending)=self.pins.pending.take() {
+            match pending.try_recv() {
+                Ok(rows)=>self.pins.rows=rows,
+                Err(std::sync::mpsc::TryRecvError::Empty)=>self.pins.pending=Some(pending),
+                Err(_)=>self.pins.rows.clear(),
+            }
+        }
+    }
+
     fn fixed_height(&self)->Option<f32>{Some(TITLE_H+14.+PANE_H)}
     // This window has no backdrop blur. Keep desktop text out of the reading surface.
     fn panel_fill(&self)->(u8,u8,u8,u8){(26,28,34,255)}
     fn sync_settings(&mut self,c:&Config){
+        if self.cfg.pinned != c.pinned {
+            self.pins.undo = None;
+            self.pins.opened = false;
+            self.pins.pending = None;
+            self.pins.rows.clear();
+        }
         self.cfg=c.clone();
     }
     fn width(&self) -> f32 {
@@ -945,7 +1031,7 @@ impl Content for Settings {
         ui.text_mid((SIDE_W-ui.text_w(brand,18.,650))*0.5,160.,brand,18.,650,white(252),SIDE_W);
         let mut sy=193.;
         for (i,&name) in PANES.iter().enumerate(){
-            let current=i==self.pane;
+            let current=i==self.pane && !self.pins.opened;
             let hot=ui.hit(ID_PANE+i as u32,0.,sy,SIDE_W,38.);
             if current{
                 if let Some(path)=crate::gfx::rrect(0.,sy,SIDE_W,38.,12.){
@@ -975,6 +1061,15 @@ impl Content for Settings {
             ui.text_mid(42.,cy,t(name),14.,if current{600}else{450},white(if current{255}else{225}),SIDE_W-48.);
             sy+=44.;
         }
+        button(ui, ID_IMPORT, 0., sy + 8., SIDE_W, t("Import taskbar pins…"), self.pins.opened);
+        if !self.pins.opened {
+            if self.pins.undo.is_some() {
+                button(ui, ID_UNDO_PINS, 0., sy + 47., SIDE_W, t("Undo import"), false);
+            }
+            if !self.pins.status.is_empty() {
+                ui.text_mid(3., sy + 95., t(self.pins.status), 11.5, 450, white(203), SIDE_W - 6.);
+            }
+        }
         if due {
             let msg = t("Restart Dock to apply the menu bar, widgets and Alt+Tab changes.");
             let mh = ui.wrapped_lines(msg, 11.5, 400, SIDE_W - 8.0).len() as f32 * ui.line_h(11.5, 400);
@@ -985,6 +1080,11 @@ impl Content for Settings {
         // the page
         let x=SIDE_W+COL_GAP;
         let pw=cw-x;
+        if self.pins.opened {
+            ui.text_mid(x+5., 19., t("Windows taskbar"), 23., 700, white(250), pw);
+            self.draw_pins(ui, x, pw);
+            return bottom;
+        }
         let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts"];
         ui.text_mid(x+5.,19.,t(PANES[self.pane]),23.,700,white(250),pw);
         ui.text_mid(x+6.,47.,t(captions[self.pane]),12.5,400,(203,215,237,195),pw);
@@ -1042,6 +1142,15 @@ impl Content for Settings {
 
     fn click_at(&mut self, id: u32, fx: f32, owner: HWND, anchor: (i32, i32)) -> Cmd {
         let (key, options): (Key, Vec<&str>) = match id {
+            ID_IMPORT => {
+                if self.pins.pending.is_some() { return Cmd::None; }
+                self.pins.opened = true;
+                self.pins.confirm = false;
+                self.pins.page = 0;
+                self.pins.rows.clear();
+                self.pins.pending=Some(crate::pins::start(owner,self.cfg.pinned.clone()));
+                return Cmd::None;
+            }
             ID_LANGUAGE => (Key::Language, LANGUAGES.iter().map(|&(_, name)| t(name)).collect()),
             ID_DOCK_POS => (Key::DockPosition, POS_NAMES.iter().copied().map(t).collect()),
             ID_FONT => (Key::InterfaceFont, (0..crate::gfx::interface_fonts().len()).map(font_name).collect()),
@@ -1097,6 +1206,26 @@ impl Content for Settings {
         // a second click on Reset to Defaults confirms it; anything else in between cancels
         let confirming = std::mem::take(&mut self.confirm_reset);
         match id {
+            ID_CANCEL_PINS => {self.pins.opened=false; self.pins.pending=None; self.pins.rows.clear();}
+            ID_ALL_PINS => {
+                let select=self.pins.rows.iter().any(|p|!p.selected);
+                for p in &mut self.pins.rows { p.selected=select; }
+                self.pins.confirm=false;
+            }
+            ID_ADD_PINS => self.import(false),
+            ID_REPLACE_PINS => self.import(true),
+            ID_PREV_PINS => self.pins.page=self.pins.page.saturating_sub(1),
+            ID_NEXT_PINS => self.pins.page=(self.pins.page+1).min(self.pins.rows.len().saturating_sub(1)/PIN_PAGE),
+            ID_UNDO_PINS => if let Some(original)=self.pins.undo.take() {
+                self.cfg.pinned.clone_from(&original);
+                push(Ev::Settings(Change::Pins(original)));
+                self.pins.status="Import undone";
+            },
+            _ if (ID_PIN..ID_PIN+PIN_PAGE as u32).contains(&id) => {
+                let i=self.pins.page*PIN_PAGE+(id-ID_PIN) as usize;
+                if let Some(p)=self.pins.rows.get_mut(i){ p.selected = !p.selected; }
+                self.pins.confirm=false;
+            }
             ID_RESET_ALL if !confirming => self.confirm_reset = true,
             ID_RESET_ALL => {
                 for (k, v) in defaults_differing(&self.cfg) {
@@ -1110,7 +1239,12 @@ impl Content for Settings {
             ID_ZOOM => return Cmd::Zoom,
             ID_CHECK => crate::update::check(true),
             ID_RESTART => push(Ev::Settings(Change::Restart)),
-            _ if (ID_PANE..ID_PANE + PANES.len() as u32).contains(&id) => self.pane = (id - ID_PANE) as usize,
+            _ if (ID_PANE..ID_PANE + PANES.len() as u32).contains(&id) => {
+                self.pins.opened = false;
+                self.pins.pending = None;
+                self.pins.rows.clear();
+                self.pane = (id - ID_PANE) as usize;
+            }
             ID_OVERVIEW => crate::overview::open(),
             ID_NOTICES => push(Ev::Notices),
             ID_WIDGETS if self.cfg.desktop_widgets && self.started[1] => push(Ev::Settings(Change::EditWidgets(usize::MAX))),
@@ -1263,6 +1397,59 @@ mod tests {
                 assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
             }
         }
+    }
+    #[test]
+    fn import_controls_fit_without_overlapping_across_pages() {
+        let mut page = Settings::new(&Config::default());
+        page.pins.opened = true;
+        page.pins.rows = (0..17).map(|i|crate::pins::Pin{
+            name:format!("App {i}"),spec:format!("app{i}.exe"),selected:true,icon:None,existing:false
+        }).collect();
+        page.pins.page = 1;
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let (_, spots) = crate::flyout::pointer_preview(&mut page, dpi, None, None);
+            for id in [ID_PREV_PINS, ID_NEXT_PINS, ID_PIN, ID_PIN + PIN_PAGE as u32 - 1,
+                       ID_ALL_PINS, ID_ADD_PINS, ID_REPLACE_PINS, ID_CANCEL_PINS] {
+                assert_eq!(spots.iter().filter(|p| p.id == id && p.w > 0. && p.y+p.h <= TITLE_H+14.+PANE_H).count(), 1);
+            }
+            for (i, a) in spots.iter().enumerate() {
+                for b in &spots[i+1..] {
+                    assert!(a.x+a.w<=b.x+0.01 || b.x+b.w<=a.x+0.01 || a.y+a.h<=b.y+0.01 || b.y+b.h<=a.y+0.01,
+                            "overlap {} and {}",a.id,b.id);
+                }
+            }
+        }
+        page.click(ID_PANE+1, 0.);
+        assert!(!page.pins.opened && page.pins.rows.is_empty());
+    }
+    #[test]
+    fn pin_bulk_selection_crosses_pages_and_invalidates_confirmation() {
+        let mut page=Settings::new(&Config::default());
+        page.pins.rows=(0..12).map(|i|crate::pins::Pin{
+            name:format!("App {i}"),spec:format!("app{i}.exe"),selected:true,icon:None,existing:false
+        }).collect();
+        page.click(ID_REPLACE_PINS,0.);
+        assert!(page.pins.confirm);
+        page.click(ID_ALL_PINS,0.);
+        assert!(!page.pins.confirm && page.pins.rows.iter().all(|p| !p.selected));
+        page.click(ID_NEXT_PINS,0.);
+        page.click(ID_PIN+2,0.);
+        assert!(page.pins.rows[PIN_PAGE+2].selected);
+        assert_eq!(page.pins.rows.iter().filter(|p|p.selected).count(),1);
+        page.click(ID_ALL_PINS,0.);
+        assert!(page.pins.rows.iter().all(|p|p.selected));
+    }
+    #[test]
+    fn pin_import_needs_confirmation_and_can_be_undone() {
+        let c=Config::default();
+        let mut page=Settings::new(&c);
+        page.pins.rows=vec![crate::pins::Pin{name:"Test".into(),spec:"test.exe".into(),selected:true,icon:None,existing:false}];
+        page.click(ID_REPLACE_PINS,0.);
+        assert_eq!(page.cfg.pinned,c.pinned);
+        page.click(ID_REPLACE_PINS,0.);
+        assert_eq!(page.cfg.pinned,["test.exe",config::APPS_ITEM]);
+        page.click(ID_UNDO_PINS,0.);
+        assert_eq!(page.cfg.pinned,c.pinned);
     }
     #[test]
     fn precipitation_menu_matches_settings() {

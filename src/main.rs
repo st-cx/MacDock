@@ -37,6 +37,7 @@ mod gfx;
 mod menu;
 mod menubar;
 mod picker;
+mod pins;
 mod power;
 mod shell;
 mod snow;
@@ -482,6 +483,11 @@ impl App {
         let old = self.dock.config().clone();
         let mut done = true;
         match ch {
+            Change::Pins(list) => {
+                self.dock.replace_pins(list);
+                self.sync_config(self.dock.hwnd, true);
+                return true;
+            }
             Change::Open => {
                 self.open_settings();
                 return true;
