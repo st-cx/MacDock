@@ -69,7 +69,7 @@ pub fn available() -> bool {
 pub fn listen(h: isize) {
     LISTENER.store(h, SeqCst);
 }
-fn notify() {
+pub(crate) fn notify_settings() {
     let h = LISTENER.load(SeqCst);
     if h != 0 {
         unsafe {
@@ -202,7 +202,7 @@ fn set_if_current(id: u64, update: impl FnOnce(&mut State)) -> bool {
     }
     update(&mut s);
     drop(s);
-    notify();
+    notify_settings();
     true
 }
 fn background(id: u64, f: impl FnOnce() + Send + 'static) {
@@ -221,7 +221,7 @@ pub fn check(manual: bool) {
     s.offer = None;
     s.archive = None;
     drop(s);
-    notify();
+    notify_settings();
     background(id, move || {
         let result = latest();
         set_if_current(id, |s| {
@@ -243,7 +243,7 @@ pub fn cancel() {
         s.archive = None;
         s.phase = if s.offer.is_some() { Phase::Offer } else { Phase::Idle };
         drop(s);
-        notify();
+        notify_settings();
     }
 }
 pub fn download() {
@@ -256,7 +256,7 @@ pub fn download() {
     let id = s.generation;
     s.phase = Phase::Downloading(0);
     drop(s);
-    notify();
+    notify_settings();
     background(id, move || {
         let mut pct = 0;
         let result = crate::http::get_progress(
@@ -299,7 +299,7 @@ pub fn install() {
     let id = s.generation;
     s.phase = Phase::Installing;
     drop(s);
-    notify();
+    notify_settings();
     background(id, move || {
         let result = install::begin(&info, &bytes, || unsafe {
             PostThreadMessageW(MAIN.load(SeqCst), WM_QUIT, WPARAM(0), LPARAM(0)).is_ok()

@@ -65,6 +65,9 @@ fn notices() -> Result<Vec<u8>> {
     Ok(text.into_bytes())
 }
 
+#[path = "../src/switcher/pair.rs"]
+mod pair;
+
 fn source(name: &str) -> Result<Vec<u8>> {
     let path = match name {
         "Third-party notices.txt" => return notices(),
@@ -80,6 +83,12 @@ fn source(name: &str) -> Result<Vec<u8>> {
     }
     if name == "macdock.exe" && (!b.starts_with(b"MZ") || !b.windows(VERSION.len()).any(|w| w == VERSION.as_bytes())) {
         return Err("rebuild macdock.exe for this version first".into());
+    }
+    if name == "macdock.exe" {
+        let helper = fs::read(path.with_file_name("macdock-hotkeys.exe"))?;
+        if !pair::contains_component(&b, &helper) {
+            return Err("missing or mismatched shortcut component; run scripts/build-portable.ps1".into());
+        }
     }
     if name.ends_with(".txt") && !name.starts_with("fonts/") {
         let s = std::str::from_utf8(&b)?

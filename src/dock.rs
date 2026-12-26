@@ -16,7 +16,7 @@ use tiny_skia::{
     Point, Rect, SpreadMode, Stroke, Transform,
 };
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use crate::display::Display;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
@@ -830,7 +830,7 @@ pub(crate) fn release_unused_icons(){
     });
 }
 impl IconCache {
-    const LIMIT: usize = 12 * 1024 * 1024;
+    const LIMIT: usize = 6 * 1024 * 1024;
     fn fetch(&mut self, key: &IconKey) -> Option<Rc<Pixmap>> {
         let (image, at) = self.entries.get_mut(key)?;
         self.tick += 1;
@@ -1817,10 +1817,7 @@ impl Dock {
         self.fan_hover = None;
         self.label_alpha = 0.0;
         self.hidden = true;
-        if let Some(b)=self.backdrop.as_mut(){b.clear();}
-        self.behind=None;
-        self.over=None;
-        self.glass_layer=None;
+        self.clear_offscreen_surfaces();
         crate::snow::dock_rim(self.hwnd, None, None);
         self.hide = 1.0; // it comes back sliding up from below the edge
         self.drawn.clear();
@@ -1830,7 +1827,6 @@ impl Dock {
             SetTimer(self.hwnd, TIMER_REFRESH, 3000, None);
         }
         self.awake = false;
-        self.surface = None; // its pixels are big; it comes back on the next frame
     }
 
     /// Put the dock's window back on screen (slid as far as `hide` says), above everything.
@@ -3033,6 +3029,22 @@ impl Dock {
         None
     }
 
+    // A normal auto-hide leaves the edge window alive so it can slide back.
+    // Unlike full-screen concealment it used to keep sampling covered windows.
+    fn clear_offscreen_surfaces(&mut self) {
+        if let Some(b) = self.backdrop.as_mut() {
+            if b.region() != RECT::default() || b.has_pixels() {
+                b.clear();
+            }
+        }
+        self.surface = None;
+        self.over = None;
+        self.behind = None;
+        self.wall_strip = None;
+        self.glass_layer = None;
+        self.label = None;
+    }
+
     /// Take in what changed behind the plate; repaint only when the strip under it really changed.
     fn backdrop_tick(&mut self) {
         let (frames, layout) = std::mem::take(&mut self.bd_due);
@@ -3041,8 +3053,9 @@ impl Dock {
         if frames {
             b.handled(false);
         }
+        if layout { b.handled(true); }
+        if self.hidden || self.hide >= 1.0 || b.region() == RECT::default() { return; }
         if layout {
-            b.handled(true);
             unsafe { SetTimer(self.hwnd, TIMER_BACKDROP_RECHECK, 100, None) };
         }
         // Explorer briefly uncovers unrelated windows while changing Z order.
@@ -3051,7 +3064,7 @@ impl Dock {
             unsafe {SetTimer(self.hwnd,TIMER_BACKDROP_RECHECK,180,None);}
             return;
         }
-        let ch = !self.hidden && b.update(b.region());
+        let ch = b.update(b.region());
         if ch {
             self.backdrop_gen += 1;
             self.wake();
@@ -3541,6 +3554,9 @@ impl Dock {
         }
 
         self.render(plate_top, plate_bottom);
+        if self.hide >= 1.0 {
+            self.clear_offscreen_surfaces();
+        }
 
         // slid all the way out under a full-screen app: the window goes too, so nothing of ours is left over it
         if self.fullscreen && !show && self.hide >= 1.0 {
@@ -3845,9 +3861,7 @@ impl Dock {
                 }
                 let mut comp = self.wall_strip.as_ref()?.2.clone();
                 if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
-                    if self.hidden {
-                        b.clear();
-                    } else {
+                    if !self.hidden && self.hide < 1.0 {
                         if region != b.region() {
                             if crate::desktop_slide::active() && !b.has_pixels() {
                                 unsafe {SetTimer(self.hwnd,TIMER_BACKDROP_RECHECK,180,None);}
@@ -4261,10 +4275,10 @@ impl Dock {
                             // Retain only the two small glass patches for control-only frames.
                         }
                         let deep=idle && windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.dwTime)>60000;
-                        if idle && !self.awake && self.hovered.is_none() && !self.dragging {
+                        if (idle || self.hide >= 1.0) && !self.awake && self.hovered.is_none() && !self.dragging {
                             for item in &mut self.items {item.sample=None;}
                         }
-                        if idle && self.icons.len()>self.items.len() {
+                        if (idle || self.hide >= 1.0) && self.icons.len()>self.items.len() {
                             self.icons.retain(|k,_| self.items.iter().any(|it|&it.key==k));
                         }
                         let ms=match (idle,deep,self.main_dock()) {
@@ -4415,12 +4429,18 @@ impl Dock {
                 }
             }
             DockEv::BackdropRecheck => {
+                if self.hidden || self.hide >= 1.0 {return None;}
                 if crate::desktop_slide::active() {
                     unsafe {SetTimer(self.hwnd,TIMER_BACKDROP_RECHECK,180,None);}
                     return None;
                 }
                 if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
-                    if !self.hidden && b.update(b.region()) {
+                    if b.region() == RECT::default() {
+                        // The first frame of a reveal may have been postponed
+                        // until the virtual desktop transition finished.
+                        self.drawn.clear();
+                        self.wake();
+                    } else if b.update(b.region()) {
                         self.backdrop_gen += 1;
                         self.wake();
                     }
@@ -4434,9 +4454,14 @@ impl Dock {
             }
             DockEv::BackdropReady => {
                 if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
-                    if b.take() && !self.hidden {
-                        self.backdrop_gen += 1;
-                        self.wake();
+                    if b.take() {
+                        if self.hidden || self.hide >= 1.0 {
+                            // Ignore the final in-flight frame after an auto-hide.
+                            if b.has_pixels() { b.clear(); }
+                        } else {
+                            self.backdrop_gen += 1;
+                            self.wake();
+                        }
                     }
                 }
             }

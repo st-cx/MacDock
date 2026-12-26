@@ -1,12 +1,12 @@
-[English](README.md) · 简体中文 · [Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.0.0/MacDock-V50.0.0-Windows-x64.zip) · [发布说明](docs/release-v50.0.0.md)
+[English](README.md) · 简体中文 · [Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip) · [发布说明](docs/release-v50.0.1.md)
 
-# MacDock for Windows · v50.0.0
+# MacDock for Windows · v50.0.1
 
 让程序坞在桌面上随时可用，在电影、演示和游戏全屏时让出空间。使用 Rust、Win32、tiny-skia 与 Direct3D 11，保留玻璃、图标放大、音乐控制、雨雪、小组件与多屏布局。
 
 ![窗口悬停时的 Dock、音乐控制和可隐藏的快捷按钮](docs/preview/dock.png)
 
-**[下载 Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.0.0/MacDock-V50.0.0-Windows-x64.zip)**　[SHA-256 校验文件](https://github.com/st-cx/MacDock/releases/download/v50.0.0/MacDock-V50.0.0-Windows-x64.zip.sha256)　[快速上手](docs/quick-start.zh-CN.txt)　[验证记录和已知限制](docs/QA.zh-CN.md)
+**[下载 Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip)**　[SHA-256 校验文件](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip.sha256)　[快速上手](docs/quick-start.zh-CN.txt)　[验证记录和已知限制](docs/QA.zh-CN.md)
 
 先退出旧版，完整解压 ZIP，保留 `fonts` 文件夹，再双击 `macdock.exe`。请使用普通用户权限。首次启动默认会隐藏 Windows 任务栏，想保留它可到「设置 → 菜单栏」关闭「隐藏 Windows 任务栏」。左上角菜单和程序坞空隙的右键菜单都能退出。
 
@@ -34,7 +34,11 @@
 
 按住 Alt 并点按 Tab，Shift+Tab 反向选择。松开 Alt 确认，Esc 取消。面板出现后，点 ×、中键、Delete、W 或 F4 可请求关闭一个窗口，应用仍能提示保存未完成的工作。分组时操作最前面的窗口。Q 可确认关闭整组。「通用」可以改成每窗口一项、仅当前屏幕，或关闭 Mac 风格的 Alt+Tab。
 
-切换器使用独立键盘线程，图标加载、窗口枚举和背景绘制都不在按键回调里执行。快速点按会跳过不必要的背景捕获。Windows 安全桌面、其他全局切换器和远程会话仍可能接管按键。
+切换器使用独立键盘线程，图标加载、窗口枚举和背景绘制都不在按键回调里执行。快速按下并松开会直接切换。按下 Tab 后继续按住 Alt 约 68 毫秒开始显示面板。按键按到达顺序判断，列举窗口期间收到的下一组命令会排队。运行 `macdock.exe --switcher-status` 可查看本次启动以来的处理次数、快切、面板显示和系统切换事件等汇总。Windows 安全桌面、其他全局切换器和远程会话仍可能接管按键。
+
+若管理员窗口在前台时仍出现系统切换器，可在「设置 → 通用 → 窗口切换」开启「兼容管理员窗口」。这项功能默认关闭。打开后，每次启动 MacDock 时，独立的 Alt+Tab 组件都会向 Windows 申请管理员权限。Windows 是否提示取决于系统策略。拒绝授权后保留普通模式，可关闭再开启此选项重试。关闭兼容选项、关闭 Mac 风格的 Alt+Tab 或退出 MacDock，组件都会退出。主程序保持普通权限，可能无法关闭管理员窗口。
+
+首次启用时，MacDock 将随附的 Rust 组件写入 `%LOCALAPPDATA%\MacDock-StCX\Components`。启动前逐字节核对文件，只接受本次启动的组件。该组件仅向普通权限切换器传递预定义的切换命令，不保存输入内容，不添加服务、计划任务或额外的登录启动项。可从设置查看运行状态，或运行 `macdock.exe --switcher-status` 核对 `assist_requested`（已开启）和 `assisted`（当前已连接）。两个程序均未签名。
 
 最小化与还原会跟踪当前图标中心，包括屏幕缩放、边缘方向、弹跳和悬停放大。Chrome 等窗口还原时优先使用系统保存的窗口状态，并校验先前位置，避免连续发送相互覆盖的还原请求。
 
@@ -45,6 +49,12 @@
 启动台每次打开时在后台刷新已安装应用。右键添加到「我的应用」，点 + 选择便携 EXE 或 LNK。在「我的应用」将两个应用拖到一起并回车命名。可拖进现有文件夹，也可在文件夹内将图标拖到「我的应用」移出。右键文件夹重命名，Esc 返回。已有收藏或分组时，默认打开「我的应用」。搜索仍覆盖整个应用目录。
 
 台前调度在「设置 → 桌面」开启。指针到左边缘中段可展开侧栏。开启左侧常驻时，窗口遮挡会让侧栏收起。横屏使用连续的系统实时缩略图，保留展开、缩放和滚动，移除了依赖私有接口的透视倾斜。窗口已关闭、句柄被重用或系统缩略图不可用时回退到标题卡。
+
+单击窗口外露出的空白壁纸收起当前组，再点一次恢复。请避开图标和小组件。把鼠标移到屏幕最左边缘中段，稍等片刻，滚轮浏览并单击缩略图切换。按住 Shift 点击另一组，或将缩略图向右拖出侧栏，可与当前组合并。右键点多窗口组的缩略图可拆出一个窗口。
+
+[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Guide-zh-CN.html)，在浏览器里打开后选择「练习台前调度」。可以直接在示例桌面上练习收起、恢复和分组，不影响正在使用的窗口。
+
+[![点击示意图下载交互练习，图中右侧的白点是窗口外可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Guide-zh-CN.html)
 
 ![台前调度兼容模式与磨砂设置](docs/preview/stage.png)
 
@@ -75,13 +85,10 @@
 
 ```powershell
 cargo test --locked -- --test-threads=1
-$env:RUSTFLAGS = '-Ctarget-feature=+crt-static'
-cargo build --release --locked --target x86_64-pc-windows-msvc
-Remove-Item Env:RUSTFLAGS
-cargo run --locked --example portable
+.\scripts\build-portable.ps1
 ```
 
-打包器把 ZIP 与校验文件写入 `dist`，使用和更新器相同的白名单。单独运行构建结果时需将 `fonts` 放到可执行文件旁。需要独立桌面、硬件或网络的测试单独运行，见[验证说明](docs/QA.zh-CN.md)。
+脚本按顺序编译快捷键组件和主程序，并核对内置组件。仅编译主程序时可使用普通模式。打包器把 ZIP 与校验文件写入 `dist`，使用和更新器相同的白名单。单独运行构建结果时需将 `fonts` 放到可执行文件旁。需要独立桌面、硬件或网络的测试单独运行，见[验证说明](docs/QA.zh-CN.md)。
 
 ## 来源
 

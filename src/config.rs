@@ -73,6 +73,8 @@ pub struct Config {
     // the widget layout is its own "Widgets" object (widget_cfg.rs), written by the widget window
     /// macOS-style Alt+Tab: one icon per app in a frosted panel (replaces the Windows switcher).
     pub app_switcher: bool,
+    /// Opt in on this installation. Only the paired Alt+Tab component requests elevation.
+    pub switcher_elevated: bool,
     /// Alt+Tab lists only the windows on the monitor it opens on (and the current virtual desktop always).
     pub switcher_this_screen: bool,
     /// Alt+Tab lists each window on its own (titled, in Z-order) instead of one icon per app.
@@ -366,6 +368,7 @@ impl Default for Config {
             dock_batteries: true,
             desktop_widgets: true,
             app_switcher: true,
+            switcher_elevated: false,
             switcher_this_screen: false, // opt in: existing multi-monitor setups keep the all-screens list
             switcher_per_window: false, // opt in: the one-icon-per-app list stays the default
             alt_backtick: true,
@@ -491,6 +494,7 @@ impl Config {
         b("StageIconsOnly",&mut c.stage_icons_only);
         b("DesktopWidgets", &mut c.desktop_widgets);
         b("AppSwitcher", &mut c.app_switcher);
+        b("SwitcherElevated", &mut c.switcher_elevated);
         b("SwitcherThisScreen", &mut c.switcher_this_screen);
         b("SwitcherPerWindow", &mut c.switcher_per_window);
         b("AltBacktick", &mut c.alt_backtick);
@@ -629,6 +633,7 @@ impl Config {
             "StageSidebar": self.stage_sidebar,
             "DesktopWidgets": self.desktop_widgets,
             "AppSwitcher": self.app_switcher,
+            "SwitcherElevated": self.switcher_elevated,
             "SwitcherThisScreen": self.switcher_this_screen,
             "SwitcherPerWindow": self.switcher_per_window,
             "AltBacktick": self.alt_backtick,
@@ -923,4 +928,16 @@ fn appearance_roundtrip_and_isolated_migration() {
     assert!(!copy.quick_actions && copy.wheel_volume);
     assert_eq!(copy.menu_logo, "custom");
     assert_eq!(copy.widget_frost, 85.);
+}
+
+#[test]
+fn elevation_is_explicit_and_is_never_migrated() {
+    assert!(!Config::default().switcher_elevated);
+    for v in [json!({}), json!({"SwitcherElevated": "true"}), json!({"SwitcherElevated": 1}),
+              initial_profile(Some(json!({"SwitcherElevated":true,"Pinned":["pin"]})))] {
+        assert!(!Config::from_value(Some(v)).unwrap().switcher_elevated);
+    }
+    let mut cfg = Config::default();
+    cfg.switcher_elevated = true;
+    assert!(Config::from_value(Some(cfg.to_value())).unwrap().switcher_elevated);
 }

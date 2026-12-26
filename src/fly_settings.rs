@@ -41,6 +41,7 @@ pub enum Key {
     MenuBar,
     Widgets,
     Switcher,
+    SwitcherElevated,
     ThisScreen,
     PerWindow,
     UpdateCheck,
@@ -258,6 +259,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::MenuBar => Some(&mut c.menu_bar),
         Key::Widgets => Some(&mut c.desktop_widgets),
         Key::Switcher => Some(&mut c.app_switcher),
+        Key::SwitcherElevated => Some(&mut c.switcher_elevated),
         Key::ThisScreen => Some(&mut c.switcher_this_screen),
         Key::PerWindow => Some(&mut c.switcher_per_window),
         Key::AltBacktick => Some(&mut c.alt_backtick),
@@ -317,6 +319,9 @@ pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
             }
         }
     }
+    // Reset the permission first. Otherwise restoring AppSwitcher could
+    // briefly launch a previously enabled component during Reset All.
+    keys.sort_by_key(|k| *k != Key::SwitcherElevated);
     keys.into_iter().filter_map(|k| {
         let v = value_of(&d, k);
         (value_of(c, k) != v).then_some((k, v))
@@ -504,6 +509,8 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 tab.push(S(PerWindow,"Alt+Tab: one entry per window"));
                 tab.push(Row::Note("Delete, W or the red × closes the selected window."));
                 tab.push(S(AltBacktick,"Alt+` switches between an app's windows"));
+                tab.push(S(SwitcherElevated,"Support administrator windows"));
+                tab.push(Row::Note(crate::switcher::companion_note(c.switcher_elevated)));
             }
             v.push(("Window switching",tab));
         }
@@ -932,6 +939,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::MenuBar => b(c.menu_bar),
         Key::Widgets => b(c.desktop_widgets),
         Key::Switcher => b(c.app_switcher),
+        Key::SwitcherElevated => b(c.switcher_elevated),
         Key::ThisScreen => b(c.switcher_this_screen),
         Key::PerWindow => b(c.switcher_per_window),
         Key::AltBacktick => b(c.alt_backtick),
@@ -957,13 +965,13 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 59] = [
+const ALL: [Key; 60] = [
     Key::QuickActions, Key::WheelVolume, Key::MenuLogo, Key::ShowVolume, Key::NetSpeed, Key::InlineTray, Key::WidgetFrost,
     Key::StageSidebar,
     Key::StageIconsOnly,
     Key::Stage,
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
-    Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
+    Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::SwitcherElevated, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
@@ -1233,6 +1241,13 @@ impl Content for Settings {
         let pw=cw-x;
         let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts",
             "Preview size, magnification and glass", "Choose apps and window previews", "Tune animation and auto-hide timing"];
+        if self.pane==3 && !self.updates {
+            let label=if crate::update::available(){"Update available"}else{"Check for updates"};
+            let width=(ui.text_w(t(label),13.,500)+72.).clamp(166.,pw*0.49);
+            action(ui,ID_CHECK,x+pw-width,10.,width,'\u{E895}',label,false);
+            let vx=x+5.+ui.text_w(t(PANES[self.pane]),23.,700)+13.;
+            ui.text_mid(vx,21.,crate::update::VERSION,12.5,600,(179,197,227,220),x+pw-width-vx-8.);
+        }
         ui.text_mid(x+5.,19.,t(PANES[self.pane]),23.,700,white(250),pw);
         ui.text_mid(x+6.,47.,t(captions[self.pane]),12.5,400,(203,215,237,195),pw);
         if self.pane==3 && self.updates {
@@ -1275,10 +1290,6 @@ impl Content for Settings {
                 y+=48.;
             }
             3=>{
-                ui.text(x+6.,y,&format!("MacDock  {}",crate::update::VERSION),12.5,600,(207,220,242,211),pw);
-                y+=22.;
-                action(ui,ID_CHECK,x,y,pw,'\u{E895}',if crate::update::available(){"Update available"}else{"Check for updates"},false);
-                y+=48.;
                 if !due{action(ui,ID_RESTART,x,y,bw,'\u{E72C}',"Restart Dock",false);}
                 let bx=if due{x}else{x+bw+12.};
                 if self.confirm_reset{
@@ -1544,11 +1555,25 @@ mod tests {
     }
 
     #[test]
+    fn reset_clears_elevation_before_enabling_switching() {
+        let mut c = Config::default();
+        apply(&mut c, Key::Switcher, 0.);
+        apply(&mut c, Key::SwitcherElevated, 1.);
+        let changes = defaults_differing(&c);
+        assert_eq!(changes.first(), Some(&(Key::SwitcherElevated, 0.0)));
+        for (key, value) in changes {
+            apply(&mut c, key, value);
+            assert!(!c.switcher_elevated);
+        }
+        assert!(c.app_switcher);
+    }
+
+    #[test]
     fn all_pages_route_every_switch(){
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,9,4,7,2,2,3].into_iter().enumerate(){
+        for (page,count) in [12,9,4,8,2,2,3].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1566,13 +1591,13 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),39);
+        assert_eq!(seen.len(),40);
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }
         for page in 0..PANES.len(){
             for (_,rows) in pane_groups(page,&c){
-                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::StageIconsOnly|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
+                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::StageIconsOnly|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen|Key::SwitcherElevated,_))));
             }
         }
     }

@@ -812,9 +812,26 @@ struct Snap {
 /// 1920x1040, HALFTONE scaling costs as much as it saves).
 const SNAP_W: i32 = 2560;
 /// Memory for snapshots of minimized windows (newest first; older ones come back from disk) and for windows
-/// still on screen; the newest of each kind is always kept. About what 14 shrunk snapshots used to take.
-const SNAP_BYTES_MINIMIZED: usize = 56 << 20;
-const SNAP_BYTES_ON_SCREEN: usize = 40 << 20;
+/// still on screen. Keep the newest frame even when a single 4K surface exceeds its budget.
+/// Disk publication must finish before reducing the last copy of a minimized window.
+const SNAP_BYTES_MINIMIZED: usize = 28 << 20;
+const SNAP_BYTES_ON_SCREEN: usize = 10 << 20;
+const FALLBACK_PIXELS: f64 = 460_800.; // landscape 16:9 fallback, about 905 x 509
+fn fallback_limit(width: i32, height: i32) -> i32 {
+    let (w, h) = (width.max(1) as f64, height.max(1) as f64);
+    (w * (FALLBACK_PIXELS / (w * h)).sqrt()).floor().clamp(1., w.min(SNAP_W as f64)) as i32
+}
+
+#[test]
+fn background_budget_respects_portrait_and_small_monitors() {
+    for (w,h) in [(3840,2160),(2560,1408),(1920,1080),(1080,1920),(400,300),(7680,4320)] {
+        let dw = fallback_limit(w,h);
+        let dh = (h as f64 * dw as f64 / w as f64).round();
+        assert!(dw <= w.min(SNAP_W) && dw > 0);
+        assert!(dw as f64 * dh <= FALLBACK_PIXELS + dw as f64 / 2.);
+        if (w*h) as f64 <= FALLBACK_PIXELS { assert_eq!(w, dw); }
+    }
+}
 /// Snapshots of windows still on screen other than the newest are halved down to under 2x this width
 /// (2560 -> 1280, 1920 -> 960): a quarter of the memory, so several fit the budget. They are the fallback when
 /// a window can't be read at minimize time (Chrome stops drawing a window that is covered, and PrintWindow
@@ -830,10 +847,11 @@ pub(crate) fn grab(r: RECT, max_w: i32) -> Option<Pixmap> {
 // The captured DIB doubles as the first cover. Keep only the owned snapshot
 // after UpdateLayeredWindow copies it, including on the failure paths.
 fn screen_frame(r: RECT, max_w: i32, arm: Option<(HWND,HWND)>) -> Option<(Pixmap,bool)> {
-    let (w,h) = (r.right-r.left,r.bottom-r.top);
+    let (w,h) = (r.right.checked_sub(r.left)?,r.bottom.checked_sub(r.top)?);
     let dw = w.min(max_w);
     if dw <= 0 || h <= 0 { return None; }
     let dh = ((h as f64*dw as f64/w as f64).round() as i32).max(1);
+    if dw as i64 * dh as i64 > 12_000_000 { return None; }
     let size = IntSize::from_wh(dw as u32,dh as u32)?;
     let mut sf = Surface::new(size.width(),size.height())?;
     unsafe {
@@ -961,21 +979,130 @@ fn periodic_image(key: isize, rect: RECT, limit: i32, window_only: bool) -> Opti
     grab(rect,limit)
 }
 
+#[derive(Clone, Copy)]
+enum Picture {
+    Background(i32),
+    Animation(i32),
+    Preview(u32),
+}
+
+// PrintWindow always needs an outer-window bitmap. Validate before allocating
+// it and bound both dimensions of the smaller bitmap that leaves this worker.
+fn picture_size(outer: RECT, crop: RECT, kind: Picture) -> Option<(i32, i32)> {
+    let ow = outer.right.checked_sub(outer.left)?;
+    let oh = outer.bottom.checked_sub(outer.top)?;
+    let width = crop.right.checked_sub(crop.left)?;
+    let height = crop.bottom.checked_sub(crop.top)?;
+    if width <= 0 || height <= 0 || crop.left < outer.left || crop.top < outer.top
+        || crop.right > outer.right || crop.bottom > outer.bottom {
+        return None;
+    }
+    let pixels = ow as i64 * oh as i64;
+    let scale = match kind {
+        Picture::Background(w) if w > 0 && pixels <= 4_300_000 => w as f64 / width as f64,
+        Picture::Animation(w) if width <= w && pixels <= 9_000_000 => 1.,
+        // Keep support for a maximized window spanning two 4K displays.
+        Picture::Preview(edge) if edge > 0 && pixels <= 18_000_000 =>
+            edge.min(1536) as f64 / width.max(height) as f64,
+        _ => return None,
+    }.min(1.);
+    let resize = |n: i32| ((n as f64 * scale).round() as i32).max(1);
+    Some((resize(width), resize(height)))
+}
+
+#[test]
+fn preview_buffers_are_card_sized_and_bounds_checked() {
+    let r = |w, h| RECT { left: -3840, top: -200, right: w - 3840, bottom: h - 200 };
+    for (w,h,output) in [(7680,2160,(512,144)), (3840,2160,(512,288)),
+                         (2160,3840,(288,512)), (320,240,(320,240))] {
+        assert_eq!(picture_size(r(w,h),r(w,h),Picture::Preview(512)),Some(output));
+    }
+    assert_eq!(picture_size(r(2560,1440),r(2560,1440),Picture::Animation(SNAP_W)),Some((2560,1440)));
+    assert_eq!(picture_size(r(3840,2160),r(3840,2160),Picture::Background(640)),None);
+    let extreme = RECT { left:i32::MIN,top:0,right:i32::MAX,bottom:99 };
+    for invalid in [extreme, r(0,100),r(10,0),r(8192,8192)] {
+        assert_eq!(picture_size(invalid,invalid,Picture::Preview(480)),None);
+    }
+    assert_eq!(picture_size(r(1080,720),r(1081,720),Picture::Preview(480)),None);
+    assert_eq!(picture_size(r(1080,720),r(300,720),Picture::Preview(0)),None);
+}
+
+#[test]
+#[ignore = "Creates nine fixtures on a non-input desktop"]
+fn nine_window_preview_buffers() {
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    let mut frames = Vec::new();
+    let mut full_bytes = 0usize;
+    let mut card_bytes = 0usize;
+    unsafe {
+        unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if matches!(msg, WM_PRINT | WM_PRINTCLIENT | WM_PAINT) {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = if msg == WM_PAINT { BeginPaint(h,&mut ps) } else { HDC(wp.0 as _) };
+                let _ = PatBlt(dc,0,0,1920,1080,WHITENESS);
+                let _ = PatBlt(dc,960,0,960,1080,BLACKNESS);
+                if msg==WM_PAINT { let _=EndPaint(h,&ps); }
+                return LRESULT(0);
+            }
+            DefWindowProcW(h,msg,wp,lp)
+        }
+        let class=w!("MacDock.Test.Preview");
+        let wc=WNDCLASSW {
+            lpszClassName: class, lpfnWndProc:Some(proc),
+            hInstance:GetModuleHandleW(None).unwrap().into(), ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&wc),0);
+        for i in 0..9 {
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW, class, w!("Preview fixture"),
+                WS_POPUP, 10+i, 10+i, 1920, 1080, HWND::default(),
+                HMENU::default(), GetModuleHandleW(None).unwrap(), None).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let mut r = RECT::default();
+            GetWindowRect(h,&mut r).unwrap();
+            let _=UpdateWindow(h);
+            // DWM can return black on a non-input desktop. Feed the exact
+            // two-tone WM_PRINT pixels from this test's own HWND instead.
+            let fixture = |dc:HDC| {
+                SendMessageW(h,WM_PRINT,WPARAM(dc.0 as usize),LPARAM(0));
+                true
+            };
+            let full = picture_from(h,r,Picture::Animation(SNAP_W),fixture).expect("full frame");
+            assert_eq!((full.width(),full.height()),(1920,1080));
+            full_bytes+=full.data().len();
+            drop(full);
+            let p = picture_from(h,r,Picture::Preview(580),fixture).unwrap();
+            assert_eq!((p.width(),p.height()),(580,326));
+            assert!(p.data()[4*50]>240 && p.data()[4*515]<16);
+            assert!(p.data().chunks_exact(4).all(|rgba|rgba[3]==255));
+            card_bytes+=p.data().len();
+            frames.push((h,p));
+        }
+        for (h,_) in frames { DestroyWindow(h).unwrap(); }
+        UnregisterClassW(class,wc.hInstance).unwrap();
+    }
+    println!("9 1080p previews, 125% scale: {full_bytes} source bytes, {card_bytes} queued bytes");
+    assert!(card_bytes*10 < full_bytes);
+}
+
 fn print_scaled(h: HWND, r: RECT, limit: i32) -> Option<Pixmap> {
+    print_picture(h,r,Picture::Background(limit))
+}
+
+fn print_picture(h: HWND, r: RECT, kind: Picture) -> Option<Pixmap> {
     use windows::Win32::Storage::Xps::{PrintWindow,PRINT_WINDOW_FLAGS};
+    picture_from(h,r,kind,|dc| unsafe { PrintWindow(h,dc,PRINT_WINDOW_FLAGS(2)).as_bool() })
+}
+
+fn picture_from(h: HWND, r: RECT, kind: Picture, paint: impl FnOnce(HDC) -> bool) -> Option<Pixmap> {
     unsafe {
         let mut outer = RECT::default();
         GetWindowRect(h,&mut outer).ok()?;
+        let (dw,dh) = picture_size(outer,r,kind)?;
         let (ow,oh) = (outer.right-outer.left, outer.bottom-outer.top);
         let (x,y,w,height) = (r.left-outer.left,r.top-outer.top,r.right-r.left,r.bottom-r.top);
-        if x<0 || y<0 || w<=0 || height<=0 || x+w>ow || y+height>oh || ow as i64*oh as i64>4_300_000 {
-            return None;
-        }
         let mut src = Surface::new(ow as u32,oh as u32)?;
-        if !PrintWindow(h,src.dc(),PRINT_WINDOW_FLAGS(2)).as_bool() { return None; }
-        let dw = w.min(limit);
-        let dh = ((height as f64*dw as f64/w as f64).round() as i32).max(1);
-        if w == dw {
+        if !paint(src.dc()) { return None; }
+        if w == dw && height == dh {
             // PrintWindow already produced the final resolution. Crop straight
             // into the owned frame, avoiding a second full-size GDI bitmap.
             if !GdiFlush().as_bool() { return None; }
@@ -995,7 +1122,7 @@ fn print_scaled(h: HWND, r: RECT, limit: i32) -> Option<Pixmap> {
         SetStretchBltMode(dst.dc(),HALFTONE);
         let _ = SetBrushOrgEx(dst.dc(),0,0,None);
         if !StretchBlt(dst.dc(),0,0,dw,dh,src.dc(),x,y,w,height,SRCCOPY).as_bool() { return None; }
-        let _ = GdiFlush();
+        if !GdiFlush().as_bool() { return None; }
         drop(src);
         let mut lit=0usize;
         for p in dst.bytes().chunks_exact_mut(4) {
@@ -1012,49 +1139,7 @@ fn print_scaled(h: HWND, r: RECT, limit: i32) -> Option<Pixmap> {
 /// this is what lets several windows animate at once. None if it fails, the window is wider than `max_w`, or
 /// it comes back black (some GPU-drawn windows do), so the caller can fall back to the screen.
 fn grab_window(h: HWND, r: RECT, max_w: i32) -> Option<Pixmap> {
-    unsafe {
-        let mut wr = RECT::default();
-        GetWindowRect(h, &mut wr).ok()?;
-        let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
-        let (cx, cy, w, hh) = (r.left - wr.left, r.top - wr.top, r.right - r.left, r.bottom - r.top);
-        if ww <= 0 || wh <= 0 || w <= 0 || hh <= 0 || w > max_w || cx < 0 || cy < 0 || cx + w > ww || cy + hh > wh {
-            return None;
-        }
-        let sdc = GetDC(HWND::default());
-        let mdc = CreateCompatibleDC(sdc);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: ww, biHeight: -wh, biPlanes: 1, biBitCount: 32, ..Default::default() },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let out = match CreateDIBSection(sdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(dib) => {
-                let old = SelectObject(mdc, dib);
-                let ok = windows::Win32::Storage::Xps::PrintWindow(h, mdc, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2)).as_bool();
-                let _ = GdiFlush();
-                SelectObject(mdc, old);
-                let src = std::slice::from_raw_parts(bits as *const u32, (ww * wh) as usize);
-                let mut v: Vec<u8> = Vec::with_capacity((w * hh * 4) as usize);
-                let mut lit = 0u32;
-                for y in 0..hh {
-                    let row = &src[((cy + y) * ww + cx) as usize..((cy + y) * ww + cx + w) as usize];
-                    for &px in row {
-                        if px & 0x00F0_F0F0 != 0 {
-                            lit += 1;
-                        }
-                        v.extend_from_slice(&(px | 0xFF00_0000).to_le_bytes());
-                    }
-                }
-                let _ = DeleteObject(dib);
-                // black (or nearly) means the window did not render into the print: not a usable snapshot
-                if ok && lit as i64 * 100 > (w as i64 * hh as i64) { Pixmap::from_vec(v, IntSize::from_wh(w as u32, hh as u32)?) } else { None }
-            }
-            Err(_) => None,
-        };
-        let _ = DeleteDC(mdc);
-        ReleaseDC(HWND::default(), sdc);
-        out
-    }
+    print_picture(h,r,Picture::Animation(max_w))
 }
 
 pub fn overview_picture(h: HWND) -> Option<Pixmap> {
@@ -1064,27 +1149,20 @@ pub fn overview_picture(h: HWND) -> Option<Pixmap> {
     crate::gfx::image_file(&f.to_string_lossy(),480)
 }
 
-/// A picture of a window for the dock's window fan: from DWM while it is on screen (even covered), else the
-/// snapshot saved when it was minimized (the pid must still match: hwnds get reused). Full size; None if
-/// neither is there.
-pub fn window_picture(h: HWND) -> Option<Pixmap> {
+/// Decode or scale close to the display size. Never queue nine full-size
+/// RGBA windows on the fan thread while it waits for the slowest client.
+pub fn window_picture(h: HWND, edge: u32) -> Option<Pixmap> {
+    let edge = edge.clamp(1,1536);
     if unsafe { IsIconic(h) }.as_bool() {
         let pid = shell::window_pid(h).to_string();
         let f = snap_files(h.0 as isize).into_iter().find(|f| {
             f.file_stem().is_some_and(|s| s.to_string_lossy().split('_').nth(1) == Some(pid.as_str()))
         })?;
-        return crate::gfx::image_file(&f.to_string_lossy(), 4096);
+        return crate::gfx::image_file(&f.to_string_lossy(),edge);
     }
-    if unsafe { IsHungAppWindow(h) }.as_bool() {
-        return None; // PrintWindow would wait for it to paint, holding up the whole fan
-    }
-    // not held to SNAP_W, a genie snapshot's limit: the fan shrinks the picture to a card anyway, and a window
-    // wider than that (maximized on a 4K screen, or across two) came out as a grey card with only the icon (#36)
-    grab_window(h, window_rect(h)?, FAN_MAX_W)
+    if unsafe { IsHungAppWindow(h) }.as_bool() { return None; }
+    print_picture(h,window_rect(h)?,Picture::Preview(edge))
 }
-
-/// The widest window the fan reads: two 4K screens side by side. Its bitmap is 4 bytes a pixel for a moment.
-const FAN_MAX_W: i32 = 2 * 3840;
 
 /// grab_window for several windows at once, one thread each (~12-22 ms apiece). Those that fail are left out, and
 /// so are those of a hung app or that take longer than GRAB_WAIT: PrintWindow waits for the app to paint, and this
@@ -1209,7 +1287,7 @@ fn window_rect(h: HWND) -> Option<RECT> {
     r.top = r.top.max(v.y as i32);
     r.right = r.right.min(v.right() as i32);
     r.bottom = r.bottom.min(v.bottom() as i32);
-    ((r.right - r.left) >= 80 && (r.bottom - r.top) >= 60).then_some(r)
+    (r.right.checked_sub(r.left)? >= 80 && r.bottom.checked_sub(r.top)? >= 60).then_some(r)
 }
 
 struct WriteJob {
@@ -1798,9 +1876,8 @@ impl Genie {
             .spawn(move || {
                 // Only the background fallback is bounded by area. Button and Dock
                 // captures still use the full SNAP_W budget.
-                let pixels=(rr.2-rr.0).max(1) as f64*(rr.3-rr.1).max(1) as f64;
-                let limit=((rr.2-rr.0) as f64*(720000./pixels).sqrt()).round() as i32;
-                let img = periodic_image(key, RECT { left: rr.0, top: rr.1, right: rr.2, bottom: rr.3 }, limit.clamp(1,SNAP_W), window_only);
+                let limit = fallback_limit(rr.2 - rr.0, rr.3 - rr.1);
+                let img = periodic_image(key, RECT { left: rr.0, top: rr.1, right: rr.2, bottom: rr.3 }, limit, window_only);
                 if let Ok(mut g) = out.lock() {
                     *g = img;
                 }
@@ -1890,9 +1967,15 @@ impl Genie {
             }
             let mut used = 0usize;
             for (i, (k, _)) in v.iter().enumerate() {
-                used += self.snaps.get(k).map_or(0, |s| s.img.data().len());
-                if i > 0 && (i >= max || used > budget) {
+                let Some(snap) = self.snaps.get(k) else { continue };
+                let bytes = snap.img.data().len();
+                // A pending PNG writer owns the same Arc, so dropping it here
+                // would save nothing and could lose the only restore image.
+                let pending = want_iconic && !is_contour(&snap.img) && Arc::strong_count(&snap.img) > 1;
+                if !pending && i > 0 && (i >= max || used + bytes > budget) {
                     self.snaps.remove(k);
+                } else {
+                    used += bytes;
                 }
             }
         }
@@ -2802,7 +2885,7 @@ impl Genie {
                         && windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(input.dwTime) > 8_000
                 };
                 if !idle { self.heap_cooled = false; }
-                if !self.busy() && self.armed.is_none() && self.last_overlay.elapsed() > Duration::from_secs(if idle { 4 } else { 12 }) {
+                if !self.busy() && self.armed.is_none() && self.last_overlay.elapsed() > Duration::from_secs(3) {
                     if self.gpu.take().is_some() {
                         self.gpu_tried = false;
                         self.gpu_area = None;
@@ -2813,12 +2896,15 @@ impl Genie {
                     self.snaps.retain(|&k,s| {
                         let win=hwnd_of(k);
                         unsafe { IsWindow(win).as_bool() && (win==h || IsIconic(win).as_bool() ||
-                            s.at.elapsed()<Duration::from_secs(if idle { 4 } else { 10 })) }
+                            s.at.elapsed()<Duration::from_secs(if idle { 3 } else { 6 })) }
                     });
+                    // Revisit completed asynchronous writes even if no further
+                    // windows have been minimized since the previous animation.
+                    if self.snaps.len() > 1 { self.prune(); }
                     // Only reduce a frame whose exact full-size PNG was published.
                     // Retain a fallback for external deletion or read failure.
                     for (&key,snap) in self.snaps.iter_mut() {
-                        if hwnd_of(key)==h || snap.cold || snap.at.elapsed().as_secs() < (if idle { 8 } else { 18 }) ||
+                        if hwnd_of(key)==h || snap.cold || snap.at.elapsed().as_secs() < (if idle { 4 } else { 8 }) ||
                             snap.img.data().len()<640*1024 || Arc::strong_count(&snap.img)!=1 {continue;}
                         let Ok(mut writes)=WRITES.try_lock() else {break};
                         if !writes.durable(key,&snap.img){continue;}
@@ -2830,13 +2916,13 @@ impl Genie {
                         }
                         break;
                     }
-                    // Reclaim unused heap spans once after interaction, after
-                    // the Dock and animation scratch buffers have gone away.
+                    // Large scratch buffers can be idle even as the user types in
+                    // another app. Compact only free spans and rate-limit this work.
                     // Never evict live pages or set a working set limit.
-                    if idle && !self.heap_cooled && self.capture.is_none()
-                        && self.heap_pass.is_none_or(|t| t.elapsed().as_secs() >= 30)
+                    if !self.heap_cooled && self.capture.is_none() && !crate::switcher::active()
+                        && self.heap_pass.is_none_or(|t| t.elapsed().as_secs() >= if idle { 15 } else { 24 })
                     {
-                        self.heap_cooled = true;
+                        self.heap_cooled = idle;
                         self.heap_pass = Some(Instant::now());
                         crate::dock::release_unused_icons();
                         crate::gfx::release_idle_caches();
@@ -2850,7 +2936,8 @@ impl Genie {
                 // requests still take fresh captures independently of this timer.
                 // A periodic full-window PrintWindow scratch bitmap can otherwise
                 // coincide with every Nth desktop reversal. Keep all direct grabs.
-                if !crate::desktop_slide::recent() && (!idle || self.snaps.get(&(h.0 as isize)).is_none_or(|s| s.at.elapsed() >= Duration::from_secs(60))) {
+                if !crate::desktop_slide::recent() && !crate::switcher::active() &&
+                    self.snaps.get(&(h.0 as isize)).is_none_or(|s| s.at.elapsed() >= Duration::from_secs(if idle { 60 } else { 10 })) {
                     self.capture(h, false);
                 }
             }

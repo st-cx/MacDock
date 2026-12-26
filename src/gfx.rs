@@ -919,7 +919,9 @@ fn cached_text(s: &str, f: Font, rgb: (u8, u8, u8), smooth: u8) -> Option<Pixmap
     };
     RENDERED.with(|m| {
         let mut m = m.borrow_mut();
-        const LIMIT:usize=3*1024*1024;
+        // This is a per-UI-thread cache. Large, changing clock faces shouldn't
+        // displace all of the small labels used by the bar and the Dock.
+        const LIMIT:usize=1024*1024;
         let bytes=|p:&Option<Pixmap>|p.as_ref().map_or(0,|p|p.data().len());
         if bytes(&v)>LIMIT/4 {return;}
         if m.len() >= TEXT_PIX_MAX || m.values().map(bytes).sum::<usize>()+bytes(&v)>LIMIT {

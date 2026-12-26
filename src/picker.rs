@@ -410,7 +410,7 @@ impl Picker {
         c.still = None;
         self.thumbs_at = None;
         if unsafe { IsIconic(h) }.as_bool() {
-            c.still = crate::genie::window_picture(h).and_then(|p| still_for(p, bw as u32, bh as u32, 5.0 * self.s));
+            c.still = crate::genie::window_picture(h, (bw.max(bh) as u32).saturating_mul(2)).and_then(|p| still_for(p, bw as u32, bh as u32, 5.0 * self.s));
             return;
         }
         unsafe {

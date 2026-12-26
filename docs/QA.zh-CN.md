@@ -1,8 +1,18 @@
-# MacDock v50.0.0 验证记录
+# MacDock v50.0.1 验证记录
 
-本次针对 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 的 Windows x64 分支。验证环境为 Windows 11 build 26100、Rust x64 MSVC。版本号、源码标签和应用内更新标识均为 v50.0.0。
+本次针对 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 的 Windows x64 分支。验证环境为 Windows 11 build 26100、Rust x64 MSVC。版本号、源码标签和应用内更新标识均为 v50.0.1。
 
-**已验证的范围**包括 Rust 单元测试、隔离桌面中的真实窗口、D3D11 渲染读回、便携包自检与更新回退。未替换日常使用的系统任务栏或全局输入环境。不同 Windows 版本、硬件驱动、第三方快捷键工具及长时间日常使用仍有差异。
+**已验证的范围**包括 Rust 单元测试、隔离桌面中的真实窗口、D3D11 渲染读回、便携包自检与更新回退。隔离测试只使用样例窗口。另在 Windows 11 上用普通权限的主程序和可选的管理员快捷键组件做了实际使用测试。不同 Windows 版本、硬件驱动、第三方快捷键工具及长时间日常使用仍有差异。
+
+## v50.0.1 的回归测试
+
+- 快速按放和长按分开测试。隔离桌面上的测试副本以 96 个样例窗口替代真实窗口，绕开全局输入、系统激活、提权和屏幕抓取，直接向处理函数传入模拟事件。普通路径和组件路径各跑 512 组正向和反向切换，核对目标、重复消息与会话结束。另检查 10 次关闭单个窗口、45 条过期消息和组件断开后的普通模式。
+- 管理员窗口在前台时，普通进程的按键状态查询可能失去可见性。新逻辑由接手这一组按键的组件负责松手确认。测试在长按期间反复让普通进程返回“已松开”，共 21 次轮询，面板仍持续显示。组件失联则取消该次选择。
+- 试用版的一段 220 秒交互中，组件处理 425 次 Tab，未检测到系统切换面板。但在下一轮重启后又检测到 2 次原生面板，后续连续切换暂未复现。该观察仅代表这台 Windows 11 电脑的这次使用，安全桌面、其他快捷键工具和远程输入不在保证范围内。
+- 对上一轮复现的排查发现，旧连接检查会在面板忙于枚举窗口时一起等待。测试中让模拟面板停止处理消息，原路径在 220 毫秒后超时。将检查移至独立的消息窗口后，面板仍阻塞时 6 次检查均成功。验证了原生面板出现后的刷新请求和模拟休眠后的恢复，拒绝冒用或已撤销的进程。该测试没有向真实窗口发送快捷键，无法单凭计数确定那两次出现原生面板的唯一原因。
+- 管理员兼容功能默认关闭。测试检查旧版选项不会导入授权，重置先撤销授权，启动前检查组件字节，连接只接受本次子进程，禁用后不再接受心跳。组件不接收任意程序路径、窗口标题或文本命令。Windows 决定是否要求确认，可参考 [Microsoft 的 UAC 设置说明](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/settings-and-configuration)。
+- 在独立桌面创建九个 1920×1080 的测试窗口，向窗口发送 WM_PRINT 绘制已知黑白图案。125% 缩放时，原尺寸像素合计 74,649,600 字节，卡片保留 6,806,880 字节（580×326，每像素 4 字节）。检查缩放前后尺寸、像素方向和透明度。该对比仅含待显示图片，不含 GDI 临时画布、驱动、DWM 或其他进程内存。受保护或不支持抓图的窗口仍可能只显示图标。预览抓取限制为两个工作线程，待处理超时后用图标代替。
+- 自动测试与界面图使用合成样例。常规测试、显式运行的图形测试与运行时观察分开计数。下文引用上一版数据时会单独列出版本。
 
 ## 上游问题逐项对照
 
@@ -37,7 +47,7 @@
 - 用半透明窗口真实绘制标记图标，在底部、左侧、右侧分别测量。覆盖 100%、125%、150%、175%、200%、300% 缩放和 16、38、64、128 四种尺寸，静态与弹跳放大合计 360 次。标记可见中心到动画目标的最大距离为 0.707 个物理像素。该结果衡量规则图标的几何对齐，非对称图片的视觉重心可能不同。
 - 在隐藏 D3D11 交换链读回三个方向的网格图像。验证首帧方向、接近收束时的覆盖及最后一帧无残影。抽测进度 0.83 时，每个方向离目标中心最近的有效像素均为 0.707 像素。
 - 在 Chrome 和 Win32 窗口发送系统最小化命令，经实际还原函数验证尺寸。Chrome 最大化窗口识别为普通桌面窗口，启动全屏的窗口识别为全屏。独立桌面中未用实际鼠标点击浏览器标题按钮。窗口状态规则参考 [WINDOWPLACEMENT](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-windowplacement)。
-- 键盘路由覆盖 200 次快速按放、Alt 提前松开、重复按键、Win+Tab、Ctrl 组合键与旧会话结束消息。用隐藏窗口核对 `WM_CLOSE` 投递和进程身份。没有接管实际桌面的全局键盘钩子。Windows 钩子超时行为可参阅 [LowLevelKeyboardProc](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc)。
+- 键盘路由覆盖 200 次快速按放、Alt 提前松开、重复按键、Win+Tab、Ctrl 组合键与旧会话结束消息。用隐藏窗口核对 `WM_CLOSE` 投递和进程身份。该项隔离测试不安装全局键盘钩子。Windows 钩子超时行为可参阅 [LowLevelKeyboardProc](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc)。
 
 ## 性能与界面
 
@@ -55,10 +65,12 @@
 
 ## 发布包检查
 
-- 常规测试通过 303 项，0 项失败。另有 94 项按需运行的测试，覆盖真实桌面、网络、外设和特定用户环境。未批量执行会改变桌面、读取私人信息或依赖未连接设备的测试。
+- 常规测试通过 325 项（主程序 320 项，快捷键组件 5 项），0 项失败。另有 96 项按需运行的测试，覆盖真实桌面、网络、外设和特定用户环境。未批量执行会改变桌面、读取私人信息或依赖未连接设备的测试。
+- 从按需测试中选择 13 项单独运行，全部通过。12 项覆盖隔离桌面中的窗口、渲染、预览和快捷键连接，另 1 项用最终 ZIP 测试安装前检查和失败回滚。其余 83 项未计入本轮通过数。
+- 离线指南在 320 至 1600 像素之间的 10 种宽度下检查了排版，实测壁纸收起、侧栏、切换和分组。日志示例仅返回允许的字段。用正确的 ZIP、修改单个字节的 ZIP 和截断包分别验证了校验结果。浏览器测试期间没有产生网络请求。
 - `cargo clippy --all-targets --locked` 完成，无错误。仍有代码风格建议，包括固定长度切片遍历、字段初始化和参数数量。
 - 静态链接的 Windows x64 便携包只有白名单指定的 12 个文件。实际解压后的 `--self-test` 通过，四个字体、图标字符和玻璃均正常。导入表未发现额外 VC 运行库依赖。
-- 更新测试覆盖错误摘要、非法路径、意外条目、错误版本、文件锁、替换失败、启动失败与回滚。使用真实更新程序和模拟新旧可执行文件，在独立的中文路径下测试了进程交接。校验失败保留原文件，成功后 12 个文件与候选包一致，目录中的额外文件保留。未对真实安装执行覆盖式升级。
+- 更新测试覆盖错误摘要、非法路径、意外条目、错误版本、文件锁、替换失败、启动失败与回滚。使用真实更新程序和模拟新旧可执行文件，在独立的中文路径下测试了进程交接。校验失败保留原文件，成功后 12 个文件与候选包一致，目录中的额外文件保留。更新器的失败与回滚测试仅针对测试目录。
 
 ## 复验命令
 
@@ -75,6 +87,8 @@ cargo test --release --locked hidden_d3d_mesh_is_upright -- --ignored --nocaptur
 $env:MACDOCK_TEST_CHROME = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
 cargo test --locked desktop_tests:: -- --ignored --nocapture --test-threads=1
 
+cargo test --release --locked busy_painter_does_not_block_shortcut_health -- --ignored --nocapture
+cargo test --release --locked nine_window_preview_buffers -- --ignored --nocapture
 cargo test --release --locked genie_bench -- --ignored --nocapture --test-threads=1
 $env:MACDOCK_TEST_PACKAGE = (Resolve-Path '.\dist\MacDock-V50.0.0-Windows-x64.zip').Path
 cargo test --locked packaged_executable_passes_preflight_and_rollback -- --ignored

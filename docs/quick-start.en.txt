@@ -1,4 +1,4 @@
-MacDock v50.0.0  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.0.1  ·  Windows x64  ·  st-cx/MacDock
 
 Start here
 
@@ -20,13 +20,17 @@ Make it yours
 
 Switch windows
 
-Hold Alt and press Tab. Shift+Tab reverses direction. Release Alt to activate or press Esc to dismiss.
+Tap Alt+Tab to switch directly. To see the panel, hold Alt after pressing Tab. Shift+Tab reverses direction. Release Alt to activate or press Esc to dismiss.
 With the panel visible, click × or use the middle button, Delete, W or F4 to request a normal window close. The app can ask you to save. The front window of a group is targeted. Q asks before closing a group.
-General offers one entry per window, current monitor filtering and the option to return Alt+Tab to Windows. Other keyboard tools, remote sessions or secure desktops can affect global shortcuts.
+General offers one entry per window, current monitor filtering and the option to return Alt+Tab to Windows. Other keyboard tools, elevated apps, remote sessions or secure desktops can affect global shortcuts.
+Run macdock.exe --switcher-status to query the current session's local counters. A Windows switch event is only a hint, as some native shortcuts also produce one. No text, titles or individual key events are stored by this diagnostic.
+If the Windows switcher still appears over an elevated window, open Settings → General → Window switching and enable Support administrator windows. It is off by default. When enabled, the bundled Alt+Tab component requests administrator rights each time MacDock starts. Windows controls whether a prompt appears. If you decline, normal switching remains available. Toggle the option off and on to retry. The component exits when you disable this option, disable Mac-style Alt+Tab or quit MacDock. Keep MacDock itself at normal privilege. It may be unable to close elevated windows. Settings shows whether the component is running.
 
 Stage Manager and recovery
 
 Enable Stage Manager under Desktop, then reach the middle of the left edge. The recent apps option keeps the sidebar visible when space permits. On affected devices, turn on Use icons and titles instead of live previews. If the first live preview draw was interrupted, the next launch attempts to switch to this mode automatically.
+
+Click an empty patch of wallpaper to put the current group aside. Click again to bring it back. Pause at the middle of the left edge. Scroll and select a thumbnail to switch. Shift-click another group or drag its card out to the right to combine groups. Right-click a multi-window thumbnail to separate a window.
 If you cannot reach Settings, exit all editions. Open PowerShell in the extracted directory and run one command as needed.
 
     .\macdock.exe --stage-icons    Start Stage Manager with title cards

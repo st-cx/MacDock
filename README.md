@@ -1,12 +1,12 @@
-English · [简体中文](README.zh-CN.md) · [Windows x64 portable ZIP](https://github.com/st-cx/MacDock/releases/download/v50.0.0/MacDock-V50.0.0-Windows-x64.zip) · [Release notes](docs/release-v50.0.0.md)
+English · [简体中文](README.zh-CN.md) · [Windows x64 portable ZIP](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip) · [Release notes](docs/release-v50.0.1.md)
 
-# MacDock for Windows · v50.0.0
+# MacDock for Windows · v50.0.1
 
 A native Rust Dock for Windows. It stays visible alongside desktop apps and moves out of the way for full-screen video, presentations and games. Built with Win32, tiny-skia and Direct3D 11, with glass, hover magnification, media controls, multi-monitor layouts and desktop widgets.
 
 ![The real Dock renderer with demo apps and a synthetic backdrop](docs/preview/dock.png)
 
-**[Download Windows x64](https://github.com/st-cx/MacDock/releases/download/v50.0.0/MacDock-V50.0.0-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.0.0/MacDock-V50.0.0-Windows-x64.zip.sha256) · [Quick start](docs/quick-start.en.txt) · [使用说明](docs/quick-start.zh-CN.txt) · [Test report in Chinese](docs/QA.zh-CN.md)
+**[Download Windows x64](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Windows-x64.zip.sha256) · [Quick start](docs/quick-start.en.txt) · [使用说明](docs/quick-start.zh-CN.txt) · [Test report in Chinese](docs/QA.zh-CN.md)
 
 Quit older versions, extract the entire ZIP into a new writable folder, keep `fonts` alongside `macdock.exe` and launch the executable as a regular user. By default MacDock hides the Windows taskbar while running. You can turn this off in **Menu Bar**. Choose **Quit Dock** in the top-left menu or right-click an empty area of the Dock to exit.
 
@@ -33,7 +33,11 @@ Window and rendering tests ran on a private Windows 11 x64 desktop. The Windows 
 
 Hold Alt and press Tab. Shift+Tab moves back. Release Alt to activate, or Esc to cancel. With the panel visible, use ×, the middle button, Delete, W or F4 to request a normal close. Apps can still prompt to save. The first window in a group is targeted. Q asks before closing a group.
 
-A dedicated keyboard thread keeps enumeration, icon loading, background capture and animation out of the key callback. Quick taps can skip the background capture. Other switchers, secure desktops and remote sessions can still affect global shortcuts. Turn off Mac-style Alt+Tab under General to restore the Windows shortcut.
+A dedicated keyboard thread keeps enumeration, icon loading, background capture and animation out of the key callback. Tap and release to switch directly. Hold Alt after pressing Tab to bring up the panel (68 ms delay). The hook tracks the sequence of Alt and Tab independently of drawing. The panel queues commands received while the shell is listing windows. Run `macdock.exe --switcher-status` to check local counters for handled Tabs, visible panels, quick switches and reported Windows switch events. Other switchers, secure desktops and remote sessions can still affect global shortcuts. Turn off Mac-style Alt+Tab under General to restore the Windows shortcut.
+
+If the Windows switcher still appears over an elevated window, open Settings → General → Window switching and enable Support administrator windows. It is off by default. When enabled, the bundled Alt+Tab component requests administrator rights each time MacDock starts. Windows controls whether a prompt appears. If you decline, normal switching remains available. Toggle the option off and on to retry. The component exits when you disable this option, disable Mac-style Alt+Tab or quit MacDock. Keep MacDock itself at normal privilege. It may be unable to close elevated windows.
+
+On first use the app places the bundled Rust component in `%LOCALAPPDATA%\MacDock-StCX\Components`. MacDock compares the file with the bundled bytes before launch and accepts only the process it started. The component sends predefined switcher commands to the normal app. It does not log input or add a service, task or second logon entry. Settings shows its status. In `macdock.exe --switcher-status`, `assist_requested` indicates the preference and `assisted` shows the actual connection. Both executables are unsigned.
 
 Minimizing and restoring follows the live icon as it moves, scales or bounces. MacDock checks the previous window placement before restoring and avoids sending two restore requests for a single operation.
 
@@ -42,6 +46,10 @@ Minimizing and restoring follows the live icon as it moves, scales or bounces. M
 Launchpad refreshes installed apps in the background. Right-click to add to My Apps or use + for a portable EXE or shortcut. Drop one app onto another in My Apps, type a folder name and press Enter. Move apps into a folder or drag them back to the My Apps tab. Right-click a folder to rename it, or press Esc to go back. Once customized, Launchpad opens on My Apps and search still covers the entire catalog.
 
 ## Stage Manager
+
+Click an empty patch of wallpaper to put the current group aside. Click again to bring it back. Pause at the middle of the left edge. Scroll and select a thumbnail to switch. Shift-click another group or drag its card out to the right to combine groups. Right-click a multi-window thumbnail to separate a window.
+
+[Download the interactive guide in Chinese](https://github.com/st-cx/MacDock/releases/download/v50.0.1/MacDock-V50.0.1-Guide-zh-CN.html). Open it locally and choose **练习台前调度** to try grouping and restoring sample windows without moving your own.
 
 Enable it in Desktop. Move the pointer to the middle of the left edge to reveal window groups. The optional sidebar gives way to overlapping windows. Landscape previews now use a continuous, public DWM thumbnail. They slide and scale without the private perspective transform. Inaccessible or stale windows fall back to title cards.
 
@@ -72,13 +80,10 @@ Use stable Rust for x64 MSVC, the Visual Studio C++ Build Tools and Windows SDK.
 
 ```powershell
 cargo test --locked -- --test-threads=1
-$env:RUSTFLAGS = '-Ctarget-feature=+crt-static'
-cargo build --release --locked --target x86_64-pc-windows-msvc
-Remove-Item Env:RUSTFLAGS
-cargo run --locked --example portable
+.\scripts\build-portable.ps1
 ```
 
-The Rust packager writes the ZIP and its checksum to `dist` using the updater's file list. If running the built executable directly, copy `fonts` next to it. Tests involving desktop surfaces, hardware and network access are opt-in.
+The script builds the separate component first and includes it in the main executable. A developer build without that step supports normal switching only. The Rust packager writes the ZIP and its checksum to `dist` using the updater's file list. If running the built executable directly, copy `fonts` next to it. Tests involving desktop surfaces, hardware and network access are opt-in.
 
 ## Credits
 

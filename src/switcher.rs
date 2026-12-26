@@ -11,7 +11,7 @@
 //! else, since it must answer within Windows' timeout. The hook only swallows keys and posts messages; the
 //! window's thread does the work.
 //! The glass is a one-time screen capture under the panel, blurred, through gfx::liquid_glass, with a dark veil.
-//! It is built on a thread of its own as soon as Alt+Tab is pressed, and icons come from a loader thread, so
+//! A held shortcut starts one cancellable glass job. Icons come from a loader thread, so
 //! neither holds up the panel. The panel fades in and the selection glides between apps (both off with
 //! Reduce motion), frames paced to the display by a thread that waits on DwmFlush.
 
@@ -45,7 +45,7 @@ const PAD: f32 = 16.0; // panel edge to the first cell
 const NAME_H: f32 = 30.0; // row under the cells for the selected app's name
 const RADIUS: f32 = 26.0;
 const MARGIN: f32 = 40.0; // shadow room around the panel
-const SHOW_DELAY_MS: u32 = 90; // a quicker Alt+Tab tap switches without flashing the panel
+const SHOW_DELAY_MS: u32 = 68; // a quicker Alt+Tab tap switches without flashing the panel
 const FADE_MS: f32 = 110.0; // the panel fades in
 const SLIDE_MS: f32 = 105.0; // the selection glides to the next app
 const GLASS_WAIT: Duration = Duration::from_millis(8); // then the panel shows on plain glass rather than wait on
@@ -53,19 +53,24 @@ const ICON_CACHE: usize = 48; // icons kept, apps no longer running included, be
 
 const WM_MOUSELEAVE:u32=0x02A3;
 const TIMER_SHOW: usize = 1;
+const TIMER_PREP: usize = 3;
+const HOLD_MS:u32=38;
+static GLASS_BUSY: AtomicBool = AtomicBool::new(false);
+static OPENINGS: AtomicU32 = AtomicU32::new(0);
+static VISIBLE_PANELS: AtomicU32 = AtomicU32::new(0);
+static GLASS_JOBS: AtomicU32 = AtomicU32::new(0);
 const TIMER_POLL: usize = 2; // Alt released but its key-up missed (hook timed out, secure desktop): commit anyway
 
-const WM_SW_TAB: u32 = WM_APP + 1; // wparam 1 = backwards
-const WM_SW_MOVE: u32 = WM_APP + 2; // wparam 0 = left, 1 = right
-const WM_SW_COMMIT: u32 = WM_APP + 3;
-const WM_SW_CANCEL: u32 = WM_APP + 4;
-const WM_SW_QUIT: u32 = WM_APP + 5;
-const WM_SW_HIDE: u32 = WM_APP + 6;
-const WM_SW_ICON: u32 = WM_APP + 7; // icons came back from the loader thread
-const WM_SW_FRAME: u32 = WM_APP + 8; // the display took a frame: draw the next one
-const WM_SW_CYCLE: u32 = WM_APP + 9; // Alt+`: wparam 1 = backwards
+mod shortcuts;
+mod companion;
+mod link;
 
-const WM_SW_CLOSE_ONE: u32 = WM_APP + 10;
+pub(crate) fn companion_note(enabled: bool) -> &'static str {
+    companion::note(enabled)
+}
+use shortcuts::*;
+const WM_SW_ICON: u32 = WM_APP + 7;
+const WM_SW_FRAME: u32 = WM_APP + 8;
 static THIS_SCREEN: AtomicBool = AtomicBool::new(false);
 static PER_WINDOW: AtomicBool = AtomicBool::new(false);
 static HWND_SW: AtomicIsize = AtomicIsize::new(0);
@@ -77,6 +82,149 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static SPAWNED: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 const WM_SW_TOGGLE:u32=WM_APP+11;
+const WM_SW_RECHECK:u32=WM_APP+12;
+// Aggregate health of this switcher only. No raw key stream, titles, other
+// window handles or history. Read on demand with --switcher-status.
+static HOOK_READY:AtomicBool=AtomicBool::new(false);
+static CLAIMS:AtomicU32=AtomicU32::new(0);
+static QUICK:AtomicU32=AtomicU32::new(0);
+static POST_ERRORS:AtomicU32=AtomicU32::new(0);
+static LOST_RELEASES:AtomicU32=AtomicU32::new(0);
+static NATIVE_SWITCH:AtomicU32=AtomicU32::new(0);
+static SHELL_ALT_VIEWS: AtomicU32 = AtomicU32::new(0);
+
+// Some Windows 11 shells never report EVENT_SYSTEM_SWITCHSTART. A matching
+// foreground shell view while Alt is held is a second, approximate signal.
+// Do not click it, hide it, read titles, or try to dismiss a native view.
+pub fn foreground_changed(h: HWND) {
+    if !ENABLED.load(Ordering::Acquire) || !down(VK_MENU.0 as i32)
+        || down(VK_CONTROL.0 as i32) || down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32) {
+        return;
+    }
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(h, &mut class) } as usize;
+    if !matches!(String::from_utf16_lossy(&class[..len]).as_str(),
+        "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame" | "TaskSwitcherWnd") {
+        return;
+    }
+    let shell = unsafe { GetShellWindow() };
+    let pid = shell::window_pid(h);
+    if pid != 0 && pid == shell::window_pid(shell) {
+        SHELL_ALT_VIEWS.fetch_add(1, Ordering::Relaxed);
+        recheck();
+    }
+}
+static REPAIRS:AtomicU32=AtomicU32::new(0);
+static ASSIST_PID: AtomicU32 = AtomicU32::new(0);
+static ASSIST_TICK: AtomicU32 = AtomicU32::new(0);
+static ASSIST_TABS: AtomicU32 = AtomicU32::new(0);
+
+fn assist_pid() -> u32 {
+    let pid = ASSIST_PID.load(Ordering::Acquire);
+    if pid == 0 || !companion::accepts(pid) { return 0; }
+    let seen = ASSIST_TICK.load(Ordering::Relaxed);
+    let tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+    if tick.wrapping_sub(seen) > 2800 { 0 } else { pid }
+}
+
+fn assist_message(op: usize, requested: isize) -> usize {
+    let Ok(pid) = u32::try_from(requested) else { return 0 };
+    if pid == 0 { return 0; }
+    let current = assist_pid();
+    match op {
+        HELLO if current == 0 || current == pid => (),
+        // Sleep advances GetTickCount. Only the still-authorized child
+        // that owns this lease may resume it after a long gap.
+        PULSE if ASSIST_PID.load(Ordering::Acquire) == pid => (),
+        LEAVE if ASSIST_PID.load(Ordering::Acquire) == pid => {
+            companion::revoke(pid);
+            ASSIST_PID.store(0, Ordering::Release);
+            with(|s| if assisted_by(s.session, pid) { s.end(); });
+            crate::update::notify_settings();
+            recheck();
+            return PROTOCOL;
+        }
+        _ => return 0,
+    }
+    if !ENABLED.load(Ordering::Acquire) || !companion::accepts(pid) { return 0; }
+    let tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+    ASSIST_TICK.store(tick, Ordering::Relaxed);
+    if op == HELLO { ASSIST_PID.store(pid, Ordering::Release); }
+    PROTOCOL
+}
+
+pub(crate) fn active() -> bool {
+    SESSION.load(Ordering::Acquire) != 0
+}
+
+pub fn native_switch_started(){
+    if !ENABLED.load(Ordering::Acquire){return;}
+    NATIVE_SWITCH.fetch_add(1,Ordering::Relaxed);
+    recheck();
+}
+
+pub fn recheck() {
+    link::request_check();
+    let id=HOOK_THREAD.load(Ordering::Acquire);
+    if id!=0 {unsafe {let _=PostThreadMessageW(id,WM_SW_RECHECK,WPARAM(0),LPARAM(0));}}
+}
+fn health(which:usize)->usize {
+    let load=|v:&AtomicU32|v.load(Ordering::Relaxed)as usize;
+    match which{
+        0=>0x5357,1=>ENABLED.load(Ordering::Acquire) as usize,2=>HOOK_READY.load(Ordering::Acquire)as usize,
+        3=>load(&CLAIMS),4=>load(&OPENINGS),5=>load(&VISIBLE_PANELS),6=>load(&QUICK),7=>load(&GLASS_JOBS),
+        8=>load(&POST_ERRORS),9=>load(&LOST_RELEASES),10=>load(&NATIVE_SWITCH),11=>load(&REPAIRS),
+        12 => PROTOCOL, 13 => assist_pid() as usize, 14 => load(&ASSIST_TABS), 15 => load(&SHELL_ALT_VIEWS),
+        16 => companion::wants() as usize, 17 => companion::starting() as usize,
+        18 => link::port(), 19 => link::renewals(), 20 => link::recoveries(),
+        _=>0,
+    }
+}
+pub fn status()->bool{
+    let read=||unsafe{
+        let h=FindWindowW(w!("MacDockSwitcher"),w!("MacDock Switcher")).ok()?;
+        let mut data=[0usize;21];
+        for (n,slot) in data.iter_mut().enumerate(){
+            if SendMessageTimeoutW(h,WM_SW_HEALTH,WPARAM(n),LPARAM(0),SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT,600,Some(slot)).0==0{return None;}
+        }
+        (data[0]==0x5357).then_some(data)
+    };
+    let Some(d)=read()else{println!("{{\"available\":false}}");return false;};
+    println!("{}",serde_json::json!({"available":true,"enabled":d[1]!=0,"hook_installed":d[2]!=0,
+        "handled_tab":d[3],"sessions":d[4],"visible":d[5],"quick_switches":d[6],"glass_jobs":d[7],
+        "delivery_errors":d[8],"release_recoveries":d[9],"system_switch_events":d[10],"rechecks":d[11],
+        "assist_rechecks":d[19], "assist_resumed":d[20],
+        "assist_requested":d[16] != 0, "assist_starting":d[17] != 0,
+        "assisted":d[13] != 0, "assisted_tab":d[14], "shell_alt_views": d[15]}));
+    true
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ReleaseCheck { Wait, Commit, Cancel }
+
+fn release_check(tag: isize, current: isize, owner: u32, held: impl FnOnce() -> bool) -> ReleaseCheck {
+    if tag == 0 || tag != current { return ReleaseCheck::Wait; }
+    if tag < 0 {
+        // The ordinary process can see "not held" while the foreground app
+        // is elevated. Only the handler which received the chord can poll
+        // its Alt state. A lost companion cancels instead of changing focus.
+        return if assisted_by(tag, owner) { ReleaseCheck::Wait } else { ReleaseCheck::Cancel };
+    }
+    if held() { ReleaseCheck::Wait } else { ReleaseCheck::Commit }
+}
+
+#[test]
+fn only_the_owner_can_infer_an_alt_release() {
+    let tag = assisted_tag(95, 7);
+    for _ in 0..500 {
+        assert_eq!(release_check(tag, tag, 95, || panic!("wrong integrity level")), ReleaseCheck::Wait);
+    }
+    assert_eq!(release_check(tag, tag, 0, || false), ReleaseCheck::Cancel);
+    assert_eq!(release_check(tag, tag, 94, || true), ReleaseCheck::Cancel);
+    assert_eq!(release_check(tag, 19, 95, || false), ReleaseCheck::Wait);
+    assert_eq!(release_check(12, 12, 0, || false), ReleaseCheck::Commit);
+    assert_eq!(release_check(12, 12, 0, || true), ReleaseCheck::Wait);
+}
 
 fn release_session(active:&AtomicIsize, token:isize) {
     if token!=0 {
@@ -136,7 +284,7 @@ struct Switcher {
     size: (u32, u32),
     cell: f32, // device px
     glass: Option<Pixmap>,
-    glass_job: Option<mpsc::Receiver<Option<Pixmap>>>, // the glass being built since Alt+Tab was pressed
+    glass_job: Option<mpsc::Receiver<Option<Pixmap>>>, // held Alt+Tab only
     surface: Option<Surface>,
     label: Option<(String, u32, Option<Pixmap>)>, // the selected app's name: (app key, panel width, text)
     shown_at: Option<Instant>,                    // fading in since
@@ -241,11 +389,16 @@ fn ease_out(t: f32) -> f32 {
 
 /// Shadow + frosted dark glass for a panel at `pos`, `size` (`panel` inside it): what is on screen there
 /// now, blurred hard, or plain dark glass without `capture` (or when the capture fails). Runs on its own
-/// thread from the moment Alt+Tab is pressed (see Switcher::spawn_glass).
-fn build_glass(pos: (i32, i32), size: (u32, u32), s: f32, panel: (f32, f32, f32, f32), capture: bool) -> Option<Pixmap> {
+/// thread once the chord outlasts the quick-tap interval.
+fn build_glass(pos:(i32,i32),size:(u32,u32),s:f32,panel:(f32,f32,f32,f32),capture:bool)->Option<Pixmap>{
+    render_glass(pos,size,s,panel,capture,||true)
+}
+fn render_glass(pos: (i32, i32), size: (u32, u32), s: f32, panel: (f32, f32, f32, f32), capture: bool, live: impl Fn()->bool) -> Option<Pixmap> {
+    if !live(){return None;}
     let (w, h) = size;
     let under = match capture.then(|| gfx::capture_screen(pos.0, pos.1, w, h)).flatten() {
         Some(mut p) => {
+            if !live(){return None;}
             gfx::blur(&mut p, 30.0 * s);
             p
         }
@@ -255,6 +408,7 @@ fn build_glass(pos: (i32, i32), size: (u32, u32), s: f32, panel: (f32, f32, f32,
             p
         }
     };
+    if !live(){return None;}
     let mut pm = Pixmap::new(w, h)?;
     let (x, y, pw, ph) = panel;
     let r = RADIUS * s;
@@ -263,6 +417,7 @@ fn build_glass(pos: (i32, i32), size: (u32, u32), s: f32, panel: (f32, f32, f32,
             pm.draw_pixmap(ox as i32, oy as i32, sh.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
     }
+    if !live(){return None;}
     let (g,gx,gy)=gfx::panel_glass(&under,x,y,pw,ph,r,12.*s)?;
     pm.draw_pixmap(gx,gy,g.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
     gfx::panel_sheen(&mut pm.as_mut(),x,y,pw,ph,r);
@@ -309,6 +464,34 @@ fn pacer() -> &'static std::thread::Thread {
         .thread()
         .clone()
     })
+}
+
+fn prepare_allowed(tag:isize,current:isize,shown:bool,apps:usize)->bool{
+    tag!=0 && tag==current && !shown && apps>0
+}
+struct GlassPermit<'a>(&'a AtomicBool);
+impl<'a> GlassPermit<'a>{
+    fn take(flag:&'a AtomicBool)->Option<Self>{
+        flag.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).ok().map(|_|Self(flag))
+    }
+}
+impl Drop for GlassPermit<'_>{fn drop(&mut self){self.0.store(false,Ordering::Release)}}
+
+#[test]
+fn rapid_releases_skip_preparation_and_glass_has_one_owner(){
+    for i in 1..=2048 {
+        assert!(!prepare_allowed(i,0,false,20));
+        assert!(!prepare_allowed(i,i+1,false,20));
+        assert!(!prepare_allowed(i,i,true,20));
+        assert!(!prepare_allowed(i,i,false,0));
+        assert!(prepare_allowed(i,i,false,20));
+    }
+    let busy=AtomicBool::new(false);
+    let a=GlassPermit::take(&busy).unwrap();
+    assert!(GlassPermit::take(&busy).is_none());
+    drop(a);
+    assert!(GlassPermit::take(&busy).is_some());
+    assert!(render_glass((0,0),(u32::MAX, u32::MAX),1.,(0.,0.,0.,0.),true,||false).is_none());
 }
 
 impl Switcher {
@@ -379,7 +562,11 @@ impl Switcher {
             return;
         }
         let tx = self.loader.get_or_insert_with(icon_loader);
-        for a in &self.apps {
+        // Scrollable lists can contain hundreds of windows. Keep one cell of
+        // look-ahead on both sides instead of decoding every offscreen icon.
+        let first = self.first.saturating_sub(1);
+        let end = (self.first + self.vis + 1).min(self.apps.len());
+        for a in &self.apps[first..end] {
             let Some(ic) = self.icons.get_mut(&a.icon) else { continue };
             if ic.px != px && ic.asked != px {
                 ic.asked = px;
@@ -599,16 +786,26 @@ impl Switcher {
         }
     }
 
-    /// Start building the glass for the current layout on a thread of its own: by the time the panel shows
-    /// (SHOW_DELAY_MS later) it is ready, instead of the capture and blur (~40 ms) coming after the delay.
-    fn spawn_glass(&mut self) {
+    // Do not allocate a screen-sized capture on a quick tap. A stale worker
+    // still owns the permit until its last compositor call returns, even if
+    // the old receiver was dropped in end().
+    fn prepare_panel(&mut self) {
+        let tag = self.session;
+        if !prepare_allowed(tag,SESSION.load(Ordering::Acquire),self.shown,self.apps.len()){return;}
+        self.want_icons();
+        let Some(permit)=GlassPermit::take(&GLASS_BUSY) else{return;};
         let (pos, size, s, panel) = (self.pos, self.size, self.s, self.panel());
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(build_glass(pos, size, s, panel, true));
-        });
-        self.glass = None;
-        self.glass_job = Some(rx);
+        let (tx,rx)=mpsc::sync_channel(1);
+        if std::thread::Builder::new().name("switcher-glass".into()).spawn(move||{
+            let _permit=permit;
+            let live=||SESSION.load(Ordering::Acquire)==tag;
+            if !live(){return;}
+            GLASS_JOBS.fetch_add(1,Ordering::Relaxed);
+            let glass=render_glass(pos,size,s,panel,true,live);
+            if live(){let _=tx.send(glass);}
+        }).is_ok(){
+            self.glass_job=Some(rx);
+        }
     }
 
     fn show(&mut self, fade: bool) {
@@ -618,12 +815,15 @@ impl Switcher {
         if self.glass.as_ref().is_none_or(|g| (g.width(), g.height()) != self.size) {
             self.glass = match self.glass_job.take() {
                 Some(rx) => rx.recv_timeout(GLASS_WAIT).ok().flatten(),
-                None => build_glass(self.pos, self.size, self.s, self.panel(), true),
+                None => None,
             };
         }
         if self.glass.as_ref().is_none_or(|g| (g.width(), g.height()) != self.size) {
             self.glass = build_glass(self.pos, self.size, self.s, self.panel(), false);
         }
+        if self.session!=0 && self.session!=SESSION.load(Ordering::Acquire){return;}
+        self.want_icons();
+        VISIBLE_PANELS.fetch_add(1,Ordering::Relaxed);
         self.shown = true;
         self.shown_at = (fade && crate::flyout::motion()).then(Instant::now);
         self.slide = None;
@@ -636,10 +836,16 @@ impl Switcher {
     fn end(&mut self) {
         release_session(&SESSION,std::mem::take(&mut self.session));
         unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_PREP);
             let _ = KillTimer(self.hwnd, TIMER_SHOW);
             let _ = KillTimer(self.hwnd, TIMER_POLL);
             if self.shown {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
+                // SW_HIDE alone retains the compositor's entire layered surface.
+                if let Some(mut blank) = Surface::new(1, 1) {
+                    blank.bytes().fill(0);
+                    blank.present_alpha(self.hwnd, 0, 0, 0);
+                }
             }
         }
         ANIMATING.store(false, Ordering::Relaxed);
@@ -665,16 +871,18 @@ impl Switcher {
             self.end();
             return;
         }
+        OPENINGS.fetch_add(1,Ordering::Relaxed);
         self.place();
-        self.want_icons();
-        // For rapid taps the release is already queued. Skip capture entirely.
-        if SESSION.load(Ordering::Acquire)==self.session { self.spawn_glass(); }
         let n = self.apps.len();
         self.sel = if n == 1 { 0 } else if back { n - 1 } else { 1 };
         self.reveal();
-        // an unrelated key between Alt down and Alt up, or the foreground app opens its menu bar on Alt up
-        dummy_key();
+        if SESSION.load(Ordering::Acquire)!=self.session {
+            return; // already queued release. No input, worker, timer or bitmap for this session.
+        }
+        // Suppress foreground menu activation only while Alt is still down.
+        if down(VK_MENU.0 as i32){dummy_key();}
         unsafe {
+            SetTimer(self.hwnd, TIMER_PREP, HOLD_MS, None);
             SetTimer(self.hwnd, TIMER_SHOW, SHOW_DELAY_MS, None);
             SetTimer(self.hwnd, TIMER_POLL, 50, None);
         }
@@ -704,7 +912,11 @@ impl Switcher {
         let now = Instant::now();
         self.slide = (self.shown && crate::flyout::motion()).then(|| (self.highlight_x(now), now));
         self.sel = i;
+        let before = self.first;
         self.reveal();
+        if self.first != before && (self.shown || self.loader.is_some()) {
+            self.want_icons();
+        }
         self.render();
     }
 
@@ -717,6 +929,7 @@ impl Switcher {
     }
 
     fn commit(&mut self) {
+        if !self.shown&&!self.apps.is_empty(){QUICK.fetch_add(1,Ordering::Relaxed);}
         let wins = self.apps.get(self.sel).map(App::valid_windows).unwrap_or_default();
         self.end();
         let Some(&front) = wins.first() else { return };
@@ -799,10 +1012,72 @@ impl Switcher {
 
 thread_local! {
     static STATE: std::cell::RefCell<Option<Switcher>> = const { std::cell::RefCell::new(None) };
+    // Shell and COM calls can pump our HWND while a selection is being built.
+    // Queue just the switcher commands until the outer handler releases it.
+    static DEFERRED: std::cell::RefCell<std::collections::VecDeque<Command>> = const {
+        std::cell::RefCell::new(std::collections::VecDeque::new())
+    };
+}
+
+#[derive(Clone, Copy)]
+struct Command {
+    msg: u32,
+    arg: usize,
+    session: isize,
+}
+
+impl Command {
+    fn run(self, s: &mut Switcher) {
+        if self.session < 0 && !assisted_by(self.session, assist_pid()) { return; }
+        if self.msg != WM_SW_TAB && self.session != 0 && s.session != self.session {
+            return;
+        }
+        match self.msg {
+            WM_SW_TAB => {
+                if !ENABLED.load(Ordering::Acquire) { s.end(); return; }
+                if self.session < 0 {
+                    if !active() || SESSION.load(Ordering::Acquire) < 0 {
+                        SESSION.store(self.session, Ordering::Release);
+                    } else {
+                        return; // don't take over a local chord already in progress
+                    }
+                    CLAIMS.fetch_add(1, Ordering::Relaxed);
+                    ASSIST_TABS.fetch_add(1, Ordering::Relaxed);
+                }
+                if s.session != self.session || s.apps.is_empty() {
+                    if !s.apps.is_empty() { s.end(); }
+                    s.session = self.session;
+                    s.start(self.arg == 1);
+                } else {
+                    s.step(self.arg == 1);
+                }
+            }
+            WM_SW_CYCLE => s.cycle_app_windows(self.arg == 1),
+            WM_SW_MOVE => match self.arg {
+                2 => s.select(0),
+                3 => s.select(s.apps.len().saturating_sub(1)),
+                _ => s.step(self.arg == 0),
+            },
+            WM_SW_COMMIT => s.commit(),
+            WM_SW_CANCEL => s.end(),
+            WM_SW_CLOSE_ONE => s.close_one(s.sel),
+            WM_SW_QUIT => s.quit_selected(),
+            WM_SW_HIDE => s.hide_selected(),
+            _ => {}
+        }
+    }
 }
 
 fn with<R>(f: impl FnOnce(&mut Switcher) -> R) -> Option<R> {
-    STATE.with(|st| st.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(f)))
+    STATE.with(|st| {
+        let mut state = st.try_borrow_mut().ok()?;
+        let s = state.as_mut()?;
+        let result = f(s);
+        while let Some(cmd) = DEFERRED.with(|q| q.borrow_mut().pop_front()) {
+            cmd.run(s);
+        }
+        Some(result)
+    })
 }
 
 fn key_input(vk: u16, up: bool) -> INPUT {
@@ -831,56 +1106,6 @@ fn post(msg: u32, wp: usize) {
     }
 }
 
-// State lives on the hook thread. Windows updates GetAsyncKeyState *after* a hook
-// returns. Pair the swallowed downs with their ups even if Alt was released first.
-#[derive(Default)]
-struct Keys {
-    alt: u8,
-    owned: [u64; 4],
-    activity: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Route { Pass, Eat, Post(u32, usize) }
-
-impl Keys {
-    fn route(&mut self, key: VIRTUAL_KEY, pressed: bool, alt_flag: bool, win: bool, ctrl: bool, shift: bool, active: bool) -> Route {
-        self.activity = true;
-        let alt_bit = match key { VK_LMENU | VK_MENU => 1, VK_RMENU => 2, _ => 0 };
-        if alt_bit != 0 {
-            if pressed { self.alt |= alt_bit; } else { self.alt &= !alt_bit; }
-            return if !pressed && active && self.alt == 0 { Route::Post(WM_SW_COMMIT, 0) } else {Route::Pass};
-        }
-        if key.0 > 255 { return Route::Pass; }
-        let slot = &mut self.owned[key.0 as usize / 64];
-        let bit = 1u64 << (key.0 % 64);
-        let owned = *slot & bit != 0;
-        if !pressed {
-            *slot &= !bit;
-            return if owned { Route::Eat } else { Route::Pass };
-        }
-        if owned && matches!(key, VK_DELETE | VK_W | VK_F4 | VK_Q | VK_H | VK_ESCAPE | VK_RETURN) { return Route::Eat; }
-        let alt = alt_flag || self.alt != 0;
-        let route = match key {
-            VK_TAB if !win && !ctrl && alt => (WM_SW_TAB, shift as usize),
-            VK_OEM_3 if alt && !ctrl && !win && !active && BACKTICK.load(Ordering::Relaxed) => (WM_SW_CYCLE, shift as usize),
-            _ if !active || win || ctrl => return if owned { Route::Eat } else { Route::Pass },
-            VK_ESCAPE => (WM_SW_CANCEL, 0),
-            VK_LEFT => (WM_SW_MOVE, 0),
-            VK_RIGHT => (WM_SW_MOVE, 1),
-            VK_HOME => (WM_SW_MOVE, 2),
-            VK_END => (WM_SW_MOVE, 3),
-            VK_RETURN => (WM_SW_COMMIT, 0),
-            VK_DELETE | VK_W | VK_F4 => (WM_SW_CLOSE_ONE, 0),
-            VK_Q => (WM_SW_QUIT, 0),
-            VK_H => (WM_SW_HIDE, 0),
-            _ => return Route::Pass,
-        };
-        *slot |= bit;
-        Route::Post(route.0, route.1)
-    }
-}
-
 thread_local! { static KEYS: std::cell::RefCell<Keys> = Default::default(); }
 
 unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -890,23 +1115,18 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
     let key = VIRTUAL_KEY(k.vkCode as u16);
     if !ENABLED.load(Ordering::Acquire){return pass();}
     let mut token=SESSION.load(Ordering::Acquire);
-    let active=token!=0;
+    // The optional companion is first in the chain. Alt up passes down
+    // the chain too, but only the handler owning the chord may commit it.
+    let active=token>0;
     if !active && !matches!(key, VK_MENU | VK_LMENU | VK_RMENU | VK_TAB | VK_OEM_3 |
+        VK_SHIFT|VK_LSHIFT|VK_RSHIFT|VK_LWIN|VK_RWIN|VK_LCONTROL|VK_RCONTROL|VK_CONTROL|
         VK_ESCAPE | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_RETURN | VK_DELETE | VK_W | VK_F4 | VK_Q | VK_H) {
         return pass();
     }
-    let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-    let alt_key = matches!(key,VK_MENU|VK_LMENU|VK_RMENU);
-    let mod_check = pressed && !alt_key && (active || matches!(key, VK_TAB|VK_OEM_3));
-    let win = mod_check && (down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32));
-    let ctrl = mod_check && down(VK_CONTROL.0 as i32);
-    let shift = mod_check && down(VK_SHIFT.0 as i32);
-    let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0 || (mod_check && down(VK_MENU.0 as i32));
-    let route = KEYS.with(|keys| {
-        let Ok(mut keys) = keys.try_borrow_mut() else {return Route::Pass};
-        // A secure-desktop transition can lose Alt-up. A subsequent plain Tab must be left alone.
-        if !alt && !active && wp.0 as u32 == WM_KEYDOWN && !alt_key {keys.alt = 0;}
-        keys.route(key, pressed, alt, win, ctrl, shift, active)
+    let alt_key=matches!(key,VK_MENU|VK_LMENU|VK_RMENU);
+    let route=KEYS.with(|keys|{
+        let Ok(mut keys)=keys.try_borrow_mut() else{return Route::Pass;};
+        keys.event(key,wp.0 as u32,k.flags.0&LLKHF_ALTDOWN.0!=0,k.time,active,||down(VK_MENU.0 as i32))
     });
     match route {
         Route::Pass => pass(),
@@ -921,9 +1141,11 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
             let window = Switcher::hwnd();
             if window.0.is_null() || PostMessageW(window, msg, WPARAM(arg), LPARAM(token)).is_err() {
                 release_session(&SESSION,token);
+                POST_ERRORS.fetch_add(1,Ordering::Relaxed);
                 KEYS.with(|v| *v.borrow_mut() = Keys::default());
                 return pass();
             }
+            if msg==WM_SW_TAB{CLAIMS.fetch_add(1,Ordering::Relaxed);}
             // Alt-down reached the foreground application. Always balance it.
             if alt_key { pass() } else { LRESULT(1) }
         }
@@ -933,6 +1155,37 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
 #[cfg(test)]
 mod routing {
     use super::*;
+    #[test]
+    fn simultaneous_alt_tab_does_not_depend_on_async_state(){
+        let mut keys=Keys::default();
+        for n in 0..4096u32{
+            let t=(u32::MAX-20).wrapping_add(n*211);
+            let alt=if n%2==0{VK_LMENU}else{VK_RMENU};
+            let shift=n%3==1;
+            if shift{assert_eq!(keys.event(VK_LSHIFT,WM_KEYDOWN,false,t,false,||panic!()),Route::Pass);}
+            assert_eq!(keys.event(alt,WM_SYSKEYDOWN,false,t,false,||panic!()),Route::Pass);
+            // Deliberately lose both the asynchronous Alt value and the flag.
+            assert_eq!(keys.event(VK_TAB,WM_KEYDOWN,false,t.wrapping_add(n%31),false,||panic!()),
+                Route::Post(WM_SW_TAB,shift as usize));
+            if n%2==0{assert_eq!(keys.event(VK_TAB,WM_SYSKEYUP,false,t,true,||panic!()),Route::Eat);}
+            assert_eq!(keys.event(alt,WM_KEYUP,false,t,true,||panic!()),Route::Post(WM_SW_COMMIT,0));
+            if n%2!=0{assert_eq!(keys.event(VK_TAB,WM_KEYUP,false,t,false,||panic!()),Route::Eat);}
+            if shift{keys.event(VK_LSHIFT,WM_KEYUP,false,t,false,||panic!());}
+            assert_eq!(keys.event(VK_TAB,WM_KEYDOWN,false,t,false,||false),Route::Pass);
+        }
+    }
+    #[test]
+    fn preserves_other_shortcuts_and_expires_stale_alt(){
+        for modifier in [VK_LCONTROL,VK_RCONTROL,VK_LWIN,VK_RWIN]{
+            let mut keys=Keys::default();
+            assert_eq!(keys.event(modifier,WM_KEYDOWN,false,0,false,||panic!()),Route::Pass);
+            keys.event(VK_LMENU,WM_SYSKEYDOWN,false,1,false,||panic!());
+            assert_eq!(keys.event(VK_TAB,WM_SYSKEYDOWN,true,2,false,||panic!()),Route::Pass);
+            keys.event(modifier,WM_KEYUP,false,3,false,||panic!());
+            assert_eq!(keys.event(VK_TAB,WM_KEYDOWN,false,500,false,||false),Route::Pass);
+            assert_eq!(keys.event(VK_TAB,WM_SYSKEYDOWN,true,660,false,||panic!()),Route::Post(WM_SW_TAB,0));
+        }
+    }
     #[test]
     fn delayed_panel_cleanup_does_not_disarm_a_new_session(){
         let active=AtomicIsize::new(12);
@@ -971,46 +1224,15 @@ mod routing {
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if matches!(msg,WM_SW_COMMIT|WM_SW_CANCEL|WM_SW_MOVE|WM_SW_CLOSE_ONE|WM_SW_QUIT|WM_SW_HIDE)
-        && lp.0!=0 && with(|s|s.session!=lp.0).unwrap_or(true) {return LRESULT(0);}
     match msg {
-        WM_SW_TAB => {
-            with(|s| {
-                if !ENABLED.load(Ordering::Acquire) {s.end();return;}
-                if s.session!=lp.0 || s.apps.is_empty() {
-                    if !s.apps.is_empty() {s.end();}
-                    s.session=lp.0;
-                    s.start(wp.0==1);
-                } else {s.step(wp.0==1);}
-            });
-            return LRESULT(0);
-        }
-        WM_SW_CYCLE => {
-            with(|s| s.cycle_app_windows(wp.0 == 1));
-            return LRESULT(0);
-        }
-        WM_SW_MOVE => {
-            with(|s| match wp.0 {2=>s.select(0),3=>s.select(s.apps.len().saturating_sub(1)),_=>s.step(wp.0==0)});
-            return LRESULT(0);
-        }
-        WM_SW_COMMIT => {
-            with(|s| s.commit());
-            return LRESULT(0);
-        }
-        WM_SW_CANCEL => {
-            with(|s| s.end());
-            return LRESULT(0);
-        }
-        WM_SW_CLOSE_ONE => {
-            with(|s| s.close_one(s.sel));
-            return LRESULT(0);
-        }
-        WM_SW_QUIT => {
-            with(|s| s.quit_selected());
-            return LRESULT(0);
-        }
-        WM_SW_HIDE => {
-            with(|s| s.hide_selected());
+        WM_SW_HEALTH => return LRESULT(health(wp.0) as isize),
+        WM_SW_ASSIST => return LRESULT(assist_message(wp.0, lp.0) as isize),
+        WM_SW_TAB | WM_SW_CYCLE | WM_SW_MOVE | WM_SW_COMMIT | WM_SW_CANCEL |
+        WM_SW_CLOSE_ONE | WM_SW_QUIT | WM_SW_HIDE => {
+            let cmd = Command { msg, arg: wp.0, session: lp.0 };
+            if with(|s| cmd.run(s)).is_none() && STATE.with(|st| st.try_borrow().is_err()) {
+                DEFERRED.with(|q| q.borrow_mut().push_back(cmd));
+            }
             return LRESULT(0);
         }
         WM_SW_ICON => {
@@ -1022,15 +1244,29 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             with(|s| s.render());
             return LRESULT(0);
         }
+        WM_TIMER if wp.0 == TIMER_PREP => {
+            let _ = KillTimer(h,TIMER_PREP);
+            with(|s|s.prepare_panel());
+            return LRESULT(0);
+        }
         WM_TIMER if wp.0 == TIMER_SHOW => {
             let _ = KillTimer(h, TIMER_SHOW);
             with(|s| if s.session!=0 && SESSION.load(Ordering::Acquire)==s.session {s.show(true)});
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_POLL => {
-            if !down(VK_MENU.0 as i32) {
-                with(|s| if !s.apps.is_empty() { s.commit() });
-            }
+            with(|s| {
+                if s.apps.is_empty() { return; }
+                let owner = if s.session < 0 { assist_pid() } else { 0 };
+                match release_check(s.session, SESSION.load(Ordering::Acquire), owner, || down(VK_MENU.0 as i32)) {
+                    ReleaseCheck::Commit => {
+                        LOST_RELEASES.fetch_add(1, Ordering::Relaxed);
+                        s.commit();
+                    }
+                    ReleaseCheck::Cancel => s.end(),
+                    ReleaseCheck::Wait => (),
+                }
+            });
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -1073,11 +1309,14 @@ pub fn configure(c: &crate::config::Config) {
     THIS_SCREEN.store(c.switcher_this_screen, Ordering::Relaxed);
     PER_WINDOW.store(c.switcher_per_window, Ordering::Relaxed);
     let on=c.app_switcher;
-    if ENABLED.swap(on,Ordering::AcqRel)==on {return;}
+    let unchanged = ENABLED.swap(on,Ordering::AcqRel)==on;
+    companion::configure(on && c.switcher_elevated);
+    if unchanged {return;}
     if on && !SPAWNED.swap(true,Ordering::AcqRel) {
         start();
     } else if !on {
         SESSION.store(0,Ordering::Release);
+        ASSIST_PID.store(0,Ordering::Release);
         if HWND_SW.load(Ordering::Acquire)!=0 {post(WM_SW_CANCEL,0);}
     }
     let tid=HOOK_THREAD.load(Ordering::Acquire);
@@ -1114,13 +1353,7 @@ fn start() {
         };
         STATE.with(|st| *st.borrow_mut() = Some(sw));
         hook_thread();
-        with(|s| {
-            // ask for the running apps' icons now, so the first Alt+Tab has them
-            s.collect();
-            s.place();
-            s.want_icons();
-            s.apps.clear();
-        });
+        // Start the icon loader lazily on the first held shortcut.
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
@@ -1136,29 +1369,47 @@ fn start() {
 fn hook_thread() {
     std::thread::spawn(|| unsafe {
         let Ok(hinst) = GetModuleHandleW(None) else {return;};
+        use windows::Win32::System::Threading::{GetCurrentThread,SetThreadPriority,THREAD_PRIORITY_ABOVE_NORMAL};
+        // Affects only this tiny event loop, never painters or the process.
+        let _=SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         let install = || SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0).ok();
         let mut msg = MSG::default();
         let _=PeekMessageW(&mut msg,HWND::default(),0,0,PM_NOREMOVE);
         HOOK_THREAD.store(windows::Win32::System::Threading::GetCurrentThreadId(),Ordering::Release);
+        KEYS.with(|v| v.borrow_mut().reconcile());
         let mut hook=if ENABLED.load(Ordering::Acquire){install()}else{None};
+        HOOK_READY.store(hook.is_some(),Ordering::Release);
+        let _endpoint=link::Endpoint::create();
+        if _endpoint.is_some() {companion::ready();}
+        let mut requested=false;
+        let mut last_check=Instant::now();
         // Windows can silently drop a timed-out low-level hook after sleep or heavy load.
         // Retry failed installs, or renew an inactive hook. Never remove a working hook first.
-        let mut timer = SetTimer(HWND::default(), 0, 15_000, None);
+        let mut timer = SetTimer(HWND::default(), 0, 4_000, None);
         while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
-            if msg.message==WM_SW_TOGGLE || (msg.message==WM_TIMER && msg.wParam.0==timer) {
+            if msg.message==WM_SW_RECHECK || msg.message==WM_SW_TOGGLE || (msg.message==WM_TIMER && msg.wParam.0==timer) {
+                requested|=msg.message==WM_SW_RECHECK;
                 if !ENABLED.load(Ordering::Acquire) {
                     if let Some(old)=hook.take() {let _=UnhookWindowsHookEx(old);}
+                    HOOK_READY.store(false,Ordering::Release);
                     if timer!=0 {let _=KillTimer(HWND::default(),timer);timer=0;}
                     KEYS.with(|v|*v.borrow_mut()=Keys::default());
                     continue;
                 }
-                if timer==0 {timer=SetTimer(HWND::default(),0,15_000,None);}
+                if timer==0 {timer=SetTimer(HWND::default(),0,4_000,None);}
                 let active = SESSION.load(Ordering::Acquire)!=0;
                 let idle = KEYS.with(|k| !std::mem::take(&mut k.borrow_mut().activity));
-                if (hook.is_none() || idle) && !active && !down(VK_MENU.0 as i32) {
+                if !active&&!down(VK_MENU.0 as i32) {
+                    KEYS.with(|v|v.borrow_mut().reconcile());
+                    if !idle{last_check=Instant::now();}
+                    if assist_pid() != 0 && hook.is_some() { continue; }
+                    if !(requested || hook.is_none() || last_check.elapsed()>=Duration::from_secs(16)){continue;}
                     if let Some(new) = install() {
                         if let Some(old) = hook.replace(new) { let _ = UnhookWindowsHookEx(old); }
-                        KEYS.with(|v| *v.borrow_mut() = Keys::default());
+                        requested=false;
+                        last_check=Instant::now();
+                        HOOK_READY.store(true,Ordering::Release);
+                        REPAIRS.fetch_add(1,Ordering::Relaxed);
                     }
                 }
                 continue;
@@ -1167,6 +1418,7 @@ fn hook_thread() {
             DispatchMessageW(&msg);
         }
         HOOK_THREAD.store(0,Ordering::Release);
+        HOOK_READY.store(false,Ordering::Release);
         if timer != 0 { let _ = KillTimer(HWND::default(), timer); }
         if let Some(h) = hook { let _ = UnhookWindowsHookEx(h); }
     });
@@ -1184,6 +1436,37 @@ mod tests {
             label: None, shown_at: None, slide: None, vdm: None, mon: target_monitor(), this_screen: true,
             per_window: false, vis: 0, first: 0, pressed: None,
         }
+    }
+
+    #[test]
+    fn rejects_commands_from_a_detached_companion() {
+        let mut s=demo();
+        s.session=assisted_tag(902, 1);
+        s.shown=false;
+        Command{msg:WM_SW_CANCEL,arg:0,session:s.session}.run(&mut s);
+        assert_eq!(s.session,assisted_tag(902,1));
+    }
+
+    #[test]
+    fn reentrant_switcher_commands_run_in_order_and_drop_stale_sessions() {
+        let mut s = demo();
+        s.shown = false;
+        s.session = 27;
+        for id in 0..4 {
+            s.apps.push(App { key: id.to_string(), name: String::new(), icon: String::new(),
+                wins: Vec::new(), pids: Vec::new() });
+        }
+        s.vis = 4;
+        STATE.with(|st| *st.borrow_mut() = Some(s));
+        with(|s| {
+            for (arg, token) in [(3, 27), (2, 26), (0, 27)] {
+                unsafe { wndproc(HWND::default(), WM_SW_MOVE, WPARAM(arg), LPARAM(token)); }
+            }
+            assert_eq!(s.sel, 0);
+        });
+        assert_eq!(with(|s| s.sel), Some(2));
+        assert!(DEFERRED.with(|q| q.borrow().is_empty()));
+        STATE.with(|st| *st.borrow_mut() = None);
     }
 
     /// Only hidden test windows are touched. Exercise the actual window proc and WM_CLOSE.

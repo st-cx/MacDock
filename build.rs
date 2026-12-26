@@ -33,6 +33,20 @@ fn compile_genie() {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(companion_embedded)");
+    println!("cargo:rerun-if-env-changed=MACDOCK_HOTKEYS_BIN");
+    // A release builds the small, separate Rust handler first. The regular
+    // switcher works without it in single-pass developer builds.
+    if let Some(file) = env::var_os("MACDOCK_HOTKEYS_BIN") {
+        let file = PathBuf::from(file).canonicalize().expect("build macdock-hotkeys first");
+        assert_eq!(file.file_name().unwrap(), "macdock-hotkeys.exe");
+        let bytes = fs::read(&file).expect("read shortcut component");
+        assert!(bytes.starts_with(b"MZ") && (64 * 1024..=2 * 1024 * 1024).contains(&bytes.len()));
+        let bundled = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("macdock-hotkeys.exe");
+        fs::write(bundled, bytes).expect("copy shortcut component");
+        println!("cargo:rerun-if-changed={}", file.display());
+        println!("cargo:rustc-cfg=companion_embedded");
+    }
     println!("cargo:rustc-check-cfg=cfg(genie_embedded)");
     println!("cargo:rerun-if-changed=src/genie.hlsl");
     #[cfg(windows)]
@@ -55,10 +69,15 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
     }
     let version = env::var("CARGO_PKG_VERSION").unwrap();
-    let obj = rsrc_object(&version_info(&version), manifest.to_string().as_bytes());
-    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("macdock-rsrc.o");
-    fs::write(&path, obj).expect("unable to write resource object");
-    println!("cargo:rustc-link-arg-bins={}", path.display());
+    for (name, description) in [
+        ("macdock", DESCRIPTION),
+        ("macdock-hotkeys", "MacDock · Alt+Tab shortcuts for this session"),
+    ] {
+        let obj = rsrc_object(&version_info(&version, name, description), manifest.to_string().as_bytes());
+        let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{name}-rsrc.o"));
+        fs::write(&path, obj).expect("unable to write resource object");
+        println!("cargo:rustc-link-arg-bin={name}={}", path.display());
+    }
 }
 
 fn utf16z(s: &str) -> Vec<u8> {
@@ -93,7 +112,7 @@ fn string(key: &str, val: &str) -> Vec<u8> {
     node(key, &v, (v.len() / 2) as u16, true, &[])
 }
 
-fn version_info(version: &str) -> Vec<u8> {
+fn version_info(version: &str, name: &str, description: &str) -> Vec<u8> {
     let mut parts = version.split(['.', '-', '+']).map(|p| p.parse::<u16>().unwrap_or(0));
     let (ma, mi, pa) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0));
     let ms = ((ma as u32) << 16) | mi as u32;
@@ -112,11 +131,11 @@ fn version_info(version: &str) -> Vec<u8> {
         true,
         &[
 
-            string("FileDescription", DESCRIPTION),
+            string("FileDescription", description),
             string("FileVersion", &v4),
-            string("InternalName", "macdock"),
+            string("InternalName", name),
             string("LegalCopyright", COPYRIGHT),
-            string("OriginalFilename", "macdock.exe"),
+            string("OriginalFilename", &format!("{name}.exe")),
             string("ProductName", PRODUCT),
             string("ProductVersion", version),
 

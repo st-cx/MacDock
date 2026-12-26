@@ -13,7 +13,7 @@
 //! events and publishes a `Summary` that the menu bar and the flyout read.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 mod antigravity;
+mod lines;
 const KEEP_SECS: i64 = 7 * 86400;
 const BLOCK_SECS: i64 = 5 * 3600;
 
@@ -475,29 +476,14 @@ impl State {
         if len == tail.offset || f.seek(SeekFrom::Start(tail.offset)).is_err() {
             return;
         }
-        let mut r = BufReader::with_capacity(1 << 16, (&mut f).take(len - tail.offset));
-        let mut line = Vec::new();
-        let mut done = 0u64;
         let start = tail.offset;
-        loop {
-            line.clear();
-            match r.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if line.last() != Some(&b'\n') {
-                        break; // half-written; read it next pass
-                    }
-                    done += n as u64;
-                    if let Ok(s) = std::str::from_utf8(&line) {
-                        if claude {
-                            self.claude_line(s);
-                        } else {
-                            self.codex_line(s, path);
-                        }
-                    }
-                }
+        let done = lines::visit((&mut f).take(len - start), |s| {
+            if claude {
+                self.claude_line(s);
+            } else {
+                self.codex_line(s, path);
             }
-        }
+        });
         if let Some(t) = self.tails.get_mut(path) {
             t.offset = start + done;
         }
@@ -538,7 +524,7 @@ impl State {
             }
         }
         let g = |k: &str| u[k].as_u64().unwrap_or(0);
-        let tok = g("input_tokens") + g("cache_creation_input_tokens") + g("output_tokens");
+        let tok = g("input_tokens").saturating_add(g("cache_creation_input_tokens")).saturating_add(g("output_tokens"));
         if tok > 0 {
             self.claude.push((ts, tok));
             if let Some(id) = v["sessionId"].as_str() {
@@ -598,7 +584,7 @@ impl State {
             if prev != Some(total) {
                 let u = &info["last_token_usage"];
                 let g = |k: &str| u[k].as_u64().unwrap_or(0);
-                let tok = g("input_tokens").saturating_sub(g("cached_input_tokens")) + g("output_tokens");
+                let tok = g("input_tokens").saturating_sub(g("cached_input_tokens")).saturating_add(g("output_tokens"));
                 if tok > 0 {
                     self.codex.push((ts, tok));
                     if let Some(id) = self.codex_ids.get(path) {
@@ -639,19 +625,14 @@ impl State {
         if len == tail.offset || f.seek(SeekFrom::Start(tail.offset)).is_err() {
             return;
         }
-        let mut buf = String::new();
-        if (&mut f).take(len - tail.offset).read_to_string(&mut buf).is_err() {
-            return;
-        }
-        let done = buf.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        tail.offset += done as u64;
-        for line in buf[..done].lines() {
+        let titles = &mut self.codex_titles;
+        tail.offset += lines::visit((&mut f).take(len - tail.offset), |line| {
             if let Ok(v) = serde_json::from_str::<Value>(line) {
                 if let (Some(id), Some(t)) = (v["id"].as_str(), v["thread_name"].as_str()) {
-                    self.codex_titles.insert(id.to_string(), t.to_string());
+                    titles.insert(id.to_string(), t.to_string());
                 }
             }
-        }
+        });
     }
 }
 

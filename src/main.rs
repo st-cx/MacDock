@@ -139,6 +139,8 @@ pub fn ensure_no_activate(h: HWND) {
 const EVENT_SYSTEM_FOREGROUND: u32 = 3;
 const EVENT_SYSTEM_MOVESIZEEND: u32 = 0xB;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x16;
+const EVENT_SYSTEM_SWITCHSTART: u32 = 0x14;
+const EVENT_SYSTEM_DESKTOPSWITCH: u32 = 0x20;
 const WINEVENT_SKIPOWNPROCESS: u32 = 2;
 
 // The Dock and its out-of-context WinEvent hook share the UI thread.
@@ -174,11 +176,16 @@ fn desktop_minimizes_have_a_bounded_window() {
 }
 
 unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, event_time: u32) {
+    if ev == EVENT_SYSTEM_SWITCHSTART { switcher::native_switch_started(); return; }
+    if ev == EVENT_SYSTEM_DESKTOPSWITCH { switcher::recheck(); return; }
     if obj != 0 || h.0.is_null() {
         return;
     }
     match ev {
-        EVENT_SYSTEM_FOREGROUND => push(Ev::Foreground(h.0 as isize)),
+        EVENT_SYSTEM_FOREGROUND => {
+            switcher::foreground_changed(h);
+            push(Ev::Foreground(h.0 as isize));
+        }
         EVENT_SYSTEM_MINIMIZESTART => {
             if let Some((tick,at))=SHOW_DESKTOP.get() {
                 if at.elapsed().as_secs()>=3 { SHOW_DESKTOP.set(None); }
@@ -540,6 +547,16 @@ impl App {
             }
             Change::Set(k, v, d) => {
                 done = d;
+                if k == Key::SwitcherElevated && v >= 0.5 && !old.switcher_elevated {
+                    let prompt = shell::wide(i18n::t("Start a separate Alt+Tab component as administrator whenever MacDock starts? Windows may ask for permission. The component exits when you turn this off or quit MacDock. MacDock itself keeps its current permissions."));
+                    let owner = self.win.as_ref().map(|w|w.hwnd).unwrap_or_default();
+                    let ok = unsafe { MessageBoxW(owner, windows::core::PCWSTR(prompt.as_ptr()),
+                        w!("MacDock · Alt+Tab"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES };
+                    if !ok {
+                        if let Some(w) = self.win.as_mut() { w.sync_settings(&old); }
+                        return true;
+                    }
+                }
                 let changed = fly_settings::apply(&mut self.dock.cfg, k, v);
                 if done { self.dock.cfg.save(); }
                 self.dock.config_dirty |= changed || done;
@@ -565,7 +582,7 @@ impl App {
                             unsafe{MessageBoxW(self.win.as_ref().map(|w|w.hwnd).unwrap_or_default(),windows::core::PCWSTR(msg.as_ptr()),w!("MacDock"),MB_OK|MB_ICONWARNING);}
                         }
                     }
-                    Key::Switcher | Key::AltBacktick | Key::ThisScreen | Key::PerWindow => switcher::configure(&c),
+                    Key::Switcher | Key::SwitcherElevated | Key::AltBacktick | Key::ThisScreen | Key::PerWindow => switcher::configure(&c),
                     Key::MenuBarFullscreen => self.update_fullscreen(),
                     Key::Genie => {
                         if c.genie && self.genie.is_none() {
@@ -1177,6 +1194,9 @@ fn set_spotlight_hotkey(on: bool)->bool {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|s|s=="--switcher-status") {
+        std::process::exit(if switcher::status(){0}else{1});
+    }
     if std::env::args_os().nth(1).is_some_and(|s|s=="--apply-update") {
         std::process::exit(if update::worker().is_ok(){0}else{1});
     }
@@ -1320,7 +1340,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         g.start();
     }
     app.update_fullscreen();
-    let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART]
+    let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_SWITCHSTART, EVENT_SYSTEM_DESKTOPSWITCH]
         .iter()
         .map(|&e| unsafe { SetWinEventHook(e, e, None, Some(on_win_event), 0, 0, WINEVENT_SKIPOWNPROCESS) })
         .collect();

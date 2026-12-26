@@ -196,36 +196,69 @@ fn corners(p: &Pose, w: f32, h: f32) -> [Point; 4] {
     pts
 }
 
-/// What each card of a fan was made from, to fan.log (kept short): class, pid, rect, minimized, picture.
-fn log_cards(wins: &[(isize, String)], pics: &[Option<Pixmap>]) {
-    use std::io::Write;
-    let path = format!("{}\\fan.log", crate::config::dir());
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
-        let _ = std::fs::remove_file(&path);
+// A hung PrintWindow call can outlive a hover. Bound workers across requests,
+// process the front windows first and let late cards use the app icon.
+fn pictures(wins: &[(isize, String)], scale: f32) -> Vec<Option<Pixmap>> {
+    let edge = (2. * CARD_W * scale).round().clamp(320., 1536.) as u32;
+    collect_pictures(wins, std::time::Duration::from_millis(170), move |h| {
+        crate::genie::window_picture(HWND(h as *mut _),edge)
+    })
+}
+
+fn collect_pictures<F>(wins: &[(isize, String)], budget: std::time::Duration, capture: F) -> Vec<Option<Pixmap>>
+where F: Fn(isize) -> Option<Pixmap> + Send + Sync + 'static {
+    use std::sync::{mpsc, Arc, atomic::AtomicUsize};
+    static WORKERS: AtomicUsize = AtomicUsize::new(0);
+    const LIMIT: usize = 2;
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) { WORKERS.fetch_sub(1,Ordering::Release); }
     }
-    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    for ((h, title), pic) in wins.iter().zip(pics) {
-        let hw = HWND(*h as *mut _);
-        let mut cls = [0u16; 128];
-        let (mut pid, mut r) = (0u32, RECT::default());
-        let (n, iconic, visible) = unsafe {
-            GetWindowThreadProcessId(hw, Some(&mut pid));
-            let _ = GetWindowRect(hw, &mut r);
-            (GetClassNameW(hw, &mut cls) as usize, IsIconic(hw).as_bool(), IsWindowVisible(hw).as_bool())
-        };
-        let _ = writeln!(
-            f,
-            "{t} {h:#x} pid {pid} {} [{}] {},{} {}x{} iconic {iconic} visible {visible} pic {}",
-            String::from_utf16_lossy(&cls[..n]),
-            title,
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
-            pic.as_ref().map(|p| format!("{}x{}", p.width(), p.height())).unwrap_or_else(|| "none".into()),
-        );
+    let deadline = Instant::now() + budget;
+    let ids: Arc<Vec<_>> = Arc::new(wins.iter().map(|v| v.0).collect());
+    let mut slots: Vec<Option<Pixmap>> = (0..ids.len()).map(|_| None).collect();
+    let next = Arc::new(AtomicUsize::new(ids.len()));
+    let capture = Arc::new(capture);
+    let (tx,rx) = mpsc::channel();
+    for _ in 0..ids.len().min(LIMIT) {
+        if WORKERS.try_update(Ordering::AcqRel,Ordering::Acquire,|n| (n<LIMIT).then_some(n+1)).is_err() { break; }
+        let permit = Permit;
+        let (ids,next,tx,capture) = (ids.clone(),next.clone(),tx.clone(),capture.clone());
+        let _ = std::thread::Builder::new().name("preview-card".into()).spawn(move || {
+            let _permit = permit;
+            while Instant::now() < deadline {
+                let Ok(index) = next.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| n.checked_sub(1)) else { break };
+                let i = index-1;
+                if tx.send((i, capture(ids[i]))).is_err() {break;}
+            }
+        });
     }
+    drop(tx);
+    while let Ok((i,pic))=rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        slots[i]=pic;
+    }
+    slots
+}
+
+#[test]
+fn fan_limits_peak_concurrency_keeps_order_and_times_out() {
+    use std::sync::{Arc,atomic::AtomicUsize};
+    use std::time::Duration;
+    let wins:Vec<_>=(1..=MAX_CARDS).map(|i|(i as isize,String::new())).collect();
+    let running=Arc::new(AtomicUsize::new(0));
+    let peak=Arc::new(AtomicUsize::new(0));
+    let seen=peak.clone();
+    let pics=collect_pictures(&wins,Duration::from_secs(3),move |h| {
+        let n=running.fetch_add(1,Ordering::AcqRel)+1;
+        seen.fetch_max(n,Ordering::AcqRel);
+        std::thread::sleep(Duration::from_millis(4));
+        running.fetch_sub(1,Ordering::Release);
+        Pixmap::new(h as u32,1)
+    });
+    assert!((1..=2).contains(&peak.load(Ordering::Acquire)));
+    for (i,p) in pics.iter().enumerate(){assert_eq!(p.as_ref().unwrap().width(),i as u32+1);}
+    let empty=collect_pictures(&wins,Duration::ZERO,|_|panic!("expired hover"));
+    assert!(empty.iter().all(Option::is_none));
 }
 
 /// Cut a title to fit room px, with an ellipsis.
@@ -395,24 +428,7 @@ impl Fan {
         self.anchor = r.anchor;
         // back window on the left, the front one on the right and on top
         let wins: Vec<(isize, String)> = r.wins.into_iter().take(MAX_CARDS).rev().collect();
-        let pics: Vec<Option<Pixmap>> = std::thread::scope(|sc| {
-            let jobs: Vec<_> = wins.iter().map(|(h, _)| {
-                let h = *h;
-                sc.spawn(move || {
-                    // a minimized window's picture is a PNG decoded with WIC: COM on this thread, not borrowed
-                    // from whichever other thread happens to have it
-                    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-                    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                    let pic = crate::genie::window_picture(HWND(h as *mut _));
-                    if com {
-                        unsafe { CoUninitialize() };
-                    }
-                    pic
-                })
-            }).collect();
-            jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
-        });
-        log_cards(&wins, &pics);
+        let pics=pictures(&wins,s);
         let ang = angles(wins.len());
         self.cards = wins.iter().zip(pics).zip(ang).filter_map(|(((h, title), pic), angle)| {
             let img = make_card(pic, r.icon.as_ref(), title, s)?;
@@ -505,6 +521,12 @@ impl Fan {
     fn finish(&mut self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            if self.surface.is_some() {
+                if let Some(mut blank)=Surface::new(1,1) {
+                    blank.bytes().fill(0);
+                    blank.present_alpha(self.hwnd,0,0,0);
+                }
+            }
         }
         self.cards.clear();
         self.surface = None;
@@ -684,7 +706,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 /// Start the fan's thread: its window and a message loop.
 pub fn start() {
     let _ = std::thread::Builder::new().name("fan".into()).spawn(|| unsafe {
-        let hinst = GetModuleHandleW(None).unwrap();
+        let Ok(hinst) = GetModuleHandleW(None) else { return };
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
