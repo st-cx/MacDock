@@ -17,12 +17,34 @@
 | [#27](https://github.com/Yuniuy/MacDock/pull/27) | 菜单栏 Windows 标志居中 | [`d66310dc`](https://github.com/st-cx/MacDock/commit/d66310dcd36d3ecc132cc895e9850cd39c8878f7) |
 | [#28](https://github.com/Yuniuy/MacDock/pull/28) | 单独隐藏程序坞左侧音乐控制 | [`35c644bc`](https://github.com/st-cx/MacDock/commit/35c644bc1522f67b3c0e7ad94e39fdb9bba34123) |
 | [#30](https://github.com/Yuniuy/MacDock/pull/30) | 保留通知区图标原始尺寸与角标 | [`b95b198a`](https://github.com/st-cx/MacDock/commit/b95b198a8cfc5fb1870c4b8c219e6ee5a4408630) |
+| [#31](https://github.com/Yuniuy/MacDock/pull/31) | 同一 Wallpaper Engine 主进程的多条通知登记共用一个格子 | [`035ed6f4`](https://github.com/st-cx/MacDock/commit/035ed6f4fe141da80b81700eb7f4f6f5aabbf75d) |
 
-组合测试使用 [v49.8 的源码](https://github.com/Yuniuy/MacDock/commit/eba48d379a95b2007ab6ea69948ee22e8eabe61c)。逐个合并上表的提交再运行常规测试，331 项通过、107 项默认按需运行。另有 1 项原版 PowerShell 更新助手用例在本机失败，本次过滤了这一项。加入 WIC 修复后，组合分支包含 PNG 往返测试。
+组合测试使用 [v49.8 的源码](https://github.com/Yuniuy/MacDock/commit/eba48d379a95b2007ab6ea69948ee22e8eabe61c)。逐个合并上表的提交再运行常规测试，334 项通过、107 项默认按需运行。另有 1 项原版 PowerShell 更新助手用例在本机失败，本次过滤了这一项。加入 WIC 修复后，组合分支包含 PNG 往返测试。
 
 - #17 和 #28 都在 `src/fly_settings.rs` 新增一个设置。两项一起应用时保留两边的枚举、开关和分发逻辑。在这个基线上，合并后的 `ALL` 数组为 66 项，各页开关数量为 `[13, 9, 4, 6, 0, 5]`。其他版本应按实际控件重新核对。
 - #13 和 #30 都处理托盘注册。#13 后续提交移除了依赖旧图标句柄的判断，重新登记时清空旧图与回调。#30 负责原始尺寸。两项组合后仍覆盖无图像的占位与角标刷新。
-- Steam 和 Wallpaper Engine 的延迟登记、同一主进程去重与程序坞混合排序留在本分支。#30 只包含图标清晰度修复。
+- #31 仅处理同一 Wallpaper Engine 主进程的重复入口。Steam、延迟登记时的留位和淡入、程序坞混合排序仍在本分支。
+
+## Wallpaper Engine 复测
+
+[上游问题 #29](https://github.com/Yuniuy/MacDock/issues/29) · [可复测的模拟登记](https://github.com/st-cx/MacDock/blob/035ed6f4fe141da80b81700eb7f4f6f5aabbf75d/src/tray.rs#L460-L510)
+
+上游分支的两个消息窗口发送三条不同 ID 的模拟登记。原筛选逻辑显示三条。补丁对已识别的同一 Wallpaper Engine 进程显示一个入口，同时保留底层三条登记。普通多图标应用仍显示三条。删除、隐藏、回调变化和鼠标按下时替换入口均有回归测试。
+
+```powershell
+cargo test --locked -- --test-threads=1 tray::tests::wallpaper_ fly_tray::wallpaper_
+```
+
+在 Windows 11 上还做了单独对照。每款应用选取两个真实窗口用于判断进程归属，每个窗口在测试内存里构造两项登记。未向真实程序发送消息，也没有接管通知区。
+
+| 同一进程的四项模拟登记 | v49.8 原筛选方式 | #31 独立补丁 | v50.2.0 分支 |
+|---|---:|---:|---:|
+| Wallpaper Engine | 4 | 1 | 1 |
+| Steam | 4 | 4 | 1 |
+
+公开测试使用自建消息窗口，不依赖用户安装的软件。进程归属对照使用临时测试程序，不能由此判断实际客户端发送消息的时间，也不能证明已在最初反馈的设备上完全解决。
+
+独立分支通过 317 项常规测试，104 项按需执行。排除原分支在本机失败的 PNG 往返和 Windows PowerShell 更新助手。首次运行时，指定独立 Cargo 输出目录后，上游的 `packaged_icons` 测试缺少它固定使用的相对目录 `target`。在测试工作树创建该目录后原测试通过。
 
 ## 首批三个补丁的基线
 
