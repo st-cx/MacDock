@@ -1,8 +1,26 @@
-# MacDock v50.2.0 验证记录
+# MacDock v50.3.0 验证记录
 
-本次针对 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 的 Windows x64 分支。验证环境为 Windows 11 build 26100、Rust x64 MSVC。版本号、源码标签和应用内更新标识均为 v50.2.0。以下区分本次复测和之前版本的专项验证。
+本次针对 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 的 Windows x64 分支。验证环境为 Windows 11 build 26100、Rust x64 MSVC。版本号、源码标签和应用内更新标识均为 v50.3.0。以下区分本次复测和之前版本的专项验证。
 
 **已验证的范围**包括 Rust 单元测试、隔离桌面中的真实窗口、D3D11 渲染读回、便携包自检与更新回退。隔离测试只使用样例窗口。另在 Windows 11 上用普通权限的主程序和可选的管理员快捷键组件做了实际使用测试。不同 Windows 版本、硬件驱动、第三方快捷键工具及长时间日常使用仍有差异。
+
+## v50.3.0 新增验证
+
+| 项目 | 结果和边界 |
+|---|---|
+| Rust 测试 | 调试版和优化版各通过主程序 369 项、独立组件 5 项，均无失败。另外，优化版选跑 25 项专项测试，并独立运行 Chrome 测试和安装回退测试，各 1 项。Clippy 完成，项目仍有警告。 |
+| 顶部跨行排序 | 隔离 Win32 桌面注册 33 个图标，把第 33 个移动到第 2 位。125% 缩放下保存配置，另启进程在 150% 下反向登记，最后登记被移动的图标。空位未响应点击，图标到达后邻格坐标稳定，两进程的 8 次点击均送达预期接收方。 |
+| 防误点 | Esc、丢失鼠标捕获、右键、中途移出并松开、拖回原位五条取消路径均未启动应用。额外覆盖快速跨行、末行空白、同一应用多个图标、临时离线和配置异常。示例图使用合成背景和系统自带图标。第三方无法稳定区分的入口不保证重启后有独立位置。 |
+| 切出全屏 | 移除系统最小化事件订阅、标题栏区域识别和预先铺图。隔离桌面创建全屏测试窗口并预置快照，在退出全屏前后各模拟 100 次原生最小化通知，动画队列和覆盖层均未启动。再直接调用 Dock 收起和反向点击路径，均正常。另验原生最小化可使已排队的点击失效。具体独占全屏游戏和带反作弊的环境尚待实测。 |
+| 其他窗口 | 在隔离桌面启动带临时资料的 Chrome，最大化判定为非全屏，独立的启动全屏窗口判定为全屏。另用 Win32 测试窗口核验尺寸恢复。360 次图标中心测量的最大误差为 0.707 个物理像素。台前调度额外展开 336 次，绘制 1,932 次，GDI 和 USER 对象计数前后分别保持 18 和 15。 |
+| 资源观察 | 同一 Windows 11 会话下，主程序和快捷键组件每 0.5 秒合计采样，共 600 个样本。专用工作集中位数、P95、峰值分别为 27.2、54.1、141.3 MiB，24 个样本超过 100 MiB。总工作集分别为 106.4、135.0、221.3 MiB，包含可共享页面，可能重复计数。日常负载未固定，不能据此计算跨版本降幅或承诺峰值上限。 |
+| 安装与回退 | 在 Windows 11 实际替换运行版本，原配置文件逐字节一致，登录启动项不变。主程序为普通权限，独立组件为高完整性级别。核对全部 12 个程序文件、字体加载及回退预检。另用隔离目录验证更新器安装失败后的恢复路径。未重启整机。 |
+
+复验顶部图标与最小化动画这两组专项测试时，可在 Windows x64 上使用以下命令。测试进程使用自己的临时配置和样例通知窗口。
+
+```powershell
+cargo test --locked --bin macdock -- --ignored --nocapture --test-threads=1 tray::desktop:: genie::only_dock_click_starts_minimize_on_private_desktop genie::shape_tests::overlapping_minimize_live
+```
 
 ## v50.2.0 新增验证
 
@@ -174,6 +192,6 @@ cargo test --release --locked busy_painter_does_not_block_shortcut_health -- --i
 cargo test --release --locked -- --ignored --nocapture --test-threads=1 private_ime_anchors expanded_settings auto_hide_overlay
 cargo test --release --locked nine_window_preview_buffers -- --ignored --nocapture
 cargo test --release --locked genie_bench -- --ignored --nocapture --test-threads=1
-$env:MACDOCK_TEST_PACKAGE = (Resolve-Path '.\dist\MacDock-V50.2.0-Windows-x64.zip').Path
+$env:MACDOCK_TEST_PACKAGE = (Resolve-Path '.\dist\MacDock-V50.3.0-Windows-x64.zip').Path
 cargo test --locked packaged_executable_passes_preflight_and_rollback -- --ignored
 ```

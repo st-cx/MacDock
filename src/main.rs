@@ -89,7 +89,6 @@ pub enum Ev {
     Fly(isize, flyout::FlyEv),
     Stage(HWND,u32,usize),
     Foreground(isize),
-    MinimizeStart(isize),
     MoveSizeEnd(isize),
     Settings(fly_settings::Change),
     OverviewPick(HWND,u32),
@@ -113,7 +112,6 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::Fly(..) => 4,
         Ev::StageTap(..)|Ev::Stage(..)=>13,
         Ev::Foreground(_) => 5,
-        Ev::MinimizeStart(_) => 6,
         Ev::MoveSizeEnd(_) => 7,
         Ev::Settings(_) => 8,
         Ev::Spotlight => 9,
@@ -139,16 +137,18 @@ pub fn ensure_no_activate(h: HWND) {
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 3;
 const EVENT_SYSTEM_MOVESIZEEND: u32 = 0xB;
-const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x16;
 const EVENT_SYSTEM_SWITCHSTART: u32 = 0x14;
 const EVENT_SYSTEM_DESKTOPSWITCH: u32 = 0x20;
 const WINEVENT_SKIPOWNPROCESS: u32 = 2;
 
-// The Dock and its out-of-context WinEvent hook share the UI thread.
-// Win+D raises a burst of MINIMIZESTART events, one for every visible window.
-// Timestamp at the hook boundary so a queued event cannot start a late genie.
+// A native minimize notification carries no intent. In particular it can
+// arrive *after* a fullscreen application lost focus and game mode ended.
+// Only Dock actions can start a Genie minimize, never a WinEvent.
+const OBSERVED_EVENTS: [u32;4] = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
+    EVENT_SYSTEM_SWITCHSTART, EVENT_SYSTEM_DESKTOPSWITCH];
+
 thread_local! {
-    static SHOW_DESKTOP: std::cell::Cell<Option<(u32,std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    static SHOW_DESKTOP: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
 fn toggle_desktop() {desktop_slide::toggle();}
@@ -156,27 +156,25 @@ fn toggle_desktop() {desktop_slide::toggle();}
 fn system_desktop() {
     unsafe {
         let restore=is_desktop(GetForegroundWindow()) && (desktop_raised() || SHOW_DESKTOP.get().is_some());
-        let tick=windows::Win32::System::SystemInformation::GetTickCount();
-        SHOW_DESKTOP.set((!restore).then(|| (tick,std::time::Instant::now())));
+        SHOW_DESKTOP.set((!restore).then(std::time::Instant::now));
     }
     menubar::key(&[0x5b,b'D']);
 }
 
-fn desktop_event(start:u32,event:u32,desktop:bool)->bool {
-    let elapsed=event.wrapping_sub(start);
-    elapsed<=120 || (elapsed<=750 && desktop)
-}
-
 #[test]
-fn desktop_minimizes_have_a_bounded_window() {
-    assert!(desktop_event(u32::MAX-20,12,false));
-    assert!(desktop_event(100,490,true));
-    assert!(!desktop_event(100,490,false));
-    assert!(!desktop_event(100,99,true));
-    assert!(!desktop_event(100,870,true));
+fn native_minimize_never_enqueues_a_genie_even_after_focus_changes() {
+    const MINIMIZE_START:u32=0x16;
+    assert!(!OBSERVED_EVENTS.contains(&MINIMIZE_START));
+    let h=HWND(1usize as *mut _);
+    EVENTS.with_borrow_mut(|q|q.push(Ev::Foreground(h.0 as isize)));
+    for time in [0,1,16,300,1500,u32::MAX] {
+        unsafe { on_win_event(HWINEVENTHOOK::default(),MINIMIZE_START,h,0,0,0,time); }
+    }
+    let events=EVENTS.take();
+    assert!(matches!(events.as_slice(), [Ev::Foreground(1)]));
 }
 
-unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, event_time: u32) {
+unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if ev == EVENT_SYSTEM_SWITCHSTART { switcher::native_switch_started(); return; }
     if ev == EVENT_SYSTEM_DESKTOPSWITCH { switcher::recheck(); return; }
     if obj != 0 || h.0.is_null() {
@@ -186,14 +184,6 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: 
         EVENT_SYSTEM_FOREGROUND => {
             switcher::foreground_changed(h);
             push(Ev::Foreground(h.0 as isize));
-        }
-        EVENT_SYSTEM_MINIMIZESTART => {
-            if let Some((tick,at))=SHOW_DESKTOP.get() {
-                if at.elapsed().as_secs()>=3 { SHOW_DESKTOP.set(None); }
-                else if desktop_event(tick,event_time,is_desktop(GetForegroundWindow()))
-                    || (at.elapsed().as_millis()<1100 && desktop_slide::participant(h)) { return; }
-            }
-            push(Ev::MinimizeStart(h.0 as isize));
         }
         EVENT_SYSTEM_MOVESIZEEND => push(Ev::MoveSizeEnd(h.0 as isize)),
         _ => {}
@@ -251,7 +241,7 @@ impl App {
         // Explorer can announce Progman before it has actually moved above
         // the widgets. Rely on the explicit command during that transition.
         let desktop=is_desktop(fg);
-        let requested=SHOW_DESKTOP.get().is_some_and(|(_,at)| at.elapsed().as_millis()<1200);
+        let requested=SHOW_DESKTOP.get().is_some_and(|at| at.elapsed().as_millis()<1200);
         let up = desktop && (requested || desktop_raised());
         if !desktop && !requested { SHOW_DESKTOP.set(None); }
         unsafe {
@@ -304,7 +294,7 @@ impl App {
                     self.close_flyout();
                     let right = unsafe { GetSystemMetrics(SM_CXSCREEN) } - 10;
                     let top = self.bar.as_ref().map_or(8, |b| b.bottom_px());
-                    let content = Box::new(fly_tray::TrayFly::for_wechat(session));
+                    let content = Box::new(fly_tray::TrayFly::for_wechat(session, &self.dock.cfg.tray_order));
                     self.fly = Some(flyout::Flyout::open(menubar::Extra::Tray, content, right, top, self.dock.dpi));
                 }
             }
@@ -422,7 +412,7 @@ impl App {
             menubar::Extra::Wifi => Box::new(fly_wifi::WifiFly::new()),
             menubar::Extra::ControlCenter => Box::new(fly_cc::ControlCenter::new()),
             menubar::Extra::Sound => Box::new(fly_cc::ControlCenter::sound()),
-            menubar::Extra::Tray => Box::new(fly_tray::TrayFly::new()),
+            menubar::Extra::Tray => Box::new(fly_tray::TrayFly::new(&self.dock.cfg.tray_order)),
             menubar::Extra::Ai => Box::new(fly_ai::AiFly::new()),
             menubar::Extra::Notifications =>Box::new(badges::Center::new()),
             menubar::Extra::Calendar => Box::new(fly_cal::CalFly::new()),
@@ -816,8 +806,7 @@ impl App {
                 // asks too, but only every 3 s while the dock is away
                 self.update_fullscreen();
                 for d in &mut self.secondary { d.on_foreground(HWND(h as *mut _)); }
-                // A foreground change can precede MINIMIZESTART in this same
-                // batch. Don't raise desktop windows over an in-flight overlay.
+                // Keep the desktop below any in-flight Dock transition.
                 self.desktop_pending=is_desktop(HWND(h as *mut _));
                 if !self.desktop_pending {self.keep_over_desktop(HWND(h as *mut _));}
                 if !unsafe { IsIconic(HWND(h as *mut _)) }.as_bool() {
@@ -836,13 +825,6 @@ impl App {
                 stage::moved(HWND(h as *mut _));
                 if let Some(g) = self.genie.as_mut() {
                     g.on_foreground_or_moved(HWND(h as *mut _));
-                }
-            }
-            Ev::MinimizeStart(h) => {
-                if stage::parked(HWND(h as *mut _)){return true;}
-                if self.genie.is_some() {
-                    let (icon, pour) = self.icon_for(HWND(h as *mut _), None);
-                    self.genie.as_mut().unwrap().on_minimize_start(HWND(h as *mut _), icon, pour);
                 }
             }
             Ev::Bar(be) => {
@@ -889,7 +871,7 @@ impl App {
             }
             Ev::Fly(h, fe) => {
                 if let Some(cmd) = self.fly.as_mut().filter(|f| f.hwnd.0 as isize == h).and_then(|f| f.handle(fe)) {
-                    if !matches!(cmd, flyout::Cmd::Manage(..) | flyout::Cmd::Pin(_)) {
+                    if !matches!(cmd, flyout::Cmd::Manage(..) | flyout::Cmd::Pin(_) | flyout::Cmd::TrayOrder(_)) {
                         self.close_flyout();
                     }
                     match cmd {
@@ -901,6 +883,12 @@ impl App {
                             shell::launch(&t);
                         }
                         flyout::Cmd::NativeTray => taskbar::open_native_tray(),
+                        flyout::Cmd::TrayOrder(order) => {
+                            if self.dock.cfg.tray_order != order {
+                                self.dock.update_config(|c| c.tray_order = order);
+                                self.sync_config(self.dock.hwnd, false);
+                            }
+                        }
                         flyout::Cmd::Overview => overview::open(),
                         flyout::Cmd::Stage => return self.on_settings(fly_settings::Change::Set(fly_settings::Key::Stage,if stage::enabled(){0.}else{1.},true)),
                         flyout::Cmd::Notices => push(Ev::Notices),
@@ -973,7 +961,6 @@ impl App {
             }
             Ev::StageTap(x,y,down)=>stage::tap(POINT{x,y},down),
             Ev::Genie(ge) => {
-                if let genie::GenieEv::Down(x,y)=&ge {stage::tap(POINT{x:*x,y:*y},true);}
                 if let Some(g) = self.genie.as_mut() {
                     g.handle(ge);
                 }
@@ -1371,7 +1358,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         g.start();
     }
     app.update_fullscreen();
-    let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_SWITCHSTART, EVENT_SYSTEM_DESKTOPSWITCH]
+    let hooks: Vec<HWINEVENTHOOK> = OBSERVED_EVENTS
         .iter()
         .map(|&e| unsafe { SetWinEventHook(e, e, None, Some(on_win_event), 0, 0, WINEVENT_SKIPOWNPROCESS) })
         .collect();
@@ -1391,7 +1378,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             let animating = desktop_slide::active() || stage::animating() || app.genie.as_ref().is_some_and(|g|g.busy());
             widgets::window_motion(animating);
             // Run before blocking in GetMessage after the last animation frame.
-            if app.desktop_pending && !animating && !app.genie.as_ref().is_some_and(|g|g.cover_armed()) {
+            if app.desktop_pending && !animating {
                 app.desktop_pending=false;
                 app.keep_over_desktop(GetForegroundWindow());
             }
@@ -1425,10 +1412,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             // Do not let a flood of window messages monopolize a display frame.
             // Never drop input or timer messages: resume the pump on the next frame.
             let pumping = animating.then(std::time::Instant::now);
-            // Let a pending caption press prepare the overlay before draining
-            // unrelated paint/timer messages. Keep the event order intact.
-            while !EVENTS.with(|q|matches!(q.borrow().last(),Some(Ev::Genie(genie::GenieEv::Down(..)) | Ev::MinimizeStart(_))))
-                && PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
                     if note_editor::allow_exit() {break 'run;}
                     continue;
@@ -1465,7 +1449,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     }
                 }
             }
-            if app.desktop_pending && !desktop_slide::active() && !app.genie.as_ref().is_some_and(|g|g.busy() || g.cover_armed()) {
+            if app.desktop_pending && !desktop_slide::active() && !app.genie.as_ref().is_some_and(|g|g.busy()) {
                 app.desktop_pending=false;
                 app.keep_over_desktop(GetForegroundWindow());
             }

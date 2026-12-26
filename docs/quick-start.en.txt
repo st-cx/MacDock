@@ -1,4 +1,4 @@
-MacDock v50.2.0  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.3.0  ·  Windows x64  ·  st-cx/MacDock
 
 Start here
 
@@ -10,7 +10,9 @@ Start here
 
 Make it yours
 
-• When a window folds into the Dock, only the area near its icon softens. Click again to restore it.
+• Drag icons between rows in Background apps. Drop on the blue outline to save. Press Esc or release outside to cancel. Identifiable icons keep their order across restarts.
+• To drag files with Stage Manager enabled, open the source and Shift-click the destination group in the left strip. Release Shift, arrange the windows side by side and drag.
+• Only an explicit Dock icon click triggers MacDock’s minimize animation. Games losing focus, Alt+Tab and native minimization are excluded. When a window folds into the Dock, only the area near its icon softens. Click again to restore it.
 • Hold Ctrl and scroll over the Dock to resize. A plain scroll changes volume if enabled.
 • Appearance controls base size, pointer magnification, inset, position, reflections and icon tiles. A long Dock automatically fits the available space. Right-click an app to customize its icon.
 • Drag any icon left or right to reorder it. Background and minimized apps can sit between pins. Use vertical dragging on side Docks. Release to save. This changes only MacDock. Tray-only apps stay in Background Apps.

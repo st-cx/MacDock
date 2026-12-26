@@ -1,20 +1,32 @@
-[English](README.md) · 简体中文 · [Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Windows-x64.zip) · [改进汇总](docs/changes.zh-CN.md) · [发布说明](docs/release-v50.2.0.md)
+[English](README.md) · 简体中文 · [Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Windows-x64.zip) · [改进汇总](docs/changes.zh-CN.md) · [发布说明](docs/release-v50.3.0.md)
 
-# MacDock for Windows · v50.2.0
+# MacDock for Windows · v50.3.0
 
 可分别选择桌面上是否自动隐藏程序坞，以及电影、演示和游戏全屏时能否从屏幕边缘唤出。使用 Rust、Win32、tiny-skia 与 Direct3D 11，保留玻璃、图标放大、音乐控制、雨雪、小组件与多屏布局。
 
 ![窗口悬停时的 Dock、音乐控制和可隐藏的快捷按钮](docs/preview/dock.png)
 
-**[下载 Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Windows-x64.zip)**　[SHA-256 校验文件](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Windows-x64.zip.sha256)　[快速上手](docs/quick-start.zh-CN.txt)　[验证记录和已知限制](docs/QA.zh-CN.md)
+**[下载 Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Windows-x64.zip)**　[SHA-256 校验文件](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Windows-x64.zip.sha256)　[快速上手](docs/quick-start.zh-CN.txt)　[验证记录和已知限制](docs/QA.zh-CN.md)
 
 先退出旧版，完整解压 ZIP，保留 `fonts` 文件夹，再双击 `macdock.exe`。请使用普通用户权限。首次启动默认会隐藏 Windows 任务栏，想保留它可到「设置 → 菜单栏」关闭「隐藏 Windows 任务栏」。左上角菜单和程序坞空隙的右键菜单都能退出。
 
 已在 Windows 11 x64 的独立桌面做窗口与绘制回归。Windows 10 22H2 x64 提供兼容路径，仍缺实机验证。便携包没有代码签名，可在 Releases 核对文件摘要。
 
-## 把后台应用拖到前面
+## 拖动顶部「后台应用」图标
 
-[看 6 秒演示](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Drag.mp4)。按住图标左右拖，其他图标会让出空位，松手保存。未固定的后台应用、已最小化的窗口组、固定项、最近使用和回收站可排在一起。程序坞靠左或靠右时上下拖。应用能以相同身份识别时，关闭重开或重启后仍可恢复位置。
+按住图标拖到蓝框位置，跨行也可以。松手即保存，面板保持打开。按 Esc 或移到面板外松手可取消。轻点照常打开，右键照常看菜单。
+
+| 按住第三行的计算器 | 拖到第一行第二格 | 松手，保存新顺序 |
+|:---:|:---:|:---:|
+| ![计算器在第十四位](docs/preview/tray-before.png) | ![蓝框标出第二位](docs/preview/tray-drag.png) | ![计算器移动到第二位](docs/preview/tray-after.png) |
+
+应用能被识别时，重新打开面板、重启程序或重新登录都能恢复顺序。暂时离线的应用不会长期占位。应用升级后更换标识，或者同一程序提供多个无法区分的入口时，可能需要重新排序。顶部面板、底部 Dock 和 Windows 通知区域的顺序相互独立。
+
+**全屏游戏切出**时不再触发 MacDock 吸入动画。只有点按程序坞图标收起活动窗口才会触发。Alt+Tab、标题栏最小化、菜单命令和应用自动收起均跳过此动画。点图标还原、跟随图标移动和末段渐变虚化仍保留。
+
+## 把程序坞里的后台应用拖到前面
+
+[看 6 秒演示](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4)。按住图标左右拖，其他图标会让出空位，松手保存。未固定的后台应用、已最小化的窗口组、固定项、最近使用和回收站可排在一起。程序坞靠左或靠右时上下拖。应用能以相同身份识别时，关闭重开或重启后仍可恢复位置。
 
 只改 MacDock 的顺序。仅驻留系统托盘的应用仍从「后台应用」打开。把固定图标拖离程序坞很远并松手会取消固定，未固定的应用拖出后回到原位。
 
@@ -54,7 +66,7 @@
 
 收回窗口时，只有靠近图标的区域逐渐变柔、变淡。渐变跟着图标移动，支持底部、左侧和右侧 Dock。点按还原或中途反向点击，清晰度随动画恢复。无需另外打开开关。
 
-[观看 7 秒对比](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Genie.mp4) · [放大图](docs/preview/genie.png)　示例窗口使用实际渲染代码，含正常速度与四分之一速回放。
+[观看 7 秒对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4) · [放大图](docs/preview/genie.png)　示例窗口使用实际渲染代码，含正常速度与四分之一速回放。
 
 ![带独立关闭按钮的窗口切换器](docs/preview/switcher.png)
 
@@ -76,11 +88,13 @@
 
 台前调度在「设置 → 桌面」开启。指针到左边缘中段可展开侧栏。开启左侧常驻时，窗口遮挡会让侧栏收起。横屏使用连续的系统实时缩略图，保留展开、缩放和滚动，移除了依赖私有接口的透视倾斜。窗口已关闭、句柄被重用或系统缩略图不可用时回退到标题卡。
 
+**在两个窗口间拖文件**时，先打开来源窗口，移到屏幕最左侧中段。按住 Shift 单击目标组的缩略图，松开 Shift，再把两扇窗口并排。拿起文件前先完成分组，避免按键改变文件操作。
+
 单击窗口外露出的空白壁纸收起当前组，再点一次恢复。请避开图标和小组件。把鼠标移到屏幕最左边缘中段，稍等片刻，滚轮浏览并单击缩略图切换。按住 Shift 点击另一组，或将缩略图向右拖出侧栏，可与当前组合并。右键点多窗口组的缩略图可拆出一个窗口。
 
-[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Guide-zh-CN.html)，在浏览器里打开后选择「练习台前调度」。可以直接在示例桌面上练习收起、恢复和分组，不影响正在使用的窗口。
+[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Guide-zh-CN.html)，在浏览器里打开后选择「练习台前调度」。可以直接在示例桌面上练习收起、恢复和分组，不影响正在使用的窗口。
 
-[![点击示意图下载交互练习，图中右侧的白点是窗口外可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Guide-zh-CN.html)
+[![点击示意图下载交互练习，图中右侧的白点是窗口外可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Guide-zh-CN.html)
 
 ![台前调度兼容模式与磨砂设置](docs/preview/stage.png)
 

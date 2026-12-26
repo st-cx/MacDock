@@ -1,10 +1,22 @@
-# MacDock v50.2.0 改进汇总
+# MacDock v50.3.0 改进汇总
 
-基于 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 继续开发，沿用 Rust、Win32、tiny-skia 和 Direct3D 11。下面列出 v50.0.0 到 v50.2.0 的累计改动。系统原有的任务栏固定项、其他版本的个人配置和上游发布渠道彼此独立。
+基于 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 继续开发，沿用 Rust、Win32、tiny-skia 和 Direct3D 11。下面列出 v50.0.0 到 v50.3.0 的累计改动。系统原有的任务栏固定项、其他版本的个人配置和上游发布渠道彼此独立。
 
-[最新便携版与校验文件](https://github.com/st-cx/MacDock/releases/tag/v50.2.0) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Genie.mp4) · [中文离线操作指南](https://github.com/st-cx/MacDock/releases/download/v50.2.0/MacDock-V50.2.0-Guide-zh-CN.html) · [19 项反馈与验证范围](QA.zh-CN.md)
+[最新便携版与校验文件](https://github.com/st-cx/MacDock/releases/tag/v50.3.0) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4) · [中文离线操作指南](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Guide-zh-CN.html) · [19 项反馈与验证范围](QA.zh-CN.md)
 
 ![程序坞与正在运行的应用，使用样例窗口和合成背景](preview/dock.png)
+
+## v50.3.0 这次改了什么
+
+**顶部图标可跨行排序。** 打开「后台应用」，按住图标拖到蓝框处松手，面板保持打开。按 Esc 或拖出后松手取消。重新登录、重启和应用重新登记时，能识别的入口回到保存顺序。只影响 MacDock 顶部的排列，不会写回 Windows 通知区域或修改底部固定应用。
+
+| 按住 | 跨行拖动 | 松手保存 |
+|:---:|:---:|:---:|
+| ![第三行的计算器](preview/tray-before.png) | ![第二格的落点](preview/tray-drag.png) | ![移动后的计算器](preview/tray-after.png) |
+
+- **切屏不收纳**　从全屏游戏切出、按 Alt+Tab、用标题栏按钮或应用自行最小化时，MacDock 不再播放吸入动画。只在点按程序坞图标收起窗口时播放，继续跟随图标、渐变虚化，再点可反向还原。
+- **减少额外工作**　移除了对系统最小化通知的监听、标题栏按钮识别和预截图。顶部图标拖动只预览位置，松手确认后才写配置。单击消息延迟到松手发送，避免拖动时误打开软件。
+- **窗口间拖文件**　打开来源窗口，指向屏幕最左侧中段，按住 Shift 点击目标组缩略图，松开 Shift 后并排两窗，再拖文件。按键只用于合组。右键点多窗口组卡片可拆出一个。
 
 ## v50.2.0 新增改进
 
@@ -51,6 +63,7 @@
 | 玻璃模糊 | 在 1850 × 255 的测试图上，临时空间从 1872 KiB 降至 282 KiB，单次处理从 7.817 ms 降至 4.551 ms。该数据只覆盖模糊计算。 |
 | 多窗口收回 | 4 张 1080p 后排快照的合计输出从 31.64 MiB 降至约 16 MiB，前台图像保留原画质。实际工作集还包含其他渲染资源。 |
 | 台前调度 | 隔离桌面额外执行 336 次展开、1,932 次绘制、279 个实时预览，GDI 和 USER 对象数前后相同。 |
+| v50.3.0 专项验证 | 调试和优化构建各通过 374 项常规测试，另通过 25 项专项、Chrome 和更新回退测试。33 个托盘图标跨进程反向登记，在 125% 与 150% 缩放间恢复位置。5 种取消操作没有误启动，8 次点击送达预期图标。隔离全屏窗口在前台状态变化前后模拟 200 次原生最小化通知，未出现 MacDock 动画，主动点击和反向还原通过。真实独占全屏游戏需要分别验证。 |
 | v50.2.0 验证 | 调试与发布构建各通过 370 项常规测试，另通过 22 项专项和发行包回退测试。混排覆盖 49 种起止位置与 180 组隔离桌面操作。台前调度额外两轮独立测试分别展开 448、896 次，GDI 和 USER 计数稳定。 |
 | v50.1.0 发布与回退 | 调试版、发布版分别通过 349 项常规测试，另跑 15 项隔离测试。GitHub 四个附件下载后逐一比对，ZIP 中 12 个文件一致。更新器检查文件名、包内容和摘要，失败尝试回滚。 |
 

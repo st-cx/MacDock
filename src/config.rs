@@ -9,6 +9,8 @@ pub const ORDER_LIMIT: usize = 256;
 pub struct Config {
     pub pinned: Vec<String>,
     pub dock_order: Vec<u64>,
+    /// Opaque presentation keys only. Never used for launching or input.
+    pub tray_order: Vec<[u64; 3]>,
     pub icon_size: f64,
     pub magnify: f64,
     /// Gap between the dock and the screen edge it sits on, in DIPs (0: the plate touches the edge).
@@ -358,6 +360,7 @@ impl Default for Config {
             .map(|s| s.to_string())
             .collect(),
             dock_order: Vec::new(),
+            tray_order: Vec::new(),
             icon_size: 38.0,
             magnify: 1.55,
             dock_gap: 5.0,
@@ -625,6 +628,15 @@ impl Config {
         if let Some(Value::Object(o)) = v.remove("IconOverrides") {
             c.icon_overrides = o;
         }
+        if let Some(Value::Array(order)) = v.remove("TrayOrder") {
+            for value in order.into_iter().take(ORDER_LIMIT) {
+                if let Ok(key) = serde_json::from_value::<[u64; 3]>(value) {
+                    if (key[0] != 0 || key[1] != 0) && !c.tray_order.contains(&key) {
+                        c.tray_order.push(key);
+                    }
+                }
+            }
+        }
         if let Some(Value::Array(order)) = v.remove("DockOrder") {
             for key in order.iter().filter_map(Value::as_u64).take(ORDER_LIMIT) {
                 if !c.dock_order.contains(&key) { c.dock_order.push(key); }
@@ -723,6 +735,9 @@ impl Config {
         }
         // written apart: one more key in the json! above overflows the macro's recursion limit
         m.insert("StageIconsOnly".into(),json!(self.stage_icons_only));
+        if !self.tray_order.is_empty() {
+            m.insert("TrayOrder".into(), json!(self.tray_order));
+        }
         if !self.dock_order.is_empty() {
             m.insert("DockOrder".into(), json!(self.dock_order));
         }
@@ -979,6 +994,21 @@ mod tests {
                 assert_eq!((c.music_controls,c.quick_actions),(music,quick));
             }
         }
+    }
+
+    #[test]
+    fn tray_order_has_an_independent_bounded_roundtrip() {
+        let mut old=json!({"AppsInDock":true,"DockOrder":[8,3],"Pinned":["demo.exe"]});
+        let before=Config::from_value(Some(old.clone())).unwrap();
+        assert!(before.to_value().get("TrayOrder").is_none());
+        old["TrayOrder"]=json!([[0,0,4],null,1,[2,3,4],[2,3,4],[9,"no",1],[0,33,0],[u64::MAX,0,99]]);
+        let c=Config::from_value(Some(old)).unwrap();
+        let restored=Config::from_value(Some(c.to_value())).unwrap();
+        assert_eq!(restored.tray_order,[[2,3,4],[0,33,0],[u64::MAX,0,99]]);
+        assert_eq!(restored.dock_order,before.dock_order);
+        assert_eq!(restored.pinned,before.pinned);
+        let huge=json!({"AppsInDock":true,"TrayOrder":(1..=1000).map(|n|[n,0,1]).collect::<Vec<_>>()});
+        assert_eq!(Config::from_value(Some(huge)).unwrap().tray_order.len(),ORDER_LIMIT);
     }
 
     #[test]

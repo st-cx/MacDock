@@ -18,6 +18,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(crate) mod grid;
+pub(crate) mod order;
 #[cfg(test)]
 mod desktop;
 
@@ -34,6 +35,7 @@ pub struct Icon {
     /// Only known single-menu hosts share slots. Other applications can
     /// legitimately show several accounts or services at the same time.
     menu_pid: u32,
+    preference: order::Token,
     hidden: bool,
     deleted: bool,
     withdrawn_at: Option<Instant>,
@@ -134,12 +136,12 @@ fn told(exe: Option<&str>) -> bool {
 
 /// Ask every app to (re-)add its icons to whichever Shell_TrayWnd is on top now. The same top-level windows
 /// HWND_BROADCAST reaches, minus DONT_TELL's.
-fn broadcast(opening: bool) -> Vec<u32> {
+fn broadcast(opening: bool) -> Vec<(u32, order::Token)> {
     struct S {
         shell: crate::shell::Shell,
         msg: u32,
         opening: bool,
-        expected: Vec<u32>,
+        expected: Vec<(u32, order::Token)>,
     }
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows::Win32::Foundation::BOOL {
         let s = &mut *(lp.0 as *mut S);
@@ -147,11 +149,12 @@ fn broadcast(opening: bool) -> Vec<u32> {
         if pid == 0 { return true.into(); }
         let (exe, _) = s.shell.process_info(pid);
         if s.opening && exe.as_deref().is_some_and(single_menu)
-            && s.expected.len() < 8 && !s.expected.contains(&pid)
+            && s.expected.len() < 8 && !s.expected.iter().any(|v| v.0 == pid)
         {
             // Only reserve a position. The owning application must supply its
             // own icon and callback before any mouse action is allowed.
-            s.expected.push(pid);
+            let app = order::app_id(exe.as_deref(), None, "");
+            s.expected.push((pid, order::token(app, None, 0, "", true)));
         }
         if told(exe.as_deref()) {
             let _ = SendNotifyMessageW(h, s.msg, WPARAM(0), LPARAM(0));
@@ -205,11 +208,18 @@ pub fn start(notify: isize, grid: &mut grid::Grid) -> bool {
     true
 }
 
-pub fn stop() {
+pub fn stop(shown: &[(u32, u32)]) {
     let host = HOST.with(|h| h.borrow_mut().take());
     if let Some(mut h) = host {
         if INLINE.get() {
-            let cached = presented(&h.icons, Instant::now()).into_iter().filter_map(|i| {
+            let mut cells = presented(&h.icons, Instant::now());
+            // Inline shortcuts follow the first four real cells in the flyout.
+            // Never reuse the previous host's receivers.
+            cells.sort_by_key(|&idx| {
+                let ic = &h.icons[idx];
+                shown.iter().position(|s| *s == (ic.hwnd, ic.uid)).unwrap_or(usize::MAX)
+            });
+            let cached = cells.into_iter().filter_map(|i| {
                 let ic = &mut h.icons[i];
                 if !ic.active() || ic.callback == 0 { return None; }
                 let window = HWND(ic.hwnd as usize as *mut _);
@@ -263,12 +273,18 @@ fn single_menu(exe: &str) -> bool {
         || name.eq_ignore_ascii_case("steam.exe")
 }
 
-fn app_owner(hwnd: u32) -> (String, u32) {
-    let pid = crate::shell::window_pid(HWND(hwnd as usize as *mut _));
-    let exe = crate::shell::Shell::default().process_info(pid).0;
+fn app_owner(hwnd: u32, uid: u32, guid: Option<GUID>) -> (String, u32, order::Token) {
+    let window = HWND(hwnd as usize as *mut _);
+    let pid = crate::shell::window_pid(window);
+    let (exe, package) = crate::shell::Shell::default().process_info(pid);
     let grouped = exe.as_deref().is_some_and(single_menu);
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(window, &mut buf) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&buf[..n]);
+    let app = order::app_id(exe.as_deref(), package.as_deref(), &class);
+    let key = order::token(app, guid, uid, &class, grouped);
     let name = exe.map(|e| crate::shell::friendly_name(Some(&e), None, "")).unwrap_or_default();
-    (name, if grouped { pid } else { 0 })
+    (name, if grouped { pid } else { 0 }, key)
 }
 
 /// Keep original (HWND, uID, GUID) registrations for modify, delete, hit
@@ -312,9 +328,9 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             let i = match pos {
                 Some(p) => p,
                 None => {
-                    let (name, menu_pid) = app_owner(hwnd);
+                    let (name, menu_pid, preference) = app_owner(hwnd, uid, guid);
                     host.icons.push(Icon {
-                        hwnd, uid, guid, callback: 0, version: 0, tip: String::new(), name, menu_pid, hidden: false, deleted: false, withdrawn_at: None, image: None, place: RECT::default(),
+                        hwnd, uid, guid, callback: 0, version: 0, tip: String::new(), name, menu_pid, preference, hidden: false, deleted: false, withdrawn_at: None, image: None, place: RECT::default(),
                     });
                     host.icons.len() - 1
                 }
@@ -338,8 +354,10 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
                     ic.image = None;
                     ic.callback = 0;
                     ic.version = 0;
-                    (ic.name, ic.menu_pid) = app_owner(hwnd);
                     ic.tip.clear();
+                }
+                if pos.is_some() {
+                    (ic.name, ic.menu_pid, ic.preference) = app_owner(hwnd, uid, guid);
                 }
                 ic.hwnd = hwnd;
                 ic.uid = uid;

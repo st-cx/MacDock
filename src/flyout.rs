@@ -196,6 +196,7 @@ pub enum FlyEv {
     Leave,
     Down(i32, i32),
     Up(i32, i32),
+    CancelPress,
     RightUp(i32, i32),
     Wheel(i32),
     /// horizontal wheel: a sideways two-finger swipe on a touchpad (positive = towards the right)
@@ -210,9 +211,18 @@ pub enum FlyEv {
     Data,
 }
 
+/// Two-dimensional content coordinates, after DPI and scroll offsets.
+pub enum ItemPointer {
+    Down(u32, (f32, f32)),
+    Move((f32, f32)),
+    Up((f32, f32), Option<u32>),
+    Cancel,
+}
+
 /// What a panel asks for after an input.
 pub enum Cmd {
     TrayMenu(u32),
+    TrayOrder(Vec<crate::tray::order::Token>),
     NativeTray,
     None,
     Close,
@@ -844,6 +854,8 @@ pub trait Content {
     }
     /// A press started on this spot (sliders follow the mouse from here).
     fn press(&mut self, _id: u32, _fx: f32) {}
+    /// Returning a command (even None) consumes a gesture instead of clicking.
+    fn item_pointer(&mut self, _event: ItemPointer) -> Option<Cmd> { None }
     fn drag(&mut self, _id: u32, _fx: f32) {}
     fn release(&mut self, _id: u32, _fx: f32) {}
     fn drop_on(&mut self, _from:u32, _to:u32) {}
@@ -928,8 +940,14 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             push(Ev::Fly(h.0 as isize, FlyEv::Down(x, y)));
         }
         WM_LBUTTONUP => {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            // ReleaseCapture can synchronously send WM_CAPTURECHANGED.
             push(Ev::Fly(h.0 as isize, FlyEv::Up(x, y)));
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+            if GetCapture() == h { let _ = ReleaseCapture(); }
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            push(Ev::Fly(h.0 as isize, FlyEv::CancelPress));
+            return DefWindowProcW(h,msg,wp,lp);
         }
         WM_RBUTTONUP => push(Ev::Fly(h.0 as isize, FlyEv::RightUp(x, y))),
         WM_MOUSEWHEEL => push(Ev::Fly(h.0 as isize, FlyEv::Wheel(((wp.0 >> 16) & 0xFFFF) as i16 as i32))),
@@ -1265,7 +1283,18 @@ impl Flyout {
         ((p.0 - s.x) / s.w.max(1.0)).clamp(0.0, 1.0)
     }
 
-    /// Returns true when the flyout should close (and the Cmd to run after).
+    fn cancel_item(&mut self) -> bool {
+        if self.press.is_none() || self.content.item_pointer(ItemPointer::Cancel).is_none() { return false; }
+        self.press = None;
+        self.hot = None;
+        unsafe {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+            if GetCapture() == self.hwnd { let _ = ReleaseCapture(); }
+        }
+        true
+    }
+
+    /// Commands that change the current layout may keep the panel open.
     pub fn handle(&mut self, e: FlyEv) -> Option<Cmd> {
         let mut cmd = Cmd::None;
         match e {
@@ -1280,6 +1309,7 @@ impl Flyout {
                 let p = self.to_content(x, y);
                 self.mouse = Some(p);
                 if let Some(id) = self.press {
+                    self.content.item_pointer(ItemPointer::Move(p));
                     if let Some(s) = self.spots.iter().find(|s| s.id == id).copied() {
                         self.content.drag(id, Self::frac(&s, p));
                     }
@@ -1313,6 +1343,7 @@ impl Flyout {
                 if let Some(s) = self.spot_at(p) {
                     self.press = Some(s.id);
                     self.content.press(s.id, Self::frac(&s, p));
+                    self.content.item_pointer(ItemPointer::Down(s.id, p));
                 } else if self.window && !self.full && self.content.drag_area(p.0, p.1) {
                     self.drag_window();
                 }
@@ -1323,21 +1354,31 @@ impl Flyout {
                     cmd = Cmd::Close; // a click on the background, like macOS Launchpad
                 }
                 if let Some(id) = self.press.take() {
-                    if let Some(s) = self.spots.iter().find(|s| s.id == id).copied() {
-                        self.content.release(id, Self::frac(&s, p));
-                    }
-                    if let Some(target)=self.spot_at(p).map(|s|s.id).filter(|v|*v!=id){
-                        self.content.drop_on(id,target);
-                    }
-                    if self.spot_at(p).is_some_and(|s| s.id == id) {
-                        let s = self.spot_at(p).unwrap();
-                        let (scale, ox, oy) = self.view;
-                        let anchor = (self.pos.0 + ((ox + s.x) * scale).round() as i32,
-                                      self.pos.1 + ((oy + s.y + s.h) * scale).round() as i32);
-                        cmd = self.content.click_at(id, Self::frac(&s, p), self.hwnd, anchor);
+                    let over = self.spot_at(p).map(|s| s.id);
+                    if let Some(action) = self.content.item_pointer(ItemPointer::Up(p, over)) {
+                        self.hot = None;
+                        cmd = action;
+                    } else {
+                        if let Some(s) = self.spots.iter().find(|s| s.id == id).copied() {
+                            self.content.release(id, Self::frac(&s, p));
+                        }
+                        if let Some(target)=self.spot_at(p).map(|s|s.id).filter(|v|*v!=id){
+                            self.content.drop_on(id,target);
+                        }
+                        if self.spot_at(p).is_some_and(|s| s.id == id) {
+                            let s = self.spot_at(p).unwrap();
+                            let (scale, ox, oy) = self.view;
+                            let anchor = (self.pos.0 + ((ox + s.x) * scale).round() as i32,
+                                          self.pos.1 + ((oy + s.y + s.h) * scale).round() as i32);
+                            cmd = self.content.click_at(id, Self::frac(&s, p), self.hwnd, anchor);
+                        }
                     }
                 }
             }
+            FlyEv::CancelPress => {
+                if !self.cancel_item() { return None; }
+            }
+            FlyEv::RightUp(..) | FlyEv::Key(0x1B) if self.cancel_item() => {}
             FlyEv::RightUp(x, y) => {
                 if let Some(s) = self.spot_at(self.to_content(x, y)) {
                     cmd = self.content.right_click(s.id);
@@ -1349,6 +1390,9 @@ impl Flyout {
                 self.scroll = (self.scroll - d as f32 / 120.0 * 56.0).clamp(0.0, self.overflow);
                 if let Some(m) = self.mouse.as_mut() {
                     m.1 += self.scroll - before;
+                }
+                if let Some(p) = self.mouse.filter(|_|self.press.is_some()) {
+                    self.content.item_pointer(ItemPointer::Move(p));
                 }
                 self.hot = self.mouse.and_then(|p| self.spot_at(p)).map(|s| s.id);
             }
@@ -1371,6 +1415,7 @@ impl Flyout {
             FlyEv::Key(vk) => cmd = self.content.key(vk),
             FlyEv::MenuOutside => return Some(Cmd::Close),
             FlyEv::Deactivated => {
+                self.cancel_item();
                 // A native file picker runs a nested message loop. Its stale
                 // deactivation arrives here after focus has already returned.
                 let fg = unsafe { GetForegroundWindow() };
@@ -1400,6 +1445,10 @@ impl Flyout {
         }
         match cmd {
             Cmd::None => {}
+            cmd @ Cmd::TrayOrder(_) => {
+                self.render();
+                return Some(cmd);
+            }
             Cmd::TrayMenu(owner) => unsafe {
                 if SetTimer(self.hwnd, TIMER_TRAY_MENU, 16, None) != 0 {
                     self.tray_menu = Some(crate::fly_tray::MenuWatch::new(owner));
@@ -2153,5 +2202,14 @@ fn settings_shadow_has_no_rectangular_edge_or_damage_to_content() {
         assert_eq!(pm.pixel(inset,inset).unwrap(),original);
         let alphas = (0..inset).map(|i|pm.pixel(i,h/2).unwrap().alpha());
         assert!(alphas.is_sorted());
+    }
+}
+
+#[cfg(test)]
+impl Flyout {
+    pub(crate) fn test_spot_center(&self, id:u32) -> Option<(i32,i32)> {
+        let s=self.spots.iter().find(|s|s.id==id)?;
+        let (scale,x,y)=self.view;
+        Some((((x+s.x+s.w*0.5)*scale).round() as i32,((y+s.y+s.h*0.5)*scale).round() as i32))
     }
 }

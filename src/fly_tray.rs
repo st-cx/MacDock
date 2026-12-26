@@ -3,10 +3,11 @@
 
 use std::time::Instant;
 
-use crate::flyout::{white, Cmd, Content, Spot, Ui};
+use crate::flyout::{white, Cmd, Content, ItemPointer, Spot, Ui};
 use crate::tray;
 
-const CELL: f32 = 44.0;
+mod drag;
+use drag::{Drag, CELL, COLS, ROW, TOP};
 const ID_ICON: u32 = 100;
 const ID_NATIVE:u32=91;
 
@@ -138,6 +139,7 @@ pub struct TrayFly {
     hosted: bool,
     shown: Vec<Option<Target>>,
     held: Option<Target>,
+    drag: Option<Drag>,
     grid: tray::grid::Grid,
     ready: bool,
     hot: Option<u32>,
@@ -145,12 +147,12 @@ pub struct TrayFly {
 }
 
 impl TrayFly {
-    pub fn new() -> TrayFly {
-        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), held: None, grid: Default::default(), ready: false, hot: None, recall: None }
+    pub fn new(order: &[tray::order::Token]) -> TrayFly {
+        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), held: None, drag: None, grid: tray::grid::Grid::new(order), ready: false, hot: None, recall: None }
     }
 
-    pub fn for_wechat(session: crate::wechat::Session) -> TrayFly {
-        TrayFly { recall: Some(session), ..Self::new() }
+    pub fn for_wechat(session: crate::wechat::Session, order: &[tray::order::Token]) -> TrayFly {
+        TrayFly { recall: Some(session), ..Self::new(order) }
     }
 
     fn dispatch(&self, id: u32, event: Input) -> bool {
@@ -162,6 +164,18 @@ impl TrayFly {
             }
         });
         matched
+    }
+
+    fn live_pair(&self, a: Option<Target>, b: Option<Target>) -> bool {
+        let (Some(a),Some(b))=(a,b) else {return false};
+        tray::with_icons(|icons| {
+            let Some(icons)=icons else {return false};
+            let current=tray::presented(icons,Instant::now());
+            [a,b].iter().all(|target| current.iter().any(|&i| {
+                let ic=&icons[i];
+                Target::of(ic)==*target && ic.active() && ic.owner_matches()
+            }))
+        })
     }
 
     fn with_icon(&self, id: u32, f: impl FnOnce(&tray::Icon)) {
@@ -190,7 +204,8 @@ impl Content for TrayFly {
             self.dispatch(id, Input::Leave);
         }
         if self.hosted && self.ready { self.grid.remember(); }
-        tray::stop();
+        let shown: Vec<_>=self.shown.iter().flatten().map(|t|(t.hwnd,t.uid)).collect();
+        tray::stop(&shown);
     }
 
     fn period_ms(&self) -> u32 {
@@ -203,7 +218,7 @@ impl Content for TrayFly {
     }
 
     fn animating(&self) -> bool {
-        crate::flyout::motion() && self.grid.fading()
+        crate::flyout::motion() && (self.grid.fading() || self.drag.as_ref().is_some_and(Drag::moving))
     }
 
     fn tick(&mut self) {
@@ -225,15 +240,30 @@ impl Content for TrayFly {
             let visible = if self.ready { tray::presented(icons, now) } else { Vec::new() };
             if self.ready { self.grid.update(icons, &visible, elapsed); }
             let n = visible.len();
-            // header: the hovered icon's tooltip, else the title; count on the right
-            let hot_tip = self.hot.and_then(|id| self.grid.index(id.wrapping_sub(ID_ICON) as usize)).and_then(|i| icons.get(i)).map(|i| match i.tip.lines().next().map(str::trim).filter(|t| !t.is_empty()) { Some(t) => t.to_string(), None => i.name.clone() }).filter(|t| !t.is_empty());
+            let drag = self.drag.as_ref().filter(|d| d.active);
+            let hot_tip = self.hot.and_then(|id| self.grid.index(id.wrapping_sub(ID_ICON) as usize))
+                .and_then(|i| icons.get(i))
+                .map(|i| i.tip.lines().next().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(&i.name))
+                .filter(|t| !t.is_empty());
+            let title = match drag {
+                Some(d) if d.to.is_some() && d.to != Some(d.from) => crate::i18n::t("Release to place"),
+                Some(_) => crate::i18n::t("Release to cancel"),
+                None => hot_tip.unwrap_or_else(|| crate::i18n::t("Background apps")),
+            };
+            let label = drag.and_then(|d|d.to).map_or_else(||n.to_string(), |i|format!("{} / {}", i+1, self.grid.len()));
+            let cw=ui.text_w(&label,11.5,400);
             if n > 0 {
-                let cw = ui.text_w(&n.to_string(), 11.5, 400);
-                ui.text_mid(w - 2.0 - cw, 9.0, &n.to_string(), 11.5, 400, white(0x80), cw + 2.0);
+                ui.text_mid(w-2.-cw,9.,&label,11.5,400,white(160),cw+2.);
             }
-            let title = hot_tip.unwrap_or_else(|| crate::i18n::t("Background apps").into());
-            ui.text_mid(2.0, 9.0, &title, 13.0, 600, white(0xF2), w - 34.0);
-            let mut y = 22.0;
+            if n > 1 && hot_tip.is_none() && drag.is_none() {
+                let hint=crate::i18n::t("Drag to reorder");
+                let width=ui.text_w(hint,10.5,400);
+                if width + ui.text_w(title,13.,600) + cw + 26. < w {
+                    ui.text_mid(w-cw-13.-width,9.,hint,10.5,400,white(160),width+1.);
+                }
+            }
+            ui.text_mid(2.,9.,title,13.,600,white(242),w-cw-12.);
+            let mut y = TOP;
             if n == 0 && (!self.hosted || self.grid.len()==0) {
                 let msg = if !self.hosted {
                     crate::i18n::t("The notification area could not be hosted.")
@@ -246,38 +276,55 @@ impl Content for TrayFly {
                 let lh = ui.text_wrap(4.0, y, msg, 12.0, 400, white(0x80), w - 8.0);
                 return y + lh + 2.0;
             }
-            let ch = CELL - 6.0;
+            if let Some(to)=drag.and_then(|d|d.to) {
+                let (x,y)=drag::origin(to);
+                ui.fill(x+3.,y+2.,CELL-6.,ROW-4.,9.,(82,162,252,65));
+                ui.outline(x+3.,y+2.,CELL-6.,ROW-4.,9.,1.3,(117,201,255,236));
+            }
             for i in 0..self.grid.len() {
-                let (cx, cy) = ((i % 5) as f32 * CELL, y + (i / 5) as f32 * ch);
+                let (sx,sy)=drag::origin(i);
+                let (cx,cy)=drag.map_or((sx,sy),|d| d.position(i,now));
                 let Some(ic) = self.grid.index(i).and_then(|index| icons.get(index)) else {
-                    // Empty reservations are deliberately not clickable.
-                    ui.fill(cx+(CELL-16.)*0.5, cy+(ch-16.)*0.5,16.,16.,5.,white(22));
+                    ui.fill(cx+(CELL-16.)*0.5,cy+(ROW-16.)*0.5,16.,16.,5.,white(22));
                     shown.push(None);
                     continue;
                 };
+                shown.push(ic.active().then_some(Target::of(ic)));
                 let id = ID_ICON + i as u32;
-                if ic.active() && ui.hit(id, cx, cy, CELL, ch) {
-                    ui.fill(cx, cy, CELL, ch, 9.0, white(0x24));
+                if ic.active() && ui.hit(id,sx,sy,CELL,ROW) && drag.is_none() {
+                    ui.fill(cx,cy,CELL,ROW,9.,white(0x24));
                 }
-                if let Some(img) = &ic.image {
-                    let x = cx + (CELL - 20.0) / 2.0;
-                    let y = cy + (ch - 20.0) / 2.0;
-                    let alpha = if crate::flyout::motion() { self.grid.opacity(i,elapsed) } else { 1. };
+                if drag.is_some_and(|d|d.from==i) {continue;}
+                if let Some(img)=&ic.image {
+                    let x=cx+(CELL-20.)/2.;
+                    let y=cy+(ROW-20.)/2.;
+                    let alpha=if crate::flyout::motion() {self.grid.opacity(i,elapsed)} else {1.};
                     if alpha < 1. {
                         ui.layer(x,y,20.,20.,alpha,1.,[0.;4], |ui| ui.image(img,x,y,20.,20.));
                     } else {
                         ui.image(img,x,y,20.,20.);
                     }
                 }
-                shown.push(ic.active().then_some(Target::of(ic)));
             }
-            y += self.grid.len().div_ceil(5) as f32 * ch;
+            y+=self.grid.len().div_ceil(COLS) as f32 * ROW;
+            if let Some(d)=drag {
+                if let Some(img)=self.grid.index(d.from).and_then(|i|icons.get(i))
+                    .filter(|ic| ic.active() && Some(Target::of(ic))==self.held)
+                    .and_then(|ic|ic.image.as_ref()) {
+                    let x=d.at.0.clamp(17., w-17.);
+                    let y=d.at.1.clamp(TOP+16., (y-16.).max(TOP+16.));
+                    ui.fill(x-17.,y-14.,34.,34.,10.,(0,0,0,64));
+                    ui.fill(x-16.,y-16.,32.,32.,9.,(35,45,60,225));
+                    ui.outline(x-16.,y-16.,32.,32.,9.,1.,white(144));
+                    ui.image(img,x-12.,y-12.,24.,24.);
+                }
+            }
             y
         });
         self.shown = shown;
         let y=h+9.;
         ui.line(2.,y-3.,w-2.,y-3.,0.8,white(36));
-        let hover=ui.hit(ID_NATIVE,0.,y,w,34.);
+        let hover=ui.hit(ID_NATIVE,0.,y,w,34.) && self.drag.is_none();
         ui.fill(0.,y,w,34.,10.,white(if hover{46}else{19}));
         ui.glyph(17.,y+17.,'\u{ECAA}',14.,(139,203,255,255));
         ui.text_mid(32.,y+17.,crate::i18n::t("Windows notification area"),12.5,500,white(240),w-53.);
@@ -300,6 +347,7 @@ impl Content for TrayFly {
     }
 
     fn hover(&mut self, id: Option<u32>) {
+        if self.drag.is_some() { return; }
         let id = id.filter(|&i| i >= ID_ICON);
         if id == self.hot {
             return;
@@ -316,7 +364,45 @@ impl Content for TrayFly {
     fn press(&mut self, id: u32, _fx: f32) {
         self.recall = None;
         self.held = self.shown.get(id.wrapping_sub(ID_ICON) as usize).copied().flatten();
-        self.dispatch(id, Input::Press);
+    }
+
+    fn item_pointer(&mut self, event: ItemPointer) -> Option<Cmd> {
+        match event {
+            ItemPointer::Down(id,p) => {
+                self.held?;
+                let from = id.checked_sub(ID_ICON)? as usize;
+                self.drag=Some(Drag::new(from,p));
+                self.grid.freeze(true);
+                if let Some(old)=self.hot.take() { self.dispatch(old,Input::Leave); }
+            }
+            ItemPointer::Move(p) => self.drag.as_mut()?.update(p,&self.shown),
+            ItemPointer::Cancel => {
+                self.drag.take()?;
+                self.held=None;
+                self.grid.freeze(false);
+            }
+            ItemPointer::Up(p,over) => {
+                let mut d=self.drag.take()?;
+                self.grid.freeze(false);
+                d.update(p,&self.shown);
+                let id=ID_ICON+d.from as u32;
+                if !d.active && over==Some(id) {
+                    return Some(self.click(id,0.5));
+                }
+                let held=self.held.take();
+                if let Some(to)=d.to.filter(|&i| i!=d.from) {
+                    let shown = |i| self.shown.get(i).copied().flatten();
+                    // The last notification may be newer than the last paint.
+                    // Revalidate both ends against the current presented receivers.
+                    if held.is_some() && held==shown(d.from) && self.live_pair(held,shown(to)) {
+                        if let Some(order)=self.grid.move_to(d.from,to) {
+                            return Some(Cmd::TrayOrder(order));
+                        }
+                    }
+                }
+            }
+        }
+        Some(Cmd::None)
     }
 
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
@@ -327,7 +413,11 @@ impl Content for TrayFly {
         // A registration can disappear or change callback while held.
         let Some(held) = self.held.take() else { return Cmd::None };
         if self.shown.get((id-ID_ICON) as usize) != Some(&Some(held)) { return Cmd::None; }
-        if !self.dispatch(id, Input::Click) { return Cmd::None; }
+        if !self.live_pair(Some(held),Some(held)) { return Cmd::None; }
+        // Delay even WM_LBUTTONDOWN until an ordinary click is certain.
+        let mut invoked=false;
+        self.with_icon(id, |ic| { invoke_icon(ic,false); invoked=true; });
+        if !invoked {return Cmd::None;}
         // a left click usually opens the app's window: get out of its way
         Cmd::Close
     }
@@ -350,7 +440,7 @@ impl Content for TrayFly {
 
 #[test]
 fn native_tray_is_reachable_even_when_there_are_no_registered_icons(){
-    let mut panel=TrayFly::new();
+    let mut panel=TrayFly::new(&[]);
     let (_,hit)=crate::flyout::pointer_preview(&mut panel,1.25,None,None);
     assert!(hit.iter().any(|s|s.id==ID_NATIVE));
     assert!(matches!(panel.click(ID_NATIVE,0.),Cmd::NativeTray));

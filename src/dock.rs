@@ -3084,16 +3084,7 @@ impl Dock {
             }
             Do::MinimizeAll => {
                 let wins: Vec<HWND> = self.items[i].wins.iter().map(|w| w.hwnd).collect();
-                let front = self.last_app;
-                if wins.contains(&front) && !unsafe { IsIconic(front) }.as_bool() {
-                    // the app is in front: each window flies into the icon. The genie takes the front one's picture
-                    // off the screen, so let the menu that was just over it get off the screen first
-                    unsafe {
-                        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-                        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-                    }
-                    return Some(Act::Minimize { fg: front, wins });
-                }
+                // Menu commands are distinct from a direct icon click.
                 crate::genie::minimize_all(&wins);
             }
             Do::Unpin => self.unpin(i),
