@@ -1,165 +1,85 @@
-English | **[简体中文](README.zh-CN.md)** · **[便携版直接下载 (V49.7.1)](https://github.com/Yuniuy/MacDock/releases/download/v49.7.1/MacDock-V49.7.1-Windows-x64.zip)**
+English · [简体中文](README.zh-CN.md) · [Windows x64 portable ZIP](https://github.com/st-cx/MacDock/releases/download/v50.0.0/MacDock-V50.0.0-Windows-x64.zip) · [Release notes](docs/release-v50.0.0.md)
 
-# MacDock · macOS-Style Liquid Glass Dock for Windows 11
+# MacDock for Windows · v50.0.0
 
-![Windows 11](https://img.shields.io/badge/Windows-11%20x64-0078D4?logo=windows11&logoColor=white)
-![Rust](https://img.shields.io/badge/Rust-Native-CE422B?logo=rust&logoColor=white)
-![Direct3D 11](https://img.shields.io/badge/UI-Win32%20%2B%20Direct3D%2011-6E4FB8)
-[![Release](https://img.shields.io/github/v/release/Yuniuy/MacDock?label=Release&color=0A84FF)](https://github.com/Yuniuy/MacDock/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-34C759)](LICENSE)
+A native Rust Dock for Windows. It stays visible alongside desktop apps and moves out of the way for full-screen video, presentations and games. Built with Win32, tiny-skia and Direct3D 11, with glass, hover magnification, media controls, multi-monitor layouts and desktop widgets.
 
-Sweep your cursor across the dock and icons rise smoothly in a wave. When it snows, sweep across again to brush accumulated snow off the glass rim.
+![The real Dock renderer with demo apps and a synthetic backdrop](docs/preview/dock.png)
 
-**[Download Windows 11 x64 Portable · V49.7.1](https://github.com/Yuniuy/MacDock/releases/download/v49.7.1/MacDock-V49.7.1-Windows-x64.zip)** · [Release Notes & SHA-256](https://github.com/Yuniuy/MacDock/releases/tag/v49.7.1) · [Quick Start (EN)](docs/quick-start.en.txt) · [中文说明](README.zh-CN.md) · [Issues](https://github.com/Yuniuy/MacDock/issues)
+**[Download Windows x64](https://github.com/st-cx/MacDock/releases/download/v50.0.0/MacDock-V50.0.0-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.0.0/MacDock-V50.0.0-Windows-x64.zip.sha256) · [Quick start](docs/quick-start.en.txt) · [使用说明](docs/quick-start.zh-CN.txt) · [Test report in Chinese](docs/QA.zh-CN.md)
 
-Download the ZIP above, right-click and choose **Extract All**, keep the `fonts` folder alongside the executable, and double-click **`macdock.exe`**. GitHub's green **Code** button downloads source code, not the ready-to-run build. To adjust an individual app's icon size or swap its icon image, double-click **`IconTool.exe`** in the extracted folder.
+Quit older versions, extract the entire ZIP into a new writable folder, keep `fonts` alongside `macdock.exe` and launch the executable as a regular user. By default MacDock hides the Windows taskbar while running. You can turn this off in **Menu Bar**. Choose **Quit Dock** in the top-left menu or right-click an empty area of the Dock to exit.
 
-If MacDock makes your Windows 11 desktop nicer, consider giving it a **⭐ Star** in the top-right corner so you can easily find future updates — and feel free to open an [Issue](https://github.com/Yuniuy/MacDock/issues) for bug reports or feature requests.
+Window and rendering tests ran on a private Windows 11 x64 desktop. The Windows 10 22H2 x64 compatibility path still needs testing on real Windows 10 hardware. Binaries are unsigned. Compare the ZIP digest with the release asset before running it.
 
-> On first launch, MacDock hides the Windows taskbar by default. To restore it, open the top-left menu and choose **Quit Dock**. AI usage tracking is off by default. Minimized window snapshots may be cached locally for animations — see [Local Data & Network Access](#local-data--network-access) below.
+## Make it yours
 
-<p align="center"><img src="docs/cover.png" alt="MacDock — Native Liquid Glass Dock for Windows 11" width="600"></p>
+| Setting | What it does |
+|---|---|
+| Appearance | Hold Ctrl and scroll over the Dock or drag the size slider. Choose 16–128 logical pixels, 1–3× magnification and 0–24 logical pixels of inset. Long Docks fit the available space. Right-click an app for per-icon controls. |
+| Dock | Leave auto-hide and full-screen edge reveal off to keep the Dock visible with ordinary maximized apps. Hide the right-side shortcuts independently of media controls. Plain wheel events can adjust volume. |
+| Menu Bar | Select the Windows mark, Apple or a personal image. Show volume, network speed or background icons. Battery readings combine the computer and supported peripherals. |
+| Apps & pins | Read Windows pins in order, select across pages, append or confirm replacement. Undo the import while the Settings window is open. Windows pins stay untouched. |
+| Desktop | Set widget frost from 0 to 100. Edit notes and tasks with the built-in editor. Ctrl+S saves. |
+| General | Choose app grouping or individual windows, current-screen filtering, keyboard shortcuts and optional update checks. |
 
-## What's new in V49.7.1
+| Appearance | Import Windows pins |
+|:---:|:---:|
+| ![Appearance panel](docs/preview/appearance-en.png) | ![Import dialog](docs/preview/pins-en.png) |
 
-This patch prevents duplicate restore requests that could leave a maximized window at its smaller size. Thanks to @permanlin for [reporting the Chrome issue](https://github.com/Yuniuy/MacDock/issues/2).
+## Switch and organize windows
 
-Go to **Settings → General → Check for updates**. Optional automatic checks are off by default. When enabled, MacDock checks GitHub for a stable release about a minute after startup and every six hours. Select **View update** to read the notes, then choose **Download**. After the SHA-256 check, select **Install and restart**.
+![Switcher showing the close buttons](docs/preview/switcher.png)
 
-[Release notes and upgrade instructions](docs/release-v49.7.1.md)
+Hold Alt and press Tab. Shift+Tab moves back. Release Alt to activate, or Esc to cancel. With the panel visible, use ×, the middle button, Delete, W or F4 to request a normal close. Apps can still prompt to save. The first window in a group is targeted. Q asks before closing a group.
 
-## What's new in V49.6
+A dedicated keyboard thread keeps enumeration, icon loading, background capture and animation out of the key callback. Quick taps can skip the background capture. Other switchers, secure desktops and remote sessions can still affect global shortcuts. Turn off Mac-style Alt+Tab under General to restore the Windows shortcut.
 
-- Open **Settings → Desktop**, turn on **Stage Manager**, then enable **Show recent apps on the left**. The sidebar stays visible when there’s room, retreats to the edge when a window overlaps it, and hides in full screen.
-- Select a preview to switch groups. Other previews slide into place with their app icons. The selected window stays minimized until its preview reaches the saved position, avoiding a second copy behind the animation.
-- To reduce flicker when switching from the sidebar, Stage Manager briefly holds the last frame of the window area in memory while the app redraws, then fades it out. This frame is never saved to disk.
-- Scroll to expand the sidebar on landscape displays. Move away to fold it back, or scroll again mid-transition to resume browsing.
-- The redesigned Settings window groups related controls and shows a live Dock preview.
+Minimizing and restoring follows the live icon as it moves, scales or bounces. MacDock checks the previous window placement before restoring and avoids sending two restore requests for a single operation.
 
-[Full changes and testing](docs/release-v49.6.md)
+![Launchpad and a sample folder](docs/preview/apps-en.png)
 
-## V49.4.1 hotfix
+Launchpad refreshes installed apps in the background. Right-click to add to My Apps or use + for a portable EXE or shortcut. Drop one app onto another in My Apps, type a folder name and press Enter. Move apps into a folder or drag them back to the My Apps tab. Right-click a folder to rename it, or press Esc to go back. Once customized, Launchpad opens on My Apps and search still covers the entire catalog.
 
-**Shut Down…** and **Restart…** now send a native Windows request after confirmation. If the request fails, the dock displays the system error. [Hotfix notes](docs/release-v49.4.1.md)
+## Stage Manager
 
-## What's new in V49.4
+Enable it in Desktop. Move the pointer to the middle of the left edge to reveal window groups. The optional sidebar gives way to overlapping windows. Landscape previews now use a continuous, public DWM thumbnail. They slide and scale without the private perspective transform. Inaccessible or stale windows fall back to title cards.
 
-- **Music** — Right-click the left media area to select a player for this session. Hover to expand playback controls. The dock, Control Center and music widget share your choice.
-- **Fixes** — More consistent glass during focus and wallpaper changes, fewer interruptions to track details, and localized window controls. [Full release notes](docs/release-v49.4.md)
-
-## Origin & Fork Notice
-
-This repository is independently developed and maintained by **Yuniuy** as a fork of [GodrezJr2/MacDock 0.8.4](https://github.com/GodrezJr2/MacDock/tree/22c6498d3637e7d3de081573e7df2db1c25d77f4). Huge thanks to the original author **Jayson Christopher Lim** for open-sourcing MacDock. This fork retains the original copyright notice and remains under the [MIT License](LICENSE).
-
-Key changes focused on everyday Windows 11 usability:
-
-- Refined the Liquid Glass dock rendering, GPU Genie minimize with mid-animation bounce-back, desktop widgets, and interactive rain & snow effects.
-- Added automatic icon visual-size balancing based on icon silhouette and transparent padding, plus a standalone icon GUI tool and batch PowerShell script.
-- Polished multi-language UI (automatically follows Windows language for English, Simplified Chinese, and Indonesian), improved everyday app compatibility, and added tray recall for minimized WeChat windows.
-- Improved multi-monitor dock layout, icon caching, and animation rendering.
-
-**V49.7.1** is this fork's release label (the underlying Rust crate version remains `0.8.4`). This build targets **Windows 11 x64** using Rust, Win32, and Direct3D 11.
-
-Feedback, bug reports, and contributions are welcome. If you repost or feature this project in a video or article, please link back to [this fork's GitHub repository](https://github.com/Yuniuy/MacDock) so readers can find the matching build.
-
-## Things to Try First
-
-| Feature | How to try |
-| --- | --- |
-| Rain & snow on glass | Top-left menu → **Rain & Snow** → **Always snow** or **Always rain**. When set to **Weather sync**, precipitation depends on live weather data. |
-| Mid-animation Genie bounce-back | Click the active app's dock icon to minimize it, then click it again mid-animation to reverse and expand immediately. |
-| Mission Control | Press `Ctrl + Alt + F3` to pick from live window previews. The Show Desktop button on the right temporarily moves windows aside. |
-| Spotlight & unit conversion | Press `Alt + Space` and try typing `12 in to cm` or `32 f to c`. If another app claims the shortcut, click the top-bar magnifier. |
-| Desktop widgets | Top-left menu → **Edit Widgets…**. Right-click any card to configure it, including setting your city in the Weather widget. |
-| Media controls | Play audio in any player that supports Windows System Media Transport Controls, then hover the left media area on the dock to pause or skip. NetEase Cloud Music heart toggle uses a global shortcut — see [Quick Start](docs/quick-start.en.txt). |
-
-This release uses unified presets for icon size, magnification scale, and bottom margin to keep appearance settings streamlined.
-
-## Adjusting an Individual App Icon
-
-By default, MacDock uses each app's native icon and balances its perceived size from its silhouette and transparent padding, so thin-line icons naturally occupy slightly more space than solid squares. If an icon still looks too small or too large:
-
-1. Open **`IconTool.exe`**. The tool follows the Windows display language automatically (Simplified Chinese or English). Pick a pinned app or use **Browse…** to select an EXE or shortcut.
-2. Uncheck **Auto balance** to set the icon size from 50% to 100%. To use a custom image, click **Choose PNG…** and select a local PNG up to 2048 × 2048 pixels and 4 MB.
-3. Click **Save**, then quit and relaunch MacDock. To undo a change, select the app, click **Reset** and restart MacDock.
-
-Changes apply only inside the dock — Windows Explorer, Launchpad, and Alt+Tab switcher icons remain untouched. Rules match pinned entries first, then full executable paths. For Store apps or duplicate shortcut names, select them directly from the list. Rules and image copies are stored under `%APPDATA%\MacDock-Preview-V2\icon-adjustments` without modifying any app files. Resetting removes the rule while leaving the local PNG copy on disk.
-
-<details>
-<summary>Batch icon scripts and rebuilding IconTool</summary>
-
-Open Windows PowerShell 5.1 in the extracted folder or repository root. First list available targets, then replace the sample target with an exact line from the output:
+If a machine has trouble opening live previews, select **Use icons and titles instead of live previews**. An interrupted first live draw leaves a one-time recovery marker. At the next start MacDock tries to switch to title cards. If the UI is unavailable, quit all copies and run one of these from the extracted directory.
 
 ```powershell
-.\scripts\Set-DockIcon.ps1 -List
-# Resize a single pinned item while keeping its native icon
-.\scripts\Set-DockIcon.ps1 -Target 'shell:AppsFolder\Chrome' -Size 90
-# Use a custom PNG (0 = auto-balance)
-.\scripts\Set-DockIcon.ps1 -Target 'shell:AppsFolder\Chrome' -Image '.\my-icon.png' -Size 0
-# Remove the override rule
-.\scripts\Set-DockIcon.ps1 -Target 'shell:AppsFolder\Chrome' -Reset
+# Start Stage Manager with title cards
+.\macdock.exe --stage-icons
+
+# Start with Stage Manager disabled
+.\macdock.exe --no-stage
+
+# Recover taskbar, animations and parked windows after an abnormal exit
+.\macdock.exe --restore
 ```
 
-The [PowerShell script](scripts/Set-DockIcon.ps1) and [GUI tool](scripts/IconTool.cs) share [icon rules](scripts/IconRules.cs). To rebuild `IconTool.exe`, run `powershell.exe -NoProfile -File .\scripts\Build-IconTool.ps1` from the repository root (uses the .NET Framework 4.x compiler bundled with Windows). If your device policy restricts PowerShell scripts, use `IconTool.exe` from the ZIP directly.
+## Data and updates
 
-</details>
+- First launch can import basic preferences such as pins and language from `%APPDATA%\MacDock-Preview-V2\config.json`. The fork uses `%APPDATA%\MacDock-StCX`. Existing notes and tasks stay in their original directory. With both versions closed, review `notes.txt` and `tasks.txt` before copying them.
+- Animation snapshots under `%LOCALAPPDATA%\MacDock-StCX\snaps` may contain private content. For support, review `stage-start.log` for build, display scaling and renderer. Avoid sharing full configuration folders, screenshots, app histories, paths or account data.
+- Network speed and totals use local physical adapter counters since reset. Public IP lookup contacts ipify.org on demand. Open Background Apps once to refresh the available tray entries. Up to four shortcut icons can include running apps when tray entries are unavailable. Battery reporting depends on the hardware and driver.
+- Weather uses Open-Meteo. Web searches open in your browser. Local AI usage tracking and Claude account quota queries are off by default. Account quota requests use existing authorization only after you enable them.
+- Automatic update checks are off by default. General can check this fork's stable releases. Download and installation require separate actions. The updater verifies GitHub's asset digest, checks the package layout and runs the new binary's offline self-test. It attempts rollback on replacement failure.
 
-## Launcher & Main-Window Grouping
+## Build on Windows
 
-**New in V49.2.4** — MacDock inspects process relationships, installation folders, and launch entries to group launchers, sign-in dialogs, and main windows of the same app under a single dock icon. **Recent Apps** also filters out documents, web links, scripts, and common installers.
-
-Right-click a dock icon and choose **Close Current Window…** to close only one window, or choose **Quit** and confirm to close the whole group. Apps can still show save/exit prompts; if a game stops responding, exit from inside the game.
-
-## Acting on Multiple Background Apps in a Row
-
-**New in V49.2.2** — Open the top-bar **Background apps** panel and right-click any tray icon. After picking a menu action, the panel stays open so you can right-click additional icons without reopening it. Left-click an app, click outside the panel, or press `Esc` to dismiss.
-
-## Recalling WeChat from the System Tray
-
-**New in V49.2.1** — Hovering the WeChat icon in the top tray panel now highlights without triggering the unread preview popup that used to steal focus and dismiss the tray; left-click recalls WeChat and right-click opens its menu. Hover behavior for other tray apps is unchanged.
-
-Clicking the WeChat dock icon or choosing **Open** checks existing WeChat windows and tray instances first, attempting to recall the background instance (the first click may briefly open the tray). If multiple instances exist or the tray does not respond automatically, select WeChat from the tray panel. After quitting WeChat completely, clicking the icon launches it normally. `Shift + Click` and middle-click still open a new window.
-
-Window and tray behavior may vary across WeChat versions; detection and tray callbacks were tested with simulated windows and have not been verified against every logged-in WeChat release.
-
-## Quitting & Restoring the Taskbar
-
-- Quit any other running MacDock version first — versions share the single-instance identifier and user login startup entry, so avoid enabling startup on two builds at once.
-- Open the top-left menu and choose **Quit Dock**. If the menu bar is hidden, right-click the empty gap between dock icons to quit.
-- If the taskbar stays hidden after an unexpected crash, launch `macdock.exe` once more and quit normally. If it still does not return, make sure MacDock is not running, open PowerShell in the extracted folder, and run `.\macdock.exe --restore`.
-- To uninstall, uncheck **Open Dock at Login**, quit MacDock normally, and delete the extracted folder. Personal settings and notes remain in your user profile folder unless you delete them manually.
-
-## Local Data & Network Access
-
-- Settings and notes are stored in `%APPDATA%\MacDock-Preview-V2`. Although portable with no installer, it writes configuration data locally.
-- Genie animations may cache minimized window snapshots in `%LOCALAPPDATA%\MacDock-Preview-V2\snaps`. These images can contain private screen contents — never upload this cache directory to a public Issue.
-- **Show AI Usage** is off by default for new setups (existing Preview users keep their saved setting — please check the menu toggle). When enabled, MacDock reads local session logs from tools such as Claude Code, Codex, and Antigravity; disabling it stops polling. Enabling the separate Claude quota lookup uses your existing local login credentials to query Anthropic's usage endpoint.
-- The Weather widget queries Open-Meteo for city lookup and forecasts. Selecting a web search result opens your default browser. This fork does not connect to the upstream auto-updater.
-
-## Building from Source
-
-Install Rust and `rustup` on Windows 11 x64. The commands below use the Windows GNU toolchain without changing your default toolchain for other projects:
+Use stable Rust for x64 MSVC, the Visual Studio C++ Build Tools and Windows SDK. The build compiles shaders on Windows.
 
 ```powershell
-rustup toolchain install stable-x86_64-pc-windows-gnu
-cargo +stable-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu
-cargo +stable-x86_64-pc-windows-gnu build --release --locked --target x86_64-pc-windows-gnu
-Copy-Item -LiteralPath .\fonts -Destination .\target\x86_64-pc-windows-gnu\release -Recurse -Force
-.\target\x86_64-pc-windows-gnu\release\macdock.exe
+cargo test --locked -- --test-threads=1
+$env:RUSTFLAGS = '-Ctarget-feature=+crt-static'
+cargo build --release --locked --target x86_64-pc-windows-msvc
+Remove-Item Env:RUSTFLAGS
+cargo run --locked --example portable
 ```
 
-Dependencies are pinned in `Cargo.lock`. Build on Windows so the Genie HLSL shader is compiled and embedded. Some tests require a live desktop, display, or media player and are skipped by default. Runtime fonts are included in the repository; Python is not required for standard builds.
+The Rust packager writes the ZIP and its checksum to `dist` using the updater's file list. If running the built executable directly, copy `fonts` next to it. Tests involving desktop surfaces, hardware and network access are opt-in.
 
-## Credits & Licenses
+## Credits
 
-Code is licensed under the [MIT License](LICENSE), retaining upstream copyright notices. Bundled fonts follow their respective licenses: [Inter](fonts/Inter-OFL.txt) (along with Plate Display and Plate Text derived via [scripts/make_widget_faces.py](scripts/make_widget_faces.py)) and [Source Han Sans](fonts/SourceHanSans-OFL.txt) are distributed under the SIL Open Font License.
-
-Bug reports and suggestions are welcome in [Issues](https://github.com/Yuniuy/MacDock/issues). When reporting a bug, please include your Windows version, display scaling percentage, and reproduction steps, and redact any personal information from screenshots.
-
-## Support
-
-MacDock is free and open-source. If it makes your desktop nicer and you'd like to buy the author a coffee, feel free to scan below — thank you!
-
-| WeChat Pay | Alipay |
-| :---: | :---: |
-| <img src="docs/sponsor-wechat.png" alt="WeChat Pay" width="220"> | <img src="docs/sponsor-alipay.jpg" alt="Alipay" width="220"> |
+Forked from [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97), building on its localization, glass rendering, widget and multi-display work. The original [MacDock](https://github.com/GodrezJr2/MacDock/tree/22c6498d3637e7d3de081573e7df2db1c25d77f4) is by Jayson Christopher Lim. The [MIT license and copyright](LICENSE) are retained. [Inter and its Plate derivatives](fonts/Inter-OFL.txt) and [Source Han Sans CN](fonts/SourceHanSans-OFL.txt) ship with their SIL Open Font Licenses. The screenshots use MacDock's Rust renderer and a fixed set of demo apps on synthetic backgrounds.

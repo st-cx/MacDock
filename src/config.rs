@@ -1,4 +1,4 @@
-//! Preview settings use %APPDATA%\MacDock-Preview-V2\config.json, separate from the installed app.
+//! This fork keeps %APPDATA%\MacDock-StCX\config.json separate from upstream.
 
 use serde_json::{json, Map, Value};
 
@@ -18,6 +18,13 @@ pub struct Config {
     pub icon_tiles: bool,
     /// Slide the dock away until the pointer touches the bottom edge (no space reserved for it).
     pub auto_hide: bool,
+    pub quick_actions: bool,
+    pub wheel_volume: bool,
+    pub menu_logo: String,
+    pub show_volume: bool,
+    pub net_speed: bool,
+    pub inline_tray: bool,
+    pub widget_frost: f64,
     /// Red unread badges from window titles and Action Center toasts.
     pub badges: bool,
     /// Host the notification-area icons behind a ^ item in the menu bar.
@@ -60,6 +67,7 @@ pub struct Config {
     pub secondary_docks: bool,
     pub stage_manager: bool,
     pub stage_sidebar: bool,
+    pub stage_icons_only: bool,
     /// macOS-style widgets on the desktop (clock, date, battery, system).
     pub desktop_widgets: bool,
     // the widget layout is its own "Widgets" object (widget_cfg.rs), written by the widget window
@@ -131,6 +139,7 @@ pub const SPEED: (f64, f64) = (0.25, 4.0);
 pub const DOCK_GAP: (f64, f64) = (0.0, 24.0);
 
 /// `DockPosition` values, in the order Settings shows them.
+pub const LOGOS: [&str; 3] = ["windows", "apple", "custom"];
 pub const POSITIONS: [&str; 3] = ["left", "bottom", "right"];
 
 /// Screen edge the dock sits on.
@@ -150,6 +159,7 @@ impl DockEdge {
         }
     }
 
+    #[cfg(test)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Left => "left",
@@ -164,6 +174,7 @@ impl DockEdge {
     }
 
     /// Which way magnification grows: left is +X, right is −X, bottom is −Y (up).
+    #[cfg(test)]
     pub fn cross_sign(self) -> f64 {
         match self {
             Self::Left => 1.0,
@@ -173,6 +184,7 @@ impl DockEdge {
 }
 
 /// Centers of items laid out along the dock, in DIPs from the start of the content.
+#[cfg(test)]
 pub fn along_centers(widths: &[f64], gap: f64) -> Vec<f64> {
     let mut x = 0.0;
     let mut out = Vec::with_capacity(widths.len());
@@ -230,7 +242,7 @@ pub fn dir() -> String {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("macdock-test-{}", std::process::id())).to_string_lossy().into_owned();
     }
-    format!("{}\\MacDock-Preview-V2", std::env::var("APPDATA").unwrap_or_default())
+    format!("{}\\MacDock-StCX", std::env::var("APPDATA").unwrap_or_default())
 }
 
 pub fn path() -> String {
@@ -327,6 +339,13 @@ impl Default for Config {
             genie: true,
             icon_tiles: false,
             auto_hide: false,
+            quick_actions: true,
+            wheel_volume: true,
+            menu_logo: "windows".into(),
+            show_volume: true,
+            net_speed: false,
+            inline_tray: false,
+            widget_frost: 65.0,
             badges: true,
             tray_icons: true,
             menu_bar_solid: false,
@@ -354,6 +373,7 @@ impl Default for Config {
             secondary_docks: true,
             stage_manager: false,
             stage_sidebar: false,
+            stage_icons_only: false,
             genie_ms: 500.0,
             magnify_speed: 1.0,
             hide_delay_ms: 350.0,
@@ -379,34 +399,57 @@ impl Default for Config {
     }
 }
 
-/// Write config.json through a temporary file and a rename, so a crash or power cut mid-write never leaves a
-/// half-written file (which the next start would read as no config at all).
+// Serialize read/modify/replace, including independent writes by the widget and Apps windows.
+static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn write_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(data).and_then(|_| file.flush());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() { let _ = std::fs::remove_file(tmp); }
+    result
+}
+
 fn write_atomic(s: &str) {
-    let tmp = format!("{}.tmp", path());
-    if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, path()).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::write(path(), s);
+    // Never truncate a good config if the destination is temporarily locked.
+    let _ = write_file(std::path::Path::new(&path()), s.as_bytes());
+}
+
+fn initial_profile(previous: Option<Value>) -> Value {
+    let mut first = Config::default().to_value();
+    if let Some(Value::Object(old)) = previous {
+        for key in ["Pinned", "Language", "SecondaryDocks", "WindowFan", "ShowRecents",
+                    "HideTaskbar", "MenuBar", "DesktopWidgets", "Badges", "DownloadsStack",
+                    "DockBatteries", "BatteryPercent", "ReduceMotion", "Precipitation",
+                    "WinKeySpotlight", "SpotlightHotkey", "ClickCycles", "WindowDots"] {
+            if let Some(v) = old.get(key) { first[key] = v.clone(); }
+        }
     }
+    first["AppsInDock"] = Value::Bool(true);
+    first
 }
 
 impl Config {
-    fn clean_visuals(v: &mut Value) {
-        if let Some(m) = v.as_object_mut() {
-            for key in ["IconSize","Magnify","DockGap","DockPosition","IconTiles","IconOverrides",
-                "InterfaceFont","LaunchpadStyle","DockTint","DockTintColor","DockTintStrength",
-                "LiveGlass","DockLiquidGlass","Seasonal","GenieDuration","MagnifySpeed",
-                "AutoHideSpeed","AutoHideDelay","BounceUntilOpened","WindowDots","WindowPreview",
-                "MenuBarSolidWhenMaximized"] { m.remove(key); }
-        }
-    }
-
     pub fn load() -> Config {
-        let Some(c) = Self::from_value(std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()).map(|mut v| { Self::clean_visuals(&mut v); v })) else {
-            let mut c = Config::default();
-            c.extra.insert("AppsInDock".into(), Value::Bool(true));
-            c.save();
-            return c;
+        if let Some(c) = Self::from_value(read_disk()) { return c; }
+        let path = std::path::PathBuf::from(path());
+        if path.exists() {
+            // Keep malformed input available for recovery, including when the user edits JSON manually.
+            let _ = std::fs::copy(&path, path.with_extension(format!("{}.invalid", std::process::id())));
+        }
+        let previous = if cfg!(test) || path.exists() { None } else {
+            std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+                .and_then(|p| std::fs::read_to_string(p.join("MacDock-Preview-V2").join("config.json")).ok())
+                .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
         };
+        let c = Self::from_value(Some(initial_profile(previous))).unwrap_or_default();
+        c.save();
         c
     }
 
@@ -423,13 +466,18 @@ impl Config {
         b("Genie", &mut c.genie);
         b("IconTiles", &mut c.icon_tiles);
         b("AutoHide", &mut c.auto_hide);
+        b("QuickActions", &mut c.quick_actions);
+        b("WheelVolume", &mut c.wheel_volume);
+        b("ShowVolume", &mut c.show_volume);
+        b("NetSpeed", &mut c.net_speed);
+        b("InlineTray", &mut c.inline_tray);
         b("Badges", &mut c.badges);
         b("TrayIcons", &mut c.tray_icons);
         b("MenuBarSolidWhenMaximized", &mut c.menu_bar_solid);
         b("AiUsage", &mut c.ai_usage);
         b("ClaudeUsageOAuth", &mut c.claude_usage_oauth);
         b("ShowRecents", &mut c.show_recents);
-        b("YunineUpdateCheck", &mut c.update_check); // Never inherit opt-in for a different repository.
+        b("StCXUpdateCheck", &mut c.update_check); // Never inherit opt-in for a different repository.
         b("WindowFan", &mut c.window_fan);
         b("WinKeySpotlight", &mut c.win_spotlight);
         b("SpotlightHotkey", &mut c.spotlight_hotkey);
@@ -440,6 +488,7 @@ impl Config {
         b("SecondaryDocks", &mut c.secondary_docks);
         b("StageManager", &mut c.stage_manager);
         b("StageSidebar", &mut c.stage_sidebar);
+        b("StageIconsOnly",&mut c.stage_icons_only);
         b("DesktopWidgets", &mut c.desktop_widgets);
         b("AppSwitcher", &mut c.app_switcher);
         b("SwitcherThisScreen", &mut c.switcher_this_screen);
@@ -455,6 +504,8 @@ impl Config {
         b("WindowDots", &mut c.window_dots);
         b("ClickCycles", &mut c.click_cycles);
         b("MenuBarFullscreen", &mut c.menu_bar_fullscreen);
+        c.menu_logo = v.remove("MenuLogo").and_then(|x| x.as_str().map(String::from))
+            .filter(|s| LOGOS.contains(&s.as_str())).unwrap_or(c.menu_logo);
         c.precipitation = v.remove("Precipitation").and_then(|v| v.as_str().map(String::from))
             .filter(|s| matches!(s.as_str(), "weather" | "rain" | "snow" | "off"))
             .unwrap_or_else(|| if c.snow { "weather".into() } else { "off".into() });
@@ -468,6 +519,7 @@ impl Config {
                 *d = x.clamp(lo, hi);
             }
         };
+        f("WidgetFrost", &mut c.widget_frost, 0., 100.);
         f("GenieDuration", &mut c.genie_ms, GENIE_MS.0, GENIE_MS.1);
         f("MagnifySpeed", &mut c.magnify_speed, SPEED.0, SPEED.1);
         f("AutoHideDelay", &mut c.hide_delay_ms, HIDE_DELAY_MS.0, HIDE_DELAY_MS.1);
@@ -562,7 +614,7 @@ impl Config {
             "IconOverrides": self.icon_overrides,
             "Recent": self.recent,
             "ShowRecents": self.show_recents,
-            "YunineUpdateCheck": self.update_check,
+            "StCXUpdateCheck": self.update_check,
             "WindowFan": self.window_fan,
             "WinKeySpotlight": self.win_spotlight,
             "SpotlightHotkey": self.spotlight_hotkey,
@@ -604,6 +656,14 @@ impl Config {
             m.extend(f);
         }
         // written apart: one more key in the json! above overflows the macro's recursion limit
+        m.insert("StageIconsOnly".into(),json!(self.stage_icons_only));
+        m.insert("QuickActions".into(), json!(self.quick_actions));
+        m.insert("WheelVolume".into(), json!(self.wheel_volume));
+        m.insert("MenuLogo".into(), json!(self.menu_logo));
+        m.insert("ShowVolume".into(), json!(self.show_volume));
+        m.insert("NetSpeed".into(), json!(self.net_speed));
+        m.insert("InlineTray".into(), json!(self.inline_tray));
+        m.insert("WidgetFrost".into(), json!(self.widget_frost));
         m.insert("DockGap".into(), json!(self.dock_gap));
         m.insert("DockPosition".into(), json!(self.dock_position));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
@@ -611,6 +671,7 @@ impl Config {
     }
 
     pub fn save(&self) {
+        let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
         let mut val = self.to_value();
         // the widget window writes its layout on its own: keep what is on disk, not the copy read at start
         if let Some(Value::Object(disk_map)) = read_disk() {
@@ -624,22 +685,11 @@ impl Config {
             }
         }
         let _ = std::fs::create_dir_all(dir());
-        Self::clean_visuals(&mut val);
         if let Ok(s) = serde_json::to_string_pretty(&val) {
             write_atomic(&s);
         }
     }
 
-}
-
-/// The Alt+Tab "this screen only" switch as it is on disk now (read per Alt+Tab, so it applies at once).
-pub fn switcher_this_screen() -> bool {
-    read_disk().and_then(|v| v.get("SwitcherThisScreen").and_then(Value::as_bool)).unwrap_or(Config::default().switcher_this_screen)
-}
-
-/// The Alt+Tab "one entry per window" switch as it is on disk now (read per Alt+Tab, so it applies at once).
-pub fn switcher_per_window() -> bool {
-    read_disk().and_then(|v| v.get("SwitcherPerWindow").and_then(Value::as_bool)).unwrap_or(Config::default().switcher_per_window)
 }
 
 /// config.json as it is on disk now.
@@ -649,6 +699,7 @@ pub fn read_disk() -> Option<Value> {
 
 /// Set one top-level key in config.json, leaving the rest as it is on disk.
 pub fn save_key(key: &str, value: Value) {
+    let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let mut disk = read_disk().unwrap_or_else(|| Config::default().to_value());
     if let Value::Object(ref mut m) = disk {
         m.insert(key.into(), value);
@@ -760,21 +811,20 @@ mod tests {
         value["AppsInDock"]=Value::Bool(true);
         value["UpdateCheck"]=Value::Bool(true);
         assert!(!Config::from_value(Some(value.clone())).unwrap().update_check);
-        value["YunineUpdateCheck"]=Value::Bool(true);
+        value["StCXUpdateCheck"]=Value::Bool(true);
         let cfg=Config::from_value(Some(value)).unwrap();
-        assert!(cfg.update_check && cfg.to_value()["YunineUpdateCheck"]==true);
+        assert!(cfg.update_check && cfg.to_value()["StCXUpdateCheck"]==true);
     }
     #[test]
     fn stage_is_opt_in_and_survives_clean_save(){
         assert!(!Config::default().stage_manager);
         for on in [true,false]{
             let mut c=Config::default();
-            c.stage_manager=on; c.stage_sidebar=on;
+            c.stage_manager=on; c.stage_sidebar=on; c.stage_icons_only=on;
             let mut v=c.to_value();
             v["AppsInDock"]=Value::Bool(true);
-            Config::clean_visuals(&mut v);
             let saved=Config::from_value(Some(v)).unwrap();
-            assert_eq!((saved.stage_manager,saved.stage_sidebar),(on,on));
+            assert_eq!((saved.stage_manager,saved.stage_sidebar,saved.stage_icons_only),(on,on,on));
         }
     }
     #[test]
@@ -856,12 +906,21 @@ mod tests {
 }
 
 #[test]
-fn clean_preset_preserves_features() {
-    let mut v = json!({"IconSize":90,"IconTiles":true,"Magnify":2,"DockGap":25,
-        "IconOverrides":{"test":"icon.png"},"Precipitation":"rain","AutoHide":true,"AppsInDock":true});
-    Config::clean_visuals(&mut v);
-    let c = Config::from_value(Some(v)).unwrap();
-    assert_eq!((c.icon_size,c.magnify,c.dock_gap),(38.,1.55,5.));
-    assert!(c.auto_hide && !c.icon_tiles && c.icon_overrides.is_empty());
-    assert_eq!(c.precipitation,"rain");
+fn appearance_roundtrip_and_isolated_migration() {
+    let old = json!({"Pinned":["a.exe"], "AutoHide":true, "FullscreenReveal":true,
+                     "AiUsage":true, "YunineUpdateCheck":true, "MenuLogo":"bad"});
+    let mut c = Config::from_value(Some(initial_profile(Some(old)))).unwrap();
+    assert_eq!(c.pinned, ["a.exe"]);
+    assert!(!c.auto_hide && !c.fullscreen_reveal && !c.ai_usage && !c.update_check);
+    c.icon_size = 51.;
+    c.magnify = 2.25;
+    c.dock_gap = 13.;
+    c.quick_actions = false;
+    c.menu_logo = "custom".into();
+    c.widget_frost = 85.;
+    let copy = Config::from_value(Some(c.to_value())).unwrap();
+    assert_eq!((copy.icon_size, copy.magnify, copy.dock_gap), (51., 2.25, 13.));
+    assert!(!copy.quick_actions && copy.wheel_volume);
+    assert_eq!(copy.menu_logo, "custom");
+    assert_eq!(copy.widget_frost, 85.);
 }

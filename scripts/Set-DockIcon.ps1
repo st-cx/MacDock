@@ -9,7 +9,7 @@ param(
     [Parameter(ParameterSetName='Edit')][switch]$Native,
     [Parameter(ParameterSetName='Edit')][ValidateScript({$_ -eq 0 -or ($_ -ge 50 -and $_ -le 100)})][int]$Size,
     [Parameter(ParameterSetName='Reset',Mandatory=$true)][switch]$Reset,
-    [string]$DataRoot = (Join-Path $env:APPDATA 'MacDock-Preview-V2')
+    [string]$DataRoot = (Join-Path $env:APPDATA 'MacDock-StCX')
 )
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -ne 'Desktop') {

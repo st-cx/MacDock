@@ -53,6 +53,7 @@ pub enum BarEv {
     Leave,
     Up(i32),
     RightUp(i32),
+    Wheel(i32, i16),
     Timer(usize),
     AppBar(usize, isize),
     Display,
@@ -68,8 +69,8 @@ pub enum BarAct {
     Fullscreen,
     /// a menu bar setting was switched; the app saves it to config.json
     Option(BarOpt, bool),
-    /// open (or close, if it is the open one) a menu bar extra under the item spanning these screen px
-    Flyout(Extra, i32, i32),
+    /// Toggle a menu bar extra under the right edge of this item, in screen pixels.
+    Flyout(Extra, i32),
     OpenSettings,
 }
 
@@ -87,6 +88,7 @@ pub enum Extra {
     Battery,
     Wifi,
     ControlCenter,
+    Sound,
     Calendar,
     Notifications,
     Settings,
@@ -114,6 +116,9 @@ enum Item {
     Chevron,
     Ai,
     Battery,
+    Volume,
+    Speed,
+    Mini(usize),
     Net,
     Apps,
     Search,
@@ -437,7 +442,12 @@ fn startup_disabled() -> bool {
 }
 
 fn at_login() -> bool {
-    run_value().is_some() && !startup_disabled()
+    // Show a tick only for this executable. Leave a previous build's login
+    // entry untouched unless the user explicitly selects this one.
+    let Some(command)=run_value() else {return false;};
+    std::env::current_exe().is_ok_and(|path|{
+        shell::eq_ic(&path.to_string_lossy(),command.trim().trim_matches('"'))
+    }) && !startup_disabled()
 }
 
 fn set_run_value(k: HKEY) {
@@ -477,28 +487,12 @@ fn toggle_login() {
     }
 }
 
-/// At start: when "Open MacDock at Login" is on but its Run value points at an exe that is no longer there
-/// (macdock.exe moved, or unzipped again somewhere else), point it at this one, so the next login starts it (#25).
-pub fn heal_login() {
-    let Some(cmd) = run_value() else { return };
-    let path = cmd.trim().trim_matches('"');
-    if path.is_empty() || std::path::Path::new(path).is_file() {
-        return;
-    }
-    unsafe {
-        let mut k = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &mut k).is_ok() {
-            set_run_value(k);
-            let _ = RegCloseKey(k);
-        }
-    }
-}
-
 // ------------------------------------------------------------------ window
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let x = (l.0 & 0xFFFF) as i16 as i32;
     match msg {
+        WM_MOUSEWHEEL => push(Ev::Bar(BarEv::Wheel(x, (w.0 >> 16) as i16))),
         WM_MOUSEMOVE => push(Ev::Bar(BarEv::Move(x,(l.0>>16) as i16 as i32))),
         WM_LBUTTONDOWN => push(Ev::Bar(BarEv::Down(x))),
         WM_MOUSELEAVE => push(Ev::Bar(BarEv::Leave)),
@@ -678,6 +672,14 @@ pub struct MenuBar {
 
     battery: Option<(u8, bool, bool)>,
     net: Net,
+    logo: String,
+    custom_logo: Option<Pixmap>,
+    show_volume: bool,
+    net_speed: bool,
+    inline_tray: bool,
+    rates: [String; 2],
+    apps: Vec<crate::tray::Shortcut>,
+    peripheral: bool,
     tracking: bool,
     dirty: bool,
     pub auto_hide_dock: bool,
@@ -700,9 +702,40 @@ impl MenuBar {
             ai, ai_gen: u64::MAX, ai_pct: None, ai_available: false, ai_active: false,
             surface: None, dark_text: false, slots: Vec::new(), light:BarLight::default(), hover: None, open: None, target: HWND::default(),
             profile: AppMenu::Generic, target_pid:0, app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), battery: b, net: n,
+            logo: "windows".into(), custom_logo: None,
+            show_volume: false, net_speed: false, inline_tray: false,
+            rates: Default::default(), apps: Vec::new(), peripheral: false,
             tracking: false, dirty: true, auto_hide_dock: false, effect: 0,
             solid_opt: false, covered: false, solid_mix: 0.0, solid_dark: false, reduce_motion: false,
         }
+    }
+
+    pub fn configure_status(&mut self, cfg:&crate::config::Config) {
+        self.show_volume = cfg.show_volume;
+        self.net_speed = cfg.net_speed;
+        if self.net_speed { self.rates = crate::net_stats::rates(crate::net_stats::sample(true)); }
+        self.inline_tray = cfg.inline_tray;
+        crate::tray::inline(cfg.inline_tray);
+        if !cfg.inline_tray { self.apps.clear(); }
+        self.dirty = true;
+        self.end_light();
+    }
+
+    fn sync_apps(&mut self, dock:&crate::dock::Dock) {
+        if !self.inline_tray { return; }
+        let apps = dock.menu_apps();
+        if self.apps.len() != apps.len() || self.apps.iter().zip(&apps).any(|(a,b)|
+            a.pid != b.pid || a.window != b.window || !std::rc::Rc::ptr_eq(&a.image,&b.image)) {
+            self.apps = apps;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_logo(&mut self, name: &str) {
+        self.logo = name.into();
+        self.custom_logo = if name == "custom" { gfx::image_file(&logo_path(), 128) } else { None };
+        self.dirty = true;
+        self.end_light();
     }
 
     pub fn start(&mut self) {
@@ -877,6 +910,18 @@ impl MenuBar {
         if !self.tracking && self.open.is_none() && !self.light.ticking && !self.dirty {
             self.surface=None;
         }
+        if self.net_speed {
+            let rates = crate::net_stats::rates(crate::net_stats::sample(true));
+            if self.rates != rates {
+                self.rates = rates;
+                self.dirty = true;
+            }
+        }
+        let peripheral=crate::wireless::available();
+        if self.peripheral != peripheral {
+            self.peripheral = peripheral;
+            self.dirty = true;
+        }
         let c = clock_text();
         if c != self.clock {
             self.clock = c;
@@ -918,7 +963,7 @@ impl MenuBar {
         }
     }
 
-    pub fn handle(&mut self, e: BarEv) -> Option<BarAct> {
+    pub fn handle(&mut self, e: BarEv, dock: &crate::dock::Dock) -> Option<BarAct> {
         match e {
             BarEv::Down(x) => {
                 if self.light_slot(self.slot_at(x)).is_some(){
@@ -962,15 +1007,25 @@ impl MenuBar {
                 let i = self.slot_at(x)?;
                 return self.click(i);
             }
+            BarEv::Wheel(x, delta) => {
+                if self.slot_at(x).is_some_and(|i| self.slots[i].item == Item::Volume) {
+                    crate::sysctl::scroll_volume(delta);
+                }
+            }
             BarEv::RightUp(x) => {
                 let i = self.slot_at(x)?;
                 match self.slots[i].item {
                     Item::Battery => shell::launch("ms-settings:batterysaver"),
-                    Item::Net => shell::launch("ms-settings:network-wifi"),
+                    Item::Mini(k) => if let Some(app)=self.apps.get(k) { app.invoke(true); },
+                    Item::Volume => shell::launch("ms-settings:sound"),
+                    Item::Net | Item::Speed => shell::launch("ms-settings:network-wifi"),
                     _ => {}
                 }
             }
-            BarEv::Timer(TIMER_TICK) => self.tick(),
+            BarEv::Timer(TIMER_TICK) => {
+                self.sync_apps(dock);
+                self.tick();
+            }
             BarEv::Timer(TIMER_DISPLAY) => {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_DISPLAY);
@@ -1091,7 +1146,7 @@ impl MenuBar {
     pub fn set_open_extra(&mut self, e: Option<Extra>) {
         let want = e.and_then(|e| {
             self.slots.iter().position(|s| {
-                matches!((s.item, e), (Item::Chevron, Extra::Tray) | (Item::Ai, Extra::Ai) | (Item::Battery, Extra::Battery) | (Item::Net, Extra::Wifi) | (Item::Cc, Extra::ControlCenter) | (Item::Clock, Extra::Calendar) | (Item::Apps, Extra::Launchpad) | (Item::Search, Extra::Spotlight))
+                matches!((s.item, e), (Item::Chevron, Extra::Tray) | (Item::Ai, Extra::Ai) | (Item::Battery, Extra::Battery) | (Item::Net, Extra::Wifi) | (Item::Volume, Extra::Sound) | (Item::Cc, Extra::ControlCenter) | (Item::Clock, Extra::Calendar) | (Item::Apps, Extra::Launchpad) | (Item::Search, Extra::Spotlight))
             })
         });
         if want != self.open {
@@ -1108,6 +1163,7 @@ impl MenuBar {
             Extra::Ai => Item::Ai,
             Extra::Battery => Item::Battery,
             Extra::Wifi => Item::Net,
+            Extra::Sound => Item::Volume,
             Extra::ControlCenter => Item::Cc,
             Extra::Calendar | Extra::Notifications => Item::Clock,
             Extra::Settings => Item::Logo,
@@ -1132,17 +1188,19 @@ impl MenuBar {
 
     fn click(&mut self, i: usize) -> Option<BarAct> {
         let s = &self.slots[i];
-        let (l, r) = (self.px(s.x), self.px(s.x + s.w));
+        let r = self.px(s.x + s.w);
         match s.item {
             Item::Logo | Item::App | Item::Menu(_) => return self.show_menu(i),
-            Item::Chevron => return Some(BarAct::Flyout(Extra::Tray, l, r)),
-            Item::Ai => return Some(BarAct::Flyout(Extra::Ai, l, r)),
-            Item::Battery => return Some(BarAct::Flyout(Extra::Battery, l, r)),
-            Item::Net => return Some(BarAct::Flyout(Extra::Wifi, l, r)),
-            Item::Cc => return Some(BarAct::Flyout(Extra::ControlCenter, l, r)),
-            Item::Search => return Some(BarAct::Flyout(Extra::Spotlight, l, r)),
-            Item::Apps => return Some(BarAct::Flyout(Extra::Launchpad, l, r)),
-            Item::Clock => return Some(BarAct::Flyout(Extra::Calendar, l, r)),
+            Item::Chevron => return Some(BarAct::Flyout(Extra::Tray, r)),
+            Item::Ai => return Some(BarAct::Flyout(Extra::Ai, r)),
+            Item::Battery => return Some(BarAct::Flyout(Extra::Battery, r)),
+            Item::Net | Item::Speed => return Some(BarAct::Flyout(Extra::Wifi, r)),
+            Item::Volume => return Some(BarAct::Flyout(Extra::Sound, r)),
+            Item::Mini(k) => {self.apps.get(k)?.invoke(false); None}
+            Item::Cc => return Some(BarAct::Flyout(Extra::ControlCenter, r)),
+            Item::Search => return Some(BarAct::Flyout(Extra::Spotlight, r)),
+            Item::Apps => return Some(BarAct::Flyout(Extra::Launchpad, r)),
+            Item::Clock => return Some(BarAct::Flyout(Extra::Calendar, r)),
         }
     }
 
@@ -1351,7 +1409,7 @@ impl MenuBar {
             }
             Do::Raise(h, pid) => if pid != 0 && shell::window_pid(h) == pid { shell::activate(h); },
             Do::Overview => return Some(BarAct::Overview),
-            Do::Notifications =>return Some(BarAct::Flyout(Extra::Notifications,0,unsafe{GetSystemMetrics(SM_CXSCREEN)}-10)),
+            Do::Notifications =>return Some(BarAct::Flyout(Extra::Notifications,unsafe{GetSystemMetrics(SM_CXSCREEN)}-10)),
             Do::KeysNow(k) => key(k),
             Do::Launch(t) => shell::launch(t),
             Do::HideApp | Do::QuitApp | Do::HideOthers => {
@@ -1445,7 +1503,7 @@ impl MenuBar {
     }
 
     fn glyph_font(&self, px: f64) -> Font {
-        Font { face: gfx::ICONS, px: (px * self.dpi).round() as i32, weight: 400 }
+        Font { face: gfx::icon_face(), px: (px * self.dpi).round() as i32, weight: 400 }
     }
 
     fn text_w(&self, s: &str, f: Font) -> f64 {
@@ -1466,6 +1524,9 @@ impl MenuBar {
             Item::Logo => 15.0,
             Item::App => self.text_w(self.display_app_name(), self.font(600)),
             Item::Menu(m) => self.text_w(bar_caption(m), self.font(500)),
+            Item::Volume => self.text_w("\u{E995}", self.glyph_font(16.)),
+            Item::Speed => 71.,
+            Item::Mini(_) => 17.,
             Item::Chevron => 18.,
             Item::Ai => 19.,
             Item::Battery => {
@@ -1490,14 +1551,16 @@ impl MenuBar {
             slots.push(Slot { item: it, x: x + GAP, w });
             x += w + GAP * 2.0;
         }
-        let mut right = vec![];
+        let mut right:Vec<_> = (0..self.apps.len()).map(Item::Mini).collect();
         if self.tray {
             right.push(Item::Chevron);
         }
         if self.ai {
             right.push(Item::Ai);
         }
-        if self.battery.is_some() {
+        if self.net_speed {right.push(Item::Speed);}
+        if self.show_volume {right.push(Item::Volume);}
+        if self.battery.is_some() || self.peripheral {
             right.push(Item::Battery);
         }
         right.extend([Item::Net, Item::Apps, Item::Search, Item::Cc, Item::Clock]);
@@ -1505,12 +1568,20 @@ impl MenuBar {
         for it in right.into_iter().rev() {
             let w = self.content_w(it) + PAD_X * 2.0;
             let gap=if matches!(it,Item::Clock|Item::Battery){2.5}else{0.5};
+            if x-w-2.*gap < slots[0].x+slots[0].w+GAP {continue;}
             x -= w + gap;
             slots.push(Slot { item: it, x, w });
             x -= gap;
         }
         // Right-hand status controls take priority over trailing menus on narrow displays.
         slots.retain(|s| !matches!(s.item, Item::Menu(_) | Item::App) || s.x + s.w + GAP <= x);
+        // A new clock width or a peripheral unplug must never retarget a highlighted item.
+        let relocated = |index: usize| {
+            let item = self.slots.get(index)?.item;
+            slots.iter().position(|s| s.item == item)
+        };
+        self.open = self.open.and_then(relocated);
+        self.hover = self.hover.and_then(relocated);
         self.slots = slots;
     }
 
@@ -1540,6 +1611,11 @@ impl MenuBar {
         if snap && self.light.ticking {
             unsafe{let _=KillTimer(self.hwnd,TIMER_LIGHT);}
             self.light.ticking=false;
+        }
+        if sf.w != bg.width() || sf.h != bg.height() {
+            self.end_light();
+            self.dirty=true;
+            return;
         }
         sf.bytes().copy_from_slice(bg.data());
         let d=self.dpi as f32;
@@ -1606,7 +1682,11 @@ impl MenuBar {
             let mid = H as f32 / 2.0 * dpi;
             match s.item {
                 Item::Logo => {
-                    draw_logo(&mut content, cx, mid, dpi);
+                    if self.logo == "apple" {
+                        draw_logo(&mut content, cx, mid, dpi);
+                    } else if self.custom_logo.is_none() {
+                        draw_windows(&mut content, cx, mid, dpi);
+                    }
 
                 }
                 Item::App => self.draw_text(&mut content, self.display_app_name(), self.font(600), cx, mid),
@@ -1628,8 +1708,19 @@ impl MenuBar {
                     let gx = cx + if t.is_empty(){0.}else{(self.text_w(&t,self.font(400)) as f32+6.)*dpi};
                     if let Some((pct, ac, charging)) = self.battery {
                         draw_battery(&mut content, gx, mid - 6.25 * dpi, 26.0 * dpi, 12.5 * dpi, pct, ac, charging);
+                    } else {
+                        self.draw_text(&mut content, "\u{E83F}", self.glyph_font(17.), cx+4.*dpi, mid);
                     }
                 }
+                Item::Volume => self.draw_text(&mut content, "\u{E995}", self.glyph_font(16.), cx, mid),
+                Item::Speed => {
+                    let font = Font {face:gfx::ui_face(),px:(10.*dpi).round() as i32,weight:500};
+                    for (j,rate) in self.rates.iter().enumerate() {
+                        let offset = (71. - self.text_w(rate,font)).max(0.) as f32;
+                        self.draw_text(&mut content,rate,font,cx+offset*dpi,mid+(j as f32-0.5)*12.*dpi);
+                    }
+                }
+                Item::Mini(_) => {}
                 Item::Net => match self.net {
                     Net::Wired => draw_wired(&mut content,cx,mid,dpi),
                     Net::Wifi(b) => draw_wifi(&mut content, cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, b, false),
@@ -1682,6 +1773,17 @@ impl MenuBar {
             }
             gfx::blur(&mut shadow, 2.0 * dpi);
             pm.draw_pixmap(0, (0.5 * dpi).round() as i32, shadow.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        // Keep the original image colours, including whites, even when text is automatically inverted.
+        for slot in &self.slots {
+            if let Item::Mini(k) = slot.item {
+                if let Some(app)=self.apps.get(k) {
+                    draw_image(&mut content,&app.image,(slot.x+PAD_X) as f32*dpi,h as f32/2.,17.*dpi);
+                }
+            }
+        }
+        if let (Some(icon), Some(slot)) = (&self.custom_logo, self.slots.first()) {
+            draw_image(&mut content, icon, (slot.x + PAD_X) as f32 * dpi, h as f32 / 2., 15. * dpi);
         }
         pm.draw_pixmap(0, 0, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         if self.open.is_none() && self.light_slot(self.hover).is_some() && self.surface.is_some() {
@@ -1924,6 +2026,50 @@ unsafe fn covers(h: HWND, m: RECT, bar_px: i32, primary: windows::Win32::Graphic
     let mut cloaked = 0u32;
     let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
     cloaked == 0
+}
+
+fn logo_path() -> String {
+    format!("{}\\menu-logo.png", crate::config::dir())
+}
+
+pub fn choose_logo(owner: HWND) -> bool {
+    let Some(file) = shell::pick_icon_file(owner) else { return false };
+    let ext = std::path::Path::new(&file).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let image = match ext.as_str() {
+        "lnk" | "exe" | "dll" => shell::icon(&file, 128),
+        _ => gfx::image_file(&file, 128),
+    };
+    let path = logo_path();
+    let tmp = format!("{path}.new.png");
+    let _ = std::fs::create_dir_all(crate::config::dir());
+    if let Some(img) = image {
+        if gfx::save_icon(&tmp, &img) && std::fs::rename(&tmp, &path).is_ok() {
+            return true;
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let msg = shell::wide(crate::i18n::t("Choose a readable image or app icon."));
+    unsafe { MessageBoxW(owner, windows::core::PCWSTR(msg.as_ptr()), windows::core::w!("MacDock"), MB_OK | MB_ICONWARNING); }
+    false
+}
+
+fn draw_image(pm: &mut Pixmap, icon: &Pixmap, x: f32, mid: f32, size: f32) {
+    let f = size / icon.width().max(icon.height()) as f32;
+    let tf = Transform::from_scale(f,f).post_translate(
+        (x + (size - icon.width() as f32 * f) * 0.5).round(),
+        (mid - icon.height() as f32 * f * 0.5).round());
+    let ink = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+    pm.draw_pixmap(0,0,icon.as_ref(),&ink,tf,None);
+}
+
+fn draw_windows(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
+    let edge = (15.*dpi).round();
+    let pane = ((edge - (1.2*dpi).max(1.)) / 2.).floor();
+    for (i, j) in [(0.,0.),(1.,0.),(0.,1.),(1.,1.)] {
+        if let Some(path) = gfx::rrect(x.round()+i*(edge-pane), (mid-edge/2.).round()+j*(edge-pane), pane, pane, 0.45*dpi) {
+            pm.fill_path(&path,&white(255),FillRule::Winding,Transform::identity(),None);
+        }
+    }
 }
 
 fn draw_logo(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {

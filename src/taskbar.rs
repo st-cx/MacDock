@@ -1,21 +1,43 @@
 //! Hides the Windows taskbar while the dock runs and puts it back exactly as it was (port of Taskbar.cs).
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicIsize,Ordering};
+use std::path::PathBuf;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetClassNameW, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, ShowWindowAsync, SW_HIDE,
+    FindWindowExW, GetClassNameW, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, ShowWindowAsync, SW_HIDE,
     SW_SHOW,
 };
 
 const ABS_AUTOHIDE: isize = 1;
+// A panic can occur on any worker thread. Keep the actual original setting
+// process-wide. -1 means we have not touched Explorer.
+static ORIGINAL:AtomicIsize=AtomicIsize::new(-1);
+fn hidden()->bool{ORIGINAL.load(Ordering::Acquire)>=0}
+fn journal()->PathBuf{PathBuf::from(crate::config::dir()).join("taskbar-state.txt")}
+fn saved()->Option<isize>{
+    let value=std::fs::read_to_string(journal()).ok()?;
+    value.trim().parse().ok().filter(|n| (0..=3).contains(n))
+}
+fn prior_state(current:isize,previous:Option<isize>)->isize{
+    // A previous forced exit can leave auto-hide set. Conversely, if the
+    // user has since turned auto-hide off, preserve that more recent choice.
+    if current&ABS_AUTOHIDE!=0{previous.unwrap_or(current)&3}else{current&3}
+}
+#[test]
+fn recovery_preserves_the_users_autohide_preference(){
+    assert_eq!(prior_state(3,None),3);
+    assert_eq!(prior_state(3,Some(2)),2);
+    assert_eq!(prior_state(0,Some(1)),0);
+    assert_eq!(prior_state(1,Some(1)),1);
+    assert_eq!(prior_state(1,Some(0)),0);
+}
 
 thread_local! {
-    static HIDDEN: Cell<bool> = const { Cell::new(false) };
-    static ORIGINAL: Cell<isize> = const { Cell::new(0) };
     /// the show-event hook on Explorer's process and that process id (Explorer restarts get a new one)
     static WATCH: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
 }
@@ -33,7 +55,7 @@ fn is_bar(h: HWND) -> bool {
 /// Explorer shows the taskbar again on its own (leaving a fullscreen app, minimizing one, display changes):
 /// hide it the moment that happens instead of waiting for the next refresh tick, so it never flashes.
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj == 0 && !h.0.is_null() && HIDDEN.get() && is_bar(h) {
+    if obj == 0 && !h.0.is_null() && hidden() && is_bar(h) {
         let _ = ShowWindowAsync(h, SW_HIDE);
     }
 }
@@ -140,8 +162,10 @@ pub fn hide() {
     unsafe {
         let mut d = data(main, 0);
         let state = appbar_message(ABM_GETSTATE, &mut d) as isize;
-        if !HIDDEN.get() {
-            ORIGINAL.set(state);
+        if !hidden() {
+            let original=prior_state(state,saved());
+            ORIGINAL.store(original,Ordering::Release);
+            let _=crate::config::write_file(&journal(),original.to_string().as_bytes());
         }
         // autohide so the taskbar stops reserving space, then hide it outright. Only send the state when it
         // differs: every ABM_SETSTATE makes Explorer re-show the bar a moment later.
@@ -154,31 +178,34 @@ pub fn hide() {
             let _ = ShowWindowAsync(b, SW_HIDE);
         }
     }
-    HIDDEN.set(true);
     watch(main);
 }
 
 /// Explorer re-shows the taskbar after restarts or display changes.
 pub fn keep_hidden() {
-    if HIDDEN.get() && bars().into_iter().any(|b| unsafe { IsWindowVisible(b) }.as_bool()) {
+    if hidden() && bars().into_iter().any(|b| unsafe { IsWindowVisible(b) }.as_bool()) {
         hide();
     }
 }
 
 /// `force` (the --restore escape hatch) puts the taskbar back even if this process never hid it.
 pub fn restore(force: bool) {
-    let hidden = HIDDEN.get();
-    if !hidden && !force {
+    let original=ORIGINAL.swap(-1,Ordering::AcqRel);
+    if original<0 && !force {
         return;
     }
     unwatch();
     let Some((main, _)) = main_bar() else { return };
     unsafe {
-        let mut d = data(main, if hidden { ORIGINAL.get() } else { 0 });
-        appbar_message(ABM_SETSTATE, &mut d);
+        let mut d = data(main,if original>=0 {original} else {saved().unwrap_or(0)});
+        if appbar_message(ABM_SETSTATE, &mut d)!=0 {let _=std::fs::remove_file(journal());}
         for b in bars() {
-            let _ = ShowWindow(b, SW_SHOW);
+            let _ = ShowWindowAsync(b, SW_SHOW);
         }
     }
-    HIDDEN.set(false);
+}
+
+/// Run after acquiring the singleton, only when the user wants the Windows taskbar.
+pub fn recover_if_needed(){
+    if saved().is_some(){restore(true);}
 }

@@ -2,7 +2,7 @@
 //!
 //! The window keeps its own copy of the config for drawing and sends each change to the app as
 //! `Ev::Settings`; the app writes it into the dock's config (the one that gets saved) and redoes what
-//! depends on it. Menu bar, desktop widgets, the Alt+Tab switcher and the Claude login option are set up at
+//! depends on it. Menu bar, desktop widgets and the Claude login option are set up at
 //! start, so changing them lights up "Restart MacDock". Close / minimize / full screen are macOS traffic
 //! lights; the title row drags the window.
 
@@ -20,9 +20,17 @@ use crate::{push, Ev};
 pub enum Key {
     Stage,
     StageSidebar,
+    StageIconsOnly,
     IconSize,
     Magnify,
     AutoHide,
+    QuickActions,
+    WheelVolume,
+    MenuLogo,
+    ShowVolume,
+    NetSpeed,
+    InlineTray,
+    WidgetFrost,
     Recents,
     WindowFan,
     Downloads,
@@ -85,6 +93,7 @@ pub enum Key {
 pub enum Change {
     /// a switch (value 0/1), a slider value or a choice; `done` is false while a slider is still being dragged
     Set(Key, f64, bool),
+    Pins(Vec<String>),
     ResetAnimations,
     /// every setting in this window back to its default (pinned apps, icons and widget layout stay)
     ResetAll,
@@ -100,12 +109,11 @@ const STYLE_NAMES: [&str; 2] = ["Apps window", "Full screen"];
 pub const EFFECTS: [&str; 4] = ["weather", "rain", "snow", "off"];
 pub const EFFECT_NAMES: [&str; 4] = ["Weather sync", "Always rain", "Always snow", "Off"];
 const SEASONS: [&str; 3] = ["auto", "on", "off"];
-const SEASON_NAMES: [&str; 3] = ["December", "On", "Off"];
 const PREVIEWS: [&str; 2] = ["fan", "picker"];
 const PREVIEW_NAMES: [&str; 2] = ["Fan", "Previews"];
 const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
-const CHOICES: [Key; 6] = [Key::Snow, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview];
+const CHOICES: [Key; 7] = [Key::Snow, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview, Key::MenuLogo];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
@@ -220,8 +228,26 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             return changed;
         }
         Key::StageSidebar => Some(&mut c.stage_sidebar),
+        Key::StageIconsOnly => Some(&mut c.stage_icons_only),
         Key::Stage => Some(&mut c.stage_manager),
         Key::AutoHide => Some(&mut c.auto_hide),
+        Key::QuickActions => Some(&mut c.quick_actions),
+        Key::WheelVolume => Some(&mut c.wheel_volume),
+        Key::ShowVolume => Some(&mut c.show_volume),
+        Key::NetSpeed => Some(&mut c.net_speed),
+        Key::InlineTray => Some(&mut c.inline_tray),
+        Key::MenuLogo => {
+            let name = config::LOGOS[(v.round() as usize).min(config::LOGOS.len() - 1)];
+            let changed = c.menu_logo != name;
+            c.menu_logo = name.into();
+            return changed;
+        }
+        Key::WidgetFrost => {
+            let n = v.round().clamp(0., 100.);
+            let changed = c.widget_frost != n;
+            c.widget_frost = n;
+            return changed;
+        }
         Key::Recents => Some(&mut c.show_recents),
         Key::WindowFan => Some(&mut c.window_fan),
         Key::Downloads => Some(&mut c.downloads_stack),
@@ -278,13 +304,14 @@ pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
     all.stage_manager=true;
     all.menu_bar=true;
     all.ai_usage=true;
+    all.dock_tint="color".into();
     all.app_switcher=true;
     let mut keys=Vec::new();
     for pane in 0..PANES.len(){
         for (_,rows) in pane_groups(pane,&all){
             for row in rows{
                 match row{
-                    Row::Switch(k,_)|Row::Choice(k,..)|Row::Dropdown(k)=>keys.push(k),
+                    Row::Switch(k,_)|Row::Choice(k,..)|Row::Dropdown(k)|Row::Slider(k,..)|Row::Menu(k,..)=>keys.push(k),
                     _=>{}
                 }
             }
@@ -298,12 +325,12 @@ pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
 
 /// Set up once at start: a change only takes effect after a restart.
 fn needs_restart(k: Key) -> bool {
-    matches!(k, Key::MenuBar | Key::Widgets | Key::Switcher | Key::ClaudeOAuth)
+    matches!(k, Key::MenuBar | Key::Widgets | Key::ClaudeOAuth)
 }
 
 /// The restart-only settings, in the order `Settings::started` keeps them.
-fn restart_state(c: &Config) -> [bool; 4] {
-    [c.menu_bar, c.desktop_widgets, c.app_switcher, c.claude_usage_oauth]
+fn restart_state(c: &Config) -> [bool; 3] {
+    [c.menu_bar, c.desktop_widgets, c.claude_usage_oauth]
 }
 
 enum Row {
@@ -320,7 +347,24 @@ enum Row {
     Swatches(Key, &'static str),
 }
 
+const ID_IMPORT: u32 = 300;
+const ID_CANCEL_PINS: u32 = 301;
+const ID_ADD_PINS: u32 = 302;
+const ID_REPLACE_PINS: u32 = 303;
+const ID_PREV_PINS: u32 = 304;
+const ID_NEXT_PINS: u32 = 305;
+const ID_UNDO_PINS: u32 = 306;
+const ID_ADD_EXE: u32 = 307;
+const ID_ALL_PINS: u32 = 308;
+const ID_PIN: u32 = 320;
+const PIN_PAGE: usize = 7;
+
 const ID_CHECK: u32 = 116;
+const ID_UPDATE_BACK:u32=440;
+const ID_UPDATE_DOWNLOAD:u32=441;
+const ID_UPDATE_INSTALL:u32=442;
+const ID_UPDATE_CANCEL:u32=443;
+const ID_UPDATE_RETRY:u32=444;
 const ID_RESTART: u32 = 100;
 const ID_RESET_ALL: u32 = 103;
 const ID_OVERVIEW:u32=105;
@@ -345,7 +389,8 @@ const INSET: f32 = 16.0;
 const TITLE_H: f32 = 22.0;
 
 /// Navigation order and localized titles.
-const PANES: [&str;4]=["Dock","Menu Bar","Desktop","General"];
+const PANES: [&str; 7] = ["Dock", "Menu Bar", "Desktop", "General", "Appearance", "Apps & pins", "Motion"];
+const NAV: [usize; PANES.len()] = [0, 4, 6, 1, 5, 2, 3];
 const ID_PANE: u32 = 120; // 120 + page
 const SIDE_W: f32 = 170.0;
 /// Reserve enough space for all twelve Dock switches at the same window height.
@@ -364,19 +409,20 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
     match p {
         0 => {
             v.push(("Dock behavior",vec![
-                S(AutoHide,"Automatically hide the dock"),
+                S(AutoHide,"Hide even outside full screen"),
                 S(FullscreenReveal,"Reveal Dock at the edge in full screen"),
                 S(SecondaryDocks,"Bottom dock on every monitor"),
                 S(WindowFan,"Preview windows on hover"),
                 S(ClickCycles,"Click cycles through an app's windows"),
+                S(WheelVolume,"Scroll over the Dock to change volume"),
             ]));
             v.push(("Dock items",vec![
                 S(Recents,"Show recent apps"), S(Downloads,"Show Downloads stack"),
                 S(Batteries,"Show battery when a supported device connects"), S(Badges,"Notification badges"),
             ]));
-            v.push(("Animation",vec![
-                S(Genie,"Animate minimize and restore"),
-                S(LaunchBounce,"Bounce icons while apps open"), S(ReduceMotion,"Reduce motion"),
+            v.push(("Shortcuts", vec![
+                S(QuickActions, "Show right-side quick actions"),
+                S(WindowDots, "One indicator per window"),
             ]));
         }
         1 => {
@@ -385,8 +431,48 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 bar.push(S(MenuBarFullscreen,"Keep menu bar over non-exclusive full screen"));
                 bar.push(S(BatteryPct,"Battery percentage"));
                 bar.push(S(TrayIcons,"Background apps button"));
+                bar.push(S(InlineTray,"Show background app icons"));
+                bar.push(S(ShowVolume,"Volume control"));
+                bar.push(S(NetSpeed,"Show network speed"));
             }
             v.push(("Status area",bar));
+            if c.menu_bar {
+                v.push(("Menu appearance", vec![
+                    Row::Choice(MenuLogo, "Menu icon", &["Windows", "Apple", "Choose image…"]),
+                    S(MenuBarSolid, "Solid bar over maximized windows"),
+                ]));
+            }
+            v.push(("Windows taskbar",vec![S(HideTaskbar,"Hide the Windows taskbar")]));
+        }
+        2 => {
+            let mut group=vec![S(Stage,"Stage Manager")];
+            if c.stage_manager {
+                group.push(S(StageSidebar,"Show recent apps on the left"));
+                group.push(S(StageIconsOnly,"Use icons and titles instead of live previews"));
+                group.push(Row::Note(if c.stage_sidebar{"The sidebar steps aside for overlapping windows. Scroll to browse groups."}else{"Move to the middle of the left edge to reveal window groups."}));
+            }
+            v.push(("Window groups",group));
+            v.push(("Widgets",vec![S(Widgets,"Desktop widgets"),
+                Row::Slider(WidgetFrost, "Frosted glass strength", 0., 100.)]));
+            v.push(("Weather effects",vec![Row::Choice(Snow,"Mode",&EFFECT_NAMES)]));
+        }
+        4 => {
+            v.push(("Size and position", vec![
+                Row::Slider(IconSize, "Icon size", config::ICON_SIZE.0, config::ICON_SIZE.1),
+                Row::Slider(Magnify, "Magnification", config::MAGNIFY.0, config::MAGNIFY.1),
+                Row::Slider(DockGap, "Distance from screen edge", 0., config::DOCK_GAP.1),
+                Row::Menu(DockPosition, "Position on screen", &POS_NAMES),
+                Row::Note("Hold Ctrl and scroll over the Dock to resize the icons."),
+            ]));
+            let mut rows = vec![Row::Choice(DockTint, "Glass tint", &TINT_NAMES)];
+            if c.dock_tint == "color" { rows.push(Row::Swatches(DockTintColor, "Colour")); }
+            if c.dock_tint != "none" { rows.push(Row::Slider(DockTintStrength, "Tint strength", 0., 1.)); }
+            rows.extend([S(LiveGlass, "Show live windows through glass"), S(Tiles, "Use rounded icon tiles")]);
+            v.push(("Material", rows));
+        }
+        5 => {
+            v.push(("Apps", vec![Row::Choice(LaunchpadStyle, "Launchpad", &STYLE_NAMES),
+                Row::Choice(WindowPreview, "Window previews", &PREVIEW_NAMES)]));
             if c.menu_bar {
                 let mut ai=vec![S(AiUsage,"AI usage in the menu bar")];
                 if c.ai_usage {
@@ -395,17 +481,19 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 ai.push(Row::Note("Usage comes from local logs. Only Claude quota lookup sends a request to Anthropic."));
                 v.push(("Usage tracking",ai));
             }
-            v.push(("Windows taskbar",vec![S(HideTaskbar,"Hide the Windows taskbar")]));
         }
-        2 => {
-            let mut group=vec![S(Stage,"Stage Manager")];
-            if c.stage_manager {
-                group.push(S(StageSidebar,"Show recent apps on the left"));
-                group.push(Row::Note(if c.stage_sidebar{"The sidebar steps aside for overlapping windows. Scroll to browse groups."}else{"Move to the middle of the left edge to reveal window groups."}));
-            }
-            v.push(("Window groups",group));
-            v.push(("Widgets",vec![S(Widgets,"Desktop widgets")]));
-            v.push(("Weather effects",vec![Row::Choice(Snow,"Mode",&EFFECT_NAMES)]));
+        6 => {
+            v.push(("Animation",vec![
+                S(Genie,"Animate minimize and restore"),
+                Row::Slider(GenieMs,"Minimize duration", config::GENIE_MS.0, config::GENIE_MS.1),
+                Row::Slider(MagnifySpeed,"Magnification speed", config::SPEED.0, config::SPEED.1),
+                S(LaunchBounce,"Bounce icons while apps open"), S(ReduceMotion,"Reduce motion"),
+            ]));
+            v.push(("Auto-hide",vec![
+                Row::Slider(HideDelay, "Delay before hiding", 0., config::HIDE_DELAY_MS.1),
+                Row::Slider(HideSpeed, "Slide speed", config::SPEED.0, config::SPEED.1),
+                Row::Note("By default the Dock stays visible except in full screen. Adjust hiding in Dock."),
+            ]));
         }
         _ => {
             v.push(("",vec![Row::Dropdown(Language), S(UpdateCheck,"Automatically check GitHub for updates")]));
@@ -414,6 +502,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             if c.app_switcher {
                 tab.push(S(ThisScreen,"Alt+Tab: windows on this screen only"));
                 tab.push(S(PerWindow,"Alt+Tab: one entry per window"));
+                tab.push(Row::Note("Delete, W or the red × closes the selected window."));
                 tab.push(S(AltBacktick,"Alt+` switches between an app's windows"));
             }
             v.push(("Window switching",tab));
@@ -440,11 +529,24 @@ fn font_name(index: usize) -> &'static str {
     if index == 0 { t("Auto") } else { &crate::gfx::interface_fonts()[index] }
 }
 
+#[derive(Default)]
+struct PinBrowser {
+    pending: Option<std::sync::mpsc::Receiver<Vec<crate::pins::Pin>>>,
+    rows: Vec<crate::pins::Pin>,
+    page: usize,
+    confirm: bool,
+    undo: Option<Vec<String>>,
+    opened: bool,
+    status: &'static str,
+}
+
 pub struct Settings {
+    pins: PinBrowser,
+    updates: bool,
     claude_login:bool,
     cfg: Config,
     /// the restart-only settings as this process started with them
-    started: [bool; 4],
+    started: [bool; 3],
     /// "Reset to Defaults" was clicked once: the next click on it resets
     confirm_reset: bool,
     /// the sidebar page shown
@@ -453,12 +555,109 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(cfg: &Config) -> Settings {
-        Settings { claude_login:claude_login_present(), cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
+        Settings { updates:false, pins:PinBrowser::default(), claude_login:claude_login_present(), cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
     }
 
     /// The restart-only settings this process is actually running with.
-    pub fn set_started(&mut self, started: [bool; 4]) {
+    pub fn set_started(&mut self, started: [bool; 3]) {
         self.started = started;
+    }
+
+    fn draw_update(&self,ui:&mut Ui,x:f32,w:f32) {
+        use crate::update::{self,Phase};
+        let (phase,offer)=update::view();
+        let (label,accent)=match phase{
+            Phase::Idle=>("Check for updates",white(249)),
+            Phase::Checking=>("Checking GitHub…",(146,199,255,255)),
+            Phase::Current=>("MacDock is up to date",(110,232,180,255)),
+            Phase::Downloading(_)=>("Downloading…",(146,199,255,255)),
+            Phase::Ready=>("SHA-256 verified",(110,232,180,255)),
+            Phase::Installing=>("Testing the new version…",(146,199,255,255)),
+            Phase::Error(e)=>(e,(255,159,141,255)),
+            Phase::Offer=>("Update available",(146,199,255,255))
+        };
+        ui.text_mid(x+4.,91.,t("Software update"),15.,600,white(245),w-115.);
+        button(ui,ID_UPDATE_BACK,x+w-104.,76.,104.,t("Back"),false);
+        ui.fill(x,124.,w,151.,16.,white(13));
+        ui.outline(x,124.,w,151.,16.,0.8,white(22));
+        let status=if let Some(a)=&offer {
+            format!("MacDock  {}   →   {}     ·     {:.1} MB",update::VERSION,a.tag,a.size as f32/1048576.)
+        }else{format!("MacDock  {}",update::VERSION)};
+        ui.text_mid(x+20.,155.,&status,16.,620,white(250),w-40.);
+        ui.text_mid(x+20.,185.,"github.com/st-cx/MacDock   ·   Windows x64",12.,450,(184,201,229,223),w-40.);
+        ui.text_wrap(x+20.,206.,t(label),14.,550,accent,w-40.);
+        if let Phase::Downloading(pct)=phase{
+            ui.fill(x+20.,248.,w-87.,5.,2.5,white(32));
+            if pct>0{ui.fill(x+20.,248.,(w-87.)*pct as f32/100.,5.,2.5,(68,150,255,255));}
+            ui.text_mid(x+w-56.,250.,&format!("{pct}%"),12.,550,white(245),49.);
+        }
+        if let Some(a)=&offer {
+            ui.text_mid(x+4.,308.,t("Release notes"),14.,600,white(238),w-10.);
+            for (i,line) in ui.wrapped_lines(&a.notes,13.,450,w-10.).iter().take(7).enumerate(){
+                ui.text(x+4.,330.+21.*i as f32,line,13.,450,white(209),w-10.);
+            }
+        }
+        ui.text_wrap(x+4.,492.,t("Updates are optional. Downloads are checked against the GitHub release. Installation restarts MacDock and keeps your settings."),12.5,450,white(177),w-12.);
+        let right=x+w-181.;
+        match phase{
+            Phase::Checking|Phase::Downloading(_)=>button(ui,ID_UPDATE_CANCEL,right,565.,181.,t("Cancel"),false),
+            Phase::Ready=>{
+                button(ui,ID_UPDATE_CANCEL,right-148.,565.,138.,t("Cancel"),false);
+                button(ui,ID_UPDATE_INSTALL,right,565.,181.,t("Install and restart"),true);
+            }
+            Phase::Offer=>{
+                button(ui,ID_UPDATE_RETRY,right-191.,565.,181.,t("Check for updates"),false);
+                button(ui,ID_UPDATE_DOWNLOAD,right,565.,181.,t("Download update"),true);
+            }
+            Phase::Installing=>{}
+            _=>button(ui,ID_UPDATE_RETRY,right,565.,181.,t("Check for updates"),true),
+        }
+    }
+
+    fn draw_pins(&self, ui: &mut Ui, x:f32, w:f32) {
+        let state = &self.pins;
+        let label = if state.pending.is_some() { "Reading Windows pins…" }
+            else if state.rows.is_empty() { "No Windows taskbar apps found" }
+            else { "Choose apps in Windows taskbar order" };
+        ui.text_mid(x+4.,91.,t(label),15.,600,white(250),w-145.);
+        button(ui,ID_CANCEL_PINS,x+w-104.,76.,104.,t("Back"),false);
+        for (i,p) in state.rows.iter().skip(state.page*PIN_PAGE).take(PIN_PAGE).enumerate() {
+            let y = 123.+i as f32*51.;
+            let hover = ui.hit(ID_PIN+i as u32,x,y,w,47.);
+            ui.fill(x,y,w,47.,12.,white(if hover {32} else {14}));
+            let cy=y+23.5;
+            if let Some(img) = &p.icon {ui.image(img,x+14.,cy-15.,30.,30.);}
+            ui.text_mid(x+55.,cy,&p.name,13.5,500,white(245),w-195.);
+            if p.existing {ui.text_mid(x+w-129.,cy,t("In Dock"),12.,450,white(162),84.);}
+            ui.fill(x+w-35.,cy-9.,18.,18.,5.,if p.selected{(38,133,254,255)}else{white(32)});
+            if p.selected {ui.glyph(x+w-26.,cy,'\u{E73E}',12.,white(255));}
+        }
+        let count=state.rows.iter().filter(|p|p.selected).count();
+        let n=state.rows.len();
+        if n==0 {return;}
+        let pages=n.div_ceil(PIN_PAGE);
+        let label=format!("{} / {}    ·    {} {}/{}",state.page+1,pages,t("Selected"),count,n);
+        ui.text_mid(x+4.,499.,&label,13.,500,white(204),w-312.);
+        button(ui,ID_ALL_PINS,x+w-304.,484.,96.,t(if count==n {"Clear all"} else {"Select all"}),false);
+        if state.page>0 {button(ui,ID_PREV_PINS,x+w-200.,484.,94.,t("Previous"),false);}
+        if state.page+1<pages {button(ui,ID_NEXT_PINS,x+w-98.,484.,98.,t("Next"),false);}
+        ui.text_mid(x+4.,542.,t("Only the Dock will change. Windows pins stay untouched."),12.5,400,white(179),w-8.);
+        let half=(w-12.)*0.5;
+        if count>0 {
+            button(ui,ID_REPLACE_PINS,x,569.,half,t(if state.confirm{"Confirm replacement"}else{"Replace Dock pins"}),false);
+            button(ui,ID_ADD_PINS,x+half+12.,569.,half,t("Add selected"),true);
+        }
+    }
+
+    fn import(&mut self, replace:bool) {
+        if replace && !self.pins.confirm { self.pins.confirm = true; return; }
+        if let Some(list) = crate::pins::selected(&self.cfg.pinned,&self.pins.rows,replace) {
+            self.pins.undo = Some(std::mem::replace(&mut self.cfg.pinned,list.clone()));
+            push(Ev::Settings(Change::Pins(list)));
+            self.pins.status = "Dock pins updated";
+        } else { self.pins.status = "No new apps to add"; }
+        self.pins.opened=false;
+        self.pins.rows.clear();
     }
 
     fn restart_due(&self) -> bool {
@@ -483,18 +682,24 @@ impl Settings {
             Key::GenieMs | Key::HideDelay => crate::i18n::fmt!("{:.2} s", "{:.2} 秒", v / 1000.0),
             Key::MagnifySpeed | Key::HideSpeed => format!("{v:.2}×"),
             Key::DockTintStrength => format!("{:.0}%", v * 100.0),
+            Key::WidgetFrost => format!("{v:.0}%"),
             _ => String::new(),
         }
     }
 
     /// A slider's min and max as drawn; None for switches and choices.
     fn range(k: Key) -> Option<(f64, f64)> {
-        let mut every = Config::default();
-        (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
-        (every.menu_bar, every.ai_usage, every.app_switcher, every.genie) = (true, true, true, true);
-        (0..PANES.len()).flat_map(|p| pane_groups(p, &every)).flat_map(|(_, rows)| rows).find_map(|r| match r {
-            Row::Slider(key, _, lo, hi) if key == k => Some((lo, hi)),
-            _ => None,
+        // This is on the pointer-move path. Do not allocate all seven pages on each tick.
+        Some(match k {
+            Key::IconSize => config::ICON_SIZE,
+            Key::Magnify => config::MAGNIFY,
+            Key::DockGap => config::DOCK_GAP,
+            Key::WidgetFrost => (0., 100.),
+            Key::DockTintStrength => (0., 1.),
+            Key::GenieMs => config::GENIE_MS,
+            Key::MagnifySpeed | Key::HideSpeed => config::SPEED,
+            Key::HideDelay => config::HIDE_DELAY_MS,
+            _ => return None,
         })
     }
 
@@ -707,8 +912,16 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::DockGap => c.dock_gap,
         Key::Snow => EFFECTS.iter().position(|x| *x == c.precipitation).unwrap_or(0) as f64,
         Key::StageSidebar => b(c.stage_sidebar),
+        Key::StageIconsOnly => b(c.stage_icons_only),
         Key::Stage => b(c.stage_manager),
         Key::AutoHide => b(c.auto_hide),
+        Key::QuickActions => b(c.quick_actions),
+        Key::WheelVolume => b(c.wheel_volume),
+        Key::ShowVolume => b(c.show_volume),
+        Key::NetSpeed => b(c.net_speed),
+        Key::InlineTray => b(c.inline_tray),
+        Key::WidgetFrost => c.widget_frost,
+        Key::MenuLogo => config::LOGOS.iter().position(|&n| n == c.menu_logo).unwrap_or(0) as f64,
         Key::Recents => b(c.show_recents),
         Key::WindowFan => b(c.window_fan),
         Key::Downloads => b(c.downloads_stack),
@@ -744,8 +957,10 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 51] = [
+const ALL: [Key; 59] = [
+    Key::QuickActions, Key::WheelVolume, Key::MenuLogo, Key::ShowVolume, Key::NetSpeed, Key::InlineTray, Key::WidgetFrost,
     Key::StageSidebar,
+    Key::StageIconsOnly,
     Key::Stage,
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
@@ -763,13 +978,15 @@ const KNOB: f32 = 9.0;
 
 /// macOS settings slider: thin track, accent fill up to a white knob.
 pub(crate) fn slider(ui: &mut Ui, id: u32, x: f32, y: f32, w: f32, f: f32) {
+    if !w.is_finite() || w<=0. || !f.is_finite(){return;}
+    let f=f.clamp(0.,1.);
     // the spot spans the track exactly, so the press fraction is the value
     ui.hit(id, x, y - 6.0, w, 2.0 * KNOB + 12.0);
     let cy = y + KNOB;
     ui.fill(x, cy - 2.0, w, 4.0, 2.0, white(0x33));
     let kx = x + w * f;
     ui.fill(x, cy - 2.0, (kx - x).max(4.0), 4.0, 2.0, (ACCENT.0, ACCENT.1, ACCENT.2, 255));
-    let kx = kx.clamp(x + KNOB, x + w - KNOB);
+    let kx = if w<2.*KNOB{x+0.5*w}else{kx.clamp(x + KNOB, x + w - KNOB)};
     ui.circle(kx, cy + 1.0, KNOB, (0, 0, 0, 0x40));
     ui.circle(kx, cy, KNOB, white(255));
 }
@@ -882,14 +1099,20 @@ fn miniature(ui:&mut Ui,x:f32,y:f32,c:&Config,pane:usize){
     }
     if c.auto_hide {ui.fill(x+53.,y+73.,33.,2.,1.,white(182));}
     else{
-        ui.fill(x+23.,y+58.,93.,16.,7.,white(103));
-        ui.outline(x+23.,y+58.,93.,16.,7.,0.8,white(162));
+        let scale=(c.icon_size as f32/38.).sqrt().clamp(0.62,1.34);
+        let offset=y+h-2.-(c.dock_gap as f32*0.42)-16.*scale;
+        let left=x+(w-93.*scale)*0.5;
+        ui.fill(left,offset,93.*scale,16.*scale,7.*scale,white(103));
+        ui.outline(left,offset,93.*scale,16.*scale,7.*scale,0.8,white(162));
         for (i,(r,g,b)) in [(38,150,255),(255,252,250),(102,87,229),(255,114,104),(76,209,136),(254,182,63),(73,124,240)].into_iter().enumerate(){
-            let a=x+28.+12.2*i as f32;
-            ui.fill(a,y+61.,10.,10.,3.,(r,g,b,255));
-            ui.outline(a,y+61.,10.,10.,3.,0.6,white(125));
-            if i%2==0 {ui.circle(a+5.,y+66.,2.3,white(220));}
-            else{ui.fill(a+2.,y+64.,6.,2.,1.,(23,50,126,154));}
+            let a=left+(5.+12.2*i as f32)*scale;
+            let z=if pane==4 && i==3 {(c.magnify as f32).min(1.8)}else{1.};
+            let d=10.*scale*z;
+            let (ix,iy)=(a+5.*scale-d*0.5,offset+13.*scale-d);
+            ui.fill(ix,iy,d,d,0.3*d,(r,g,b,255));
+            ui.outline(ix,iy,d,d,0.3*d,0.6,white(125));
+            if i%2==0 {ui.circle(ix+d/2.,iy+d/2.,0.23*d,white(220));}
+            else{ui.fill(ix+d*0.2,iy+d*0.3,d*0.6,d*0.2,1.,(23,50,126,154));}
         }
     }
     ui.outline(x,y,w,h,10.,0.8,white(88));
@@ -906,10 +1129,28 @@ fn action(ui:&mut Ui,id:u32,x:f32,y:f32,w:f32,icon:char,title:&str,danger:bool){
 }
 
 impl Content for Settings {
+    fn opened(&mut self,hwnd:isize){crate::update::listen(hwnd);}
+    fn closing(&mut self){crate::update::listen(0);}
+    fn data(&mut self) {
+        if let Some(pending)=self.pins.pending.take() {
+            match pending.try_recv() {
+                Ok(rows)=>self.pins.rows=rows,
+                Err(std::sync::mpsc::TryRecvError::Empty)=>self.pins.pending=Some(pending),
+                Err(_)=>self.pins.rows.clear(),
+            }
+        }
+    }
+
     fn fixed_height(&self)->Option<f32>{Some(TITLE_H+14.+PANE_H)}
     // This window has no backdrop blur. Keep desktop text out of the reading surface.
     fn panel_fill(&self)->(u8,u8,u8,u8){(26,28,34,255)}
     fn sync_settings(&mut self,c:&Config){
+        if self.cfg.pinned != c.pinned {
+            self.pins.undo = None;
+            self.pins.opened = false;
+            self.pins.pending = None;
+            self.pins.rows.clear();
+        }
         self.cfg=c.clone();
     }
     fn width(&self) -> f32 {
@@ -944,7 +1185,8 @@ impl Content for Settings {
         let brand="MacDock";
         ui.text_mid((SIDE_W-ui.text_w(brand,18.,650))*0.5,160.,brand,18.,650,white(252),SIDE_W);
         let mut sy=193.;
-        for (i,&name) in PANES.iter().enumerate(){
+        for i in NAV {
+            let name = PANES[i];
             let current=i==self.pane;
             let hot=ui.hit(ID_PANE+i as u32,0.,sy,SIDE_W,38.);
             if current{
@@ -970,13 +1212,17 @@ impl Content for Settings {
                     ui.line(21.,cy+6.,21.,cy+9.,1.4,col);
                     ui.line(16.,cy+9.,26.,cy+9.,1.4,col);
                 }
+                4=>ui.glyph(21.,cy,'\u{E790}',18.,col),
+                5=>ui.glyph(21.,cy,'\u{E71D}',17.,col),
+                6=>ui.glyph(21.,cy,'\u{E916}',17.,col),
                 _=>ui.glyph(21.,cy,'\u{E713}',18.,col),
             }
             ui.text_mid(42.,cy,t(name),14.,if current{600}else{450},white(if current{255}else{225}),SIDE_W-48.);
-            sy+=44.;
+            if i==3 && crate::update::available(){ui.circle(SIDE_W-15.,cy,4.,(255,168,86,255));}
+            sy+=41.;
         }
         if due {
-            let msg = t("Restart Dock to apply the menu bar, widgets and Alt+Tab changes.");
+            let msg = t("Restart Dock to apply the marked settings.");
             let mh = ui.wrapped_lines(msg, 11.5, 400, SIDE_W - 8.0).len() as f32 * ui.line_h(11.5, 400);
             ui.text_wrap(4.0, bottom - 40.0 - mh - 8.0, msg, 11.5, 400, white(0xD9), SIDE_W - 8.0);
             button(ui, ID_RESTART, 0.0, bottom - 30.0, SIDE_W, t("Restart Dock"), true);
@@ -985,9 +1231,17 @@ impl Content for Settings {
         // the page
         let x=SIDE_W+COL_GAP;
         let pw=cw-x;
-        let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts"];
+        let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts",
+            "Preview size, magnification and glass", "Choose apps and window previews", "Tune animation and auto-hide timing"];
         ui.text_mid(x+5.,19.,t(PANES[self.pane]),23.,700,white(250),pw);
         ui.text_mid(x+6.,47.,t(captions[self.pane]),12.5,400,(203,215,237,195),pw);
+        if self.pane==3 && self.updates {
+            self.draw_update(ui,x,pw);return bottom;
+        }
+        if self.pane == 5 && self.pins.opened {
+            self.draw_pins(ui,x,pw);
+            return bottom;
+        }
         let mut y=76.;
         for (title, mut rows) in pane_groups(self.pane, &self.cfg) {
             if rows.iter().any(|row|matches!(row,Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
@@ -1001,6 +1255,18 @@ impl Content for Settings {
         }
         let bw=(pw-12.)/2.;
         match self.pane{
+            5 => {
+                action(ui,ID_IMPORT,x,y,bw,'\u{E8B7}',"Import taskbar pins…",false);
+                action(ui,ID_ADD_EXE,x+bw+12.,y,bw,'\u{E710}',"Add portable app…",false);
+                y+=50.;
+                if self.pins.undo.is_some() {
+                    button(ui,ID_UNDO_PINS,x+pw-130.,y,130.,t("Undo import"),false);
+                }
+                ui.text_mid(x+5.,y+15.,t(self.pins.status),12.5,500,white(198),pw-150.);
+                y+=36.;
+                ui.text_wrap(x+5.,y,t("Drag one app onto another in My Apps to create a folder. Right-click a folder to rename it."),12.5,400,white(171),pw-10.);
+                y+=44.;
+            }
             2=>{
                 ui.text(x+6.,y,t("Quick actions"),12.5,600,(207,220,242,211),pw);
                 y+=22.;
@@ -1011,7 +1277,7 @@ impl Content for Settings {
             3=>{
                 ui.text(x+6.,y,&format!("MacDock  {}",crate::update::VERSION),12.5,600,(207,220,242,211),pw);
                 y+=22.;
-                action(ui,ID_CHECK,x,y,pw,'\u{E895}',"Check for updates",false);
+                action(ui,ID_CHECK,x,y,pw,'\u{E895}',if crate::update::available(){"Update available"}else{"Check for updates"},false);
                 y+=48.;
                 if !due{action(ui,ID_RESTART,x,y,bw,'\u{E72C}',"Restart Dock",false);}
                 let bx=if due{x}else{x+bw+12.};
@@ -1042,6 +1308,24 @@ impl Content for Settings {
 
     fn click_at(&mut self, id: u32, fx: f32, owner: HWND, anchor: (i32, i32)) -> Cmd {
         let (key, options): (Key, Vec<&str>) = match id {
+            ID_ADD_EXE => {
+                if let Some(saved)=crate::launchpad::add_portable(owner) {
+                    self.pins.status=if saved {"Added to My Apps"} else {"Could not save shortcut"};
+                }
+                return Cmd::None;
+            }
+            ID_IMPORT => {
+                self.pins.opened = true;
+                self.pins.confirm = false;
+                self.pins.page = 0;
+                self.pins.rows.clear();
+                self.pins.pending=Some(crate::pins::start(owner,self.cfg.pinned.clone()));
+                return Cmd::None;
+            }
+            _ if id == ID_CHOICE + 10 * CHOICES.iter().position(|&k| k == Key::MenuLogo).unwrap() as u32 + 2 => {
+                if crate::menubar::choose_logo(owner) { self.set(Key::MenuLogo, 2., true); }
+                return Cmd::None;
+            }
             ID_LANGUAGE => (Key::Language, LANGUAGES.iter().map(|&(_, name)| t(name)).collect()),
             ID_DOCK_POS => (Key::DockPosition, POS_NAMES.iter().copied().map(t).collect()),
             ID_FONT => (Key::InterfaceFont, (0..crate::gfx::interface_fonts().len()).map(font_name).collect()),
@@ -1097,6 +1381,26 @@ impl Content for Settings {
         // a second click on Reset to Defaults confirms it; anything else in between cancels
         let confirming = std::mem::take(&mut self.confirm_reset);
         match id {
+            ID_CANCEL_PINS => {self.pins.opened=false; self.pins.pending=None; self.pins.rows.clear();}
+            ID_ALL_PINS => {
+                let select=self.pins.rows.iter().any(|p|!p.selected);
+                for p in &mut self.pins.rows { p.selected=select; }
+                self.pins.confirm=false;
+            }
+            ID_ADD_PINS => self.import(false),
+            ID_REPLACE_PINS => self.import(true),
+            ID_PREV_PINS => self.pins.page=self.pins.page.saturating_sub(1),
+            ID_NEXT_PINS => self.pins.page=(self.pins.page+1).min(self.pins.rows.len().saturating_sub(1)/PIN_PAGE),
+            ID_UNDO_PINS => if let Some(original)=self.pins.undo.take() {
+                self.cfg.pinned.clone_from(&original);
+                push(Ev::Settings(Change::Pins(original)));
+                self.pins.status="Import undone";
+            },
+            _ if (ID_PIN..ID_PIN+PIN_PAGE as u32).contains(&id) => {
+                let i=self.pins.page*PIN_PAGE+(id-ID_PIN) as usize;
+                if let Some(p)=self.pins.rows.get_mut(i){ p.selected = !p.selected; }
+                self.pins.confirm=false;
+            }
             ID_RESET_ALL if !confirming => self.confirm_reset = true,
             ID_RESET_ALL => {
                 for (k, v) in defaults_differing(&self.cfg) {
@@ -1108,7 +1412,15 @@ impl Content for Settings {
             ID_CLOSE => return Cmd::Close,
             ID_MIN => return Cmd::Minimize,
             ID_ZOOM => return Cmd::Zoom,
-            ID_CHECK => crate::update::check(true),
+            ID_CHECK => {
+                self.updates=true;
+                if !crate::update::available(){crate::update::check(true);}
+            }
+            ID_UPDATE_RETRY=>crate::update::check(true),
+            ID_UPDATE_BACK=>self.updates=false,
+            ID_UPDATE_DOWNLOAD=>crate::update::download(),
+            ID_UPDATE_CANCEL=>crate::update::cancel(),
+            ID_UPDATE_INSTALL=>crate::update::install(),
             ID_RESTART => push(Ev::Settings(Change::Restart)),
             _ if (ID_PANE..ID_PANE + PANES.len() as u32).contains(&id) => self.pane = (id - ID_PANE) as usize,
             ID_OVERVIEW => crate::overview::open(),
@@ -1212,8 +1524,8 @@ mod tests {
         apply(&mut c, Key::Language, 2.0);
         apply(&mut c, Key::ReduceMotion, 1.0);
         let diff = defaults_differing(&c);
-        assert_eq!(diff.len(), 3);
-        assert!(!diff.iter().any(|(k,_)|*k==Key::IconSize));
+        assert_eq!(diff.len(), 4);
+        assert!(diff.iter().any(|(k,_)|*k==Key::IconSize));
         for (k, v) in diff {
             apply(&mut c, k, v);
         }
@@ -1232,11 +1544,11 @@ mod tests {
     }
 
     #[test]
-    fn four_pages_route_every_switch(){
+    fn all_pages_route_every_switch(){
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,7,3,7].into_iter().enumerate(){
+        for (page,count) in [12,9,4,7,2,2,3].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1254,15 +1566,44 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),29);
+        assert_eq!(seen.len(),39);
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }
-        for page in 0..4{
+        for page in 0..PANES.len(){
             for (_,rows) in pane_groups(page,&c){
-                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
+                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::StageIconsOnly|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
             }
         }
+    }
+    #[test]
+    fn pin_bulk_selection_crosses_pages_and_invalidates_confirmation() {
+        let mut page=Settings::new(&Config::default());
+        page.pins.rows=(0..12).map(|i|crate::pins::Pin{
+            name:format!("App {i}"),spec:format!("app{i}.exe"),selected:true,icon:None,existing:false
+        }).collect();
+        page.click(ID_REPLACE_PINS,0.);
+        assert!(page.pins.confirm);
+        page.click(ID_ALL_PINS,0.);
+        assert!(!page.pins.confirm && page.pins.rows.iter().all(|p| !p.selected));
+        page.click(ID_NEXT_PINS,0.);
+        page.click(ID_PIN+2,0.);
+        assert!(page.pins.rows[PIN_PAGE+2].selected);
+        assert_eq!(page.pins.rows.iter().filter(|p|p.selected).count(),1);
+        page.click(ID_ALL_PINS,0.);
+        assert!(page.pins.rows.iter().all(|p|p.selected));
+    }
+    #[test]
+    fn pin_import_needs_confirmation_and_can_be_undone() {
+        let c=Config::default();
+        let mut page=Settings::new(&c);
+        page.pins.rows=vec![crate::pins::Pin{name:"Test".into(),spec:"test.exe".into(),selected:true,icon:None,existing:false}];
+        page.click(ID_REPLACE_PINS,0.);
+        assert_eq!(page.cfg.pinned,c.pinned);
+        page.click(ID_REPLACE_PINS,0.);
+        assert_eq!(page.cfg.pinned,["test.exe",config::APPS_ITEM]);
+        page.click(ID_UNDO_PINS,0.);
+        assert_eq!(page.cfg.pinned,c.pinned);
     }
     #[test]
     fn precipitation_menu_matches_settings() {
@@ -1275,7 +1616,12 @@ mod tests {
         for p in 0..PANES.len() {
             for (_,rows) in pane_groups(p,&c) {
                 for row in rows {
-                    assert!(!matches!(row,Row::Slider(..)|Row::Swatches(..)|Row::Dropdown(Key::InterfaceFont)));
+                    if let Row::Slider(key, _, lo, hi) = row {
+                        assert_eq!(Settings::range(key), Some((lo, hi)), "{key:?}");
+                    }
+                    if let Row::Choice(Key::Snow, _, opts) = row {
+                        assert_eq!(opts, EFFECT_NAMES);
+                    }
                 }
             }
         }
@@ -1297,9 +1643,9 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true; c.desktop_widgets=true;
         let mut s=Settings::new(&c);
-        for page in 0..4{
-            s.click(ID_PANE+page,0.);
-            assert_eq!(s.pane,page as usize);
+        for page in 0..PANES.len(){
+            s.click(ID_PANE+page as u32,0.);
+            assert_eq!(s.pane,page);
             let (_,spots)=crate::flyout::pointer_preview(&mut s,1.25,None,None);
             for (i,a) in spots.iter().enumerate(){
                 for b in &spots[i+1..]{
@@ -1332,6 +1678,8 @@ mod tests {
     #[test]
     #[ignore]
     fn snapshot() {
+        use windows::Win32::System::Com::*;
+        let com=unsafe{CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()};
         for (lang, file) in [("en", "settings"), ("id", "settings_id"), ("zh-CN", "settings_zh_cn")] {
             crate::i18n::set(lang);
             let mut s = Settings::new(&Config::default());
@@ -1345,6 +1693,23 @@ mod tests {
                 let (w,h,px) = crate::flyout::snapshot(&mut s,1.25);
                 assert!(crate::gfx::save_png(&format!("{path}.{pane}.png"),w,h,&px));
             }
+            if lang=="zh-CN" || lang=="en" {
+                s.pane=5;
+                s.pins.opened=true;
+                s.pins.rows=crate::apps::tests::demo_items(lang=="zh-CN").into_iter().enumerate().map(|(i,(name,spec))|{
+                    let icon=crate::shell::icon(&spec,64).map(|p|crate::tile::native(p,64)).or_else(||crate::gfx::monogram(&name,64));
+                    crate::pins::Pin {name,spec,icon,selected:i!=2 && i!=5,existing:i==0}
+                }).collect();
+                let (w,h,px)=crate::flyout::snapshot(&mut s,1.25);
+                assert!(crate::gfx::save_png(&format!("{path}.pins.png"),w,h,&px));
+                s.pins.opened=false;
+            }
+            s.pane=3;
+            s.updates=true;
+            let (w,h,px)=crate::flyout::snapshot(&mut s,1.25);
+            assert!(crate::gfx::save_png(&format!("{path}.update.png"),w,h,&px));
+            s.click(ID_UPDATE_BACK,0.);
+            assert!(!s.updates);
             s.pane = 0;
             if crate::gfx::interface_fonts().len() > 1 {
                 assert!(apply(&mut s.cfg, Key::InterfaceFont, 1.0));
@@ -1356,5 +1721,6 @@ mod tests {
             }
         }
         crate::i18n::set("en");
+        if com{unsafe{CoUninitialize()}}
     }
 }

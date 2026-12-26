@@ -24,6 +24,19 @@ const NIN_POPUPCLOSE: u32 = 0x407;
 #[derive(Clone, Copy)]
 enum Input { Enter, Leave, Press, Click }
 
+pub fn invoke_icon(ic:&tray::Icon, right:bool) {
+    if right {
+        tray::send_mouse(ic,WM_RBUTTONDOWN);
+        tray::send_mouse(ic,WM_RBUTTONUP);
+        if ic.version>=3 {tray::send_mouse(ic,WM_CONTEXTMENU);}
+        return;
+    }
+    let wechat=crate::wechat::is_tray_receiver(ic.hwnd);
+    for event in [Input::Press,Input::Click] {
+        for &msg in messages(event,wechat,ic.version){tray::send_mouse(ic,msg);}
+    }
+}
+
 fn messages(event: Input, wechat: bool, version: u32) -> &'static [u32] {
     use Input::*;
     match (event, wechat) {

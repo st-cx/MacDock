@@ -7,6 +7,7 @@
 #![recursion_limit = "256"]
 
 mod update;
+mod http;
 mod backdrop;
 mod badges;
 mod config;
@@ -37,6 +38,10 @@ mod gfx;
 mod menu;
 mod menubar;
 mod picker;
+mod pins;
+mod platform;
+#[cfg(test)]
+mod desktop_tests;
 mod power;
 mod shell;
 mod snow;
@@ -46,6 +51,8 @@ mod desktop_slide;
 mod stage;
 mod spaces;
 mod sysctl;
+mod net_stats;
+mod note_editor;
 mod taskbar;
 mod tile;
 mod tray;
@@ -198,11 +205,13 @@ struct App {
     fullscreen: bool,
     /// the full-screen window found at the last look (see fullscreen_window)
     fs_window: Option<isize>,
+    /// The menu bar and widgets live on the primary screen even for a side Dock.
+    primary_owner: Option<HWND>,
     /// the menu bar is out of the way for a full-screen app (it stays up over one with MenuBarFullscreen)
     bar_away: bool,
     explorer_pid: Option<u32>,
     /// menu bar, widgets, Alt+Tab, Claude login as this process started them (changing them needs a restart)
-    started: [bool; 4],
+    started: [bool; 3],
     desktop_pending: bool,
 }
 
@@ -280,6 +289,7 @@ impl App {
                 return self.act(action, source);
             }
             Act::Quit => return false,
+            Act::Resize(value,done)=>return self.on_settings(fly_settings::Change::Set(fly_settings::Key::IconSize,value,done)),
             Act::RecallWeChat(session) => {
                 if !session.restore() {
                     self.close_flyout();
@@ -317,18 +327,33 @@ impl App {
         stage::fullscreen(full_rect);
         // each dock steps aside for a full-screen app on its own screen (and can be brought up over it from
         // that screen's bottom edge: Dock::set_fullscreen)
-        for d in &mut self.secondary {
-            d.set_fullscreen(full_rect == Some(d.display.rect));
+        let fg = unsafe { GetForegroundWindow() };
+        let monitor = window_monitor(fg);
+        let other_app=!fg.0.is_null() && shell::window_pid(fg)!=std::process::id();
+        let owner=|screen:RECT, previous:Option<HWND>| {
+            let front=found.filter(|(_,r)|*r==screen).map(|(h,_)|h);
+            screen_owner(front,previous,other_app && monitor==Some(screen),|h|fullscreen_rect(h)==Some(screen))
+        };
+        let mut primary=None;
+        for d in std::iter::once(&mut self.dock).chain(self.secondary.iter_mut()) {
+            d.full_owner=owner(d.display.rect,d.full_owner);
+            if d.display.primary{primary=Some(d.full_owner);}
+            d.set_fullscreen(d.full_owner.is_some());
         }
-        let on = full_rect == Some(self.dock.display.rect);
-        self.dock.set_fullscreen(on);
+        let previous=self.primary_owner.is_some();
+        self.primary_owner=primary.unwrap_or_else(||owner(display::Display::primary().rect,self.primary_owner));
+        let primary_on=self.primary_owner.is_some();
+        if primary_on!=previous {
+            snow::pause(primary_on);
+            widgets::pause(primary_on);
+        }
+        // A movie remaining on a second display must not disable animations on the active display.
+        let on = found.is_some();
         if on != self.fullscreen {
             self.fullscreen = on;
             if let Some(g) = self.genie.as_mut() {
                 g.pause(on); // game mode: nothing of ours in the input path
             }
-            snow::pause(on);
-            widgets::pause(on);
             if !on {
                 taskbar::keep_hidden(); // Explorer re-shows it as the fullscreen app leaves
             }
@@ -337,7 +362,7 @@ impl App {
         // plays under it. Only a game in exclusive full screen still sends it away: nothing can be drawn over
         // that, and a window shown there can throw the game out of the mode. Looked at every time, not only when
         // full screen starts: a game can switch to exclusive after its window is already up.
-        let bar_away = on && (!self.dock.cfg.menu_bar_fullscreen || shell::exclusive_fullscreen());
+        let bar_away = primary_on && (!self.dock.cfg.menu_bar_fullscreen || shell::exclusive_fullscreen());
         if bar_away != self.bar_away {
             self.bar_away = bar_away;
             ai_usage::set_paused(bar_away); // its numbers are only shown in the bar
@@ -346,8 +371,8 @@ impl App {
             }
         }
         if let Some(b) = self.bar.as_mut() {
-            b.set_over_app(on && !bar_away);
-            if on && !bar_away {
+            b.set_over_app(primary_on && !bar_away);
+            if primary_on && !bar_away {
                 // a full-screen window can be topmost itself (a player kept on top): the bar goes above it
                 unsafe {
                     let _ = SetWindowPos(b.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -386,6 +411,7 @@ impl App {
             menubar::Extra::Battery => Box::new(fly_battery::BatteryFly::new()),
             menubar::Extra::Wifi => Box::new(fly_wifi::WifiFly::new()),
             menubar::Extra::ControlCenter => Box::new(fly_cc::ControlCenter::new()),
+            menubar::Extra::Sound => Box::new(fly_cc::ControlCenter::sound()),
             menubar::Extra::Tray => Box::new(fly_tray::TrayFly::new()),
             menubar::Extra::Ai => Box::new(fly_ai::AiFly::new()),
             menubar::Extra::Notifications =>Box::new(badges::Center::new()),
@@ -482,6 +508,11 @@ impl App {
         let old = self.dock.config().clone();
         let mut done = true;
         match ch {
+            Change::Pins(list) => {
+                self.dock.replace_pins(list);
+                self.sync_config(self.dock.hwnd, true);
+                return true;
+            }
             Change::Open => {
                 self.open_settings();
                 return true;
@@ -509,14 +540,17 @@ impl App {
             }
             Change::Set(k, v, d) => {
                 done = d;
-                let mut changed = false;
-                self.dock.update_config(|c| changed = fly_settings::apply(c, k, v));
+                let changed = fly_settings::apply(&mut self.dock.cfg, k, v);
+                if done { self.dock.cfg.save(); }
+                self.dock.config_dirty |= changed || done;
                 if !changed && !done {
                     return true;
                 }
                 let c = self.dock.config().clone();
                 match k {
+                    Key::WidgetFrost if done => widgets::set_frost(c.widget_frost),
                     Key::StageSidebar => stage::set_sidebar(c.stage_sidebar),
+                    Key::StageIconsOnly => stage::set_icons_only(c.stage_icons_only),
                     Key::Stage => {
                         if c.stage_manager!=stage::enabled(){stage::toggle();}
                         if c.stage_manager!=stage::enabled(){self.dock.update_config(|cfg|cfg.stage_manager=stage::enabled());}
@@ -531,7 +565,7 @@ impl App {
                             unsafe{MessageBoxW(self.win.as_ref().map(|w|w.hwnd).unwrap_or_default(),windows::core::PCWSTR(msg.as_ptr()),w!("MacDock"),MB_OK|MB_ICONWARNING);}
                         }
                     }
-                    Key::AltBacktick => switcher::set_backtick(c.alt_backtick),
+                    Key::Switcher | Key::AltBacktick | Key::ThisScreen | Key::PerWindow => switcher::configure(&c),
                     Key::MenuBarFullscreen => self.update_fullscreen(),
                     Key::Genie => {
                         if c.genie && self.genie.is_none() {
@@ -565,6 +599,8 @@ impl App {
                             taskbar::restore(false);
                         }
                     }
+                    Key::MenuLogo => if let Some(b) = self.bar.as_mut() { b.set_logo(&c.menu_logo); b.redraw(); },
+                    Key::ShowVolume | Key::NetSpeed | Key::InlineTray => if let Some(b) = self.bar.as_mut() { b.configure_status(&c); b.redraw(); },
                     Key::MenuBarSolid => {
                         if let Some(b) = self.bar.as_mut() { b.set_solid_option(c.menu_bar_solid); }
                     }
@@ -599,7 +635,7 @@ impl App {
         }
         self.sync_config(self.dock.hwnd, done);
         self.apply_genie_timing();
-        snow::sync(&self.dock.cfg);
+        if done { snow::sync(&self.dock.cfg); }
         true
     }
 
@@ -656,7 +692,7 @@ impl App {
     fn apply_genie_timing(&mut self) {
         let c = self.dock.config();
         flyout::set_motion(!c.reduce_motion);
-        crate::backdrop::PANEL_LIVE.store(c.live_glass, std::sync::atomic::Ordering::Relaxed);
+        crate::backdrop::PANEL_LIVE.store(c.live_glass && platform::features().live_glass, std::sync::atomic::Ordering::Relaxed);
         let secs = (c.genie_secs(false), c.genie_secs(true));
         if let Some(g) = self.genie.as_mut() {
             g.secs = secs;
@@ -679,6 +715,9 @@ impl App {
                     return true;
                 }
                 let primary = source == self.dock.hwnd;
+                if primary && matches!(de, DockEv::Edge) && geometry_changed() {
+                    self.update_fullscreen();
+                }
                 if !primary && matches!(de, DockEv::DisplayChanged) {
                     // A DPI change can be delivered only to the window on the affected monitor.
                     self.dock.handle(DockEv::DisplayChanged);
@@ -738,6 +777,7 @@ impl App {
             Ev::Stage(h,msg,wp) if stage::geometry(h,msg,wp)=>self.update_fullscreen(),
             Ev::Stage(h,msg,wp)=>stage::event(h,msg,wp),
             Ev::Foreground(h) => {
+                shell::observe_placement(HWND(h as *mut _));
                 stage::foreground(HWND(h as *mut _));
                 desktop_slide::foreground_changed(HWND(h as *mut _));
                 // another window came to the front: a full-screen app arrived or was left. The refresh timer
@@ -760,6 +800,7 @@ impl App {
                 }
             }
             Ev::MoveSizeEnd(h) => {
+                self.update_fullscreen();
                 stage::moved(HWND(h as *mut _));
                 if let Some(g) = self.genie.as_mut() {
                     g.on_foreground_or_moved(HWND(h as *mut _));
@@ -776,7 +817,7 @@ impl App {
                 let Some(b) = self.bar.as_mut() else { return true };
                 b.auto_hide_dock = self.dock.auto_hide();
                 b.effect = fly_settings::EFFECTS.iter().position(|&s| s == self.dock.config().precipitation).unwrap_or(0);
-                match b.handle(be) {
+                match b.handle(be, &self.dock) {
                     Some(menubar::BarAct::Quit) => return false,
 
                     Some(menubar::BarAct::ToggleAutoHide) => {
@@ -798,7 +839,7 @@ impl App {
                             }
                         }
                     }
-                    Some(menubar::BarAct::Flyout(kind, _, r)) => self.toggle_flyout(kind, r),
+                    Some(menubar::BarAct::Flyout(kind, r)) => self.toggle_flyout(kind, r),
                     Some(menubar::BarAct::Overview) => overview::open(),
                     Some(menubar::BarAct::OpenSettings) => self.open_settings(),
                     None => {}
@@ -917,7 +958,7 @@ mod monitor_tests {
         cfg.hide_taskbar = false;
         cfg.badges = false;
         let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(),
-            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: None, desktop_pending:false, started: [false; 4] };
+            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, primary_owner:None, bar_away: false, explorer_pid: None, desktop_pending:false, started: [false; 3] };
         app.reconcile_displays();
         assert_eq!(app.secondary.len(), displays.len());
         let first = app.secondary[0].hwnd;
@@ -938,6 +979,7 @@ mod monitor_tests {
 
 /// Start a fresh copy that waits for this one to quit (the caller then returns false to end the loop).
 fn restart()->bool {
+    if !note_editor::allow_exit() {return false;}
     let Ok(exe)=std::env::current_exe() else{return false;};
     let mut cmd=std::process::Command::new(exe);
     cmd.arg("--restart");
@@ -1004,6 +1046,21 @@ fn desktop_raised() -> bool {
     }
 }
 
+/// Retain a video on another display while focusing an app elsewhere.
+/// A local ordinary window always takes precedence over a previous owner.
+fn screen_owner<T:Copy>(front:Option<T>,previous:Option<T>,local:bool,still_full:impl FnOnce(T)->bool)->Option<T>{
+    front.or_else(||if local{None}else{previous.filter(|&p|still_full(p))})
+}
+
+#[test]
+fn fullscreen_is_kept_only_on_the_display_with_the_video(){
+    assert_eq!(screen_owner(Some(2),Some(1),true,|_|panic!()),Some(2));
+    assert_eq!(screen_owner(None,Some(1),true,|_|panic!()),None);
+    assert_eq!(screen_owner(None,Some(1),false,|_|true),Some(1));
+    assert_eq!(screen_owner(None,Some(1),false,|_|false),None);
+    assert_eq!(screen_owner(None,None::<i32>,false,|_|panic!()),None);
+}
+
 /// The full-screen window in front, with its rect. `last` is the one found the time before: while a window of
 /// ours is in front (a dock menu takes the focus while it is open, Settings) or none is (between two windows), it
 /// still counts for as long as it is there and full screen. Otherwise right-clicking the dock while it is up over
@@ -1025,15 +1082,69 @@ fn fullscreen_window(last: Option<HWND>) -> Option<(HWND, RECT)> {
     }
 }
 
-/// The window's rect if it is a full-screen app window: no title bar, and not a screenshot overlay or the shell.
-/// The caller compares the rect with a monitor's.
-fn fullscreen_rect(fg: HWND) -> Option<RECT> {
+fn window_monitor(h: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::*;
+    if h.0.is_null() { return None; }
     unsafe {
-        // screenshot / screen tool overlays cover the screen for a moment; hiding for them made dock and bar
-        // blink away on every Win+Shift+S. Tool windows (no taskbar button) are never a game either.
-        if GetWindowLongPtrW(fg, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 {
-            return None;
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool().then_some(mi.rcMonitor)
+    }
+}
+
+// F11 changes the *same* window. Piggyback on the existing edge timer, including
+// while the full-screen dock is asleep. Avoid process lookup unless geometry changes.
+fn geometry_changed() -> bool {
+    use std::cell::Cell;
+    thread_local! { static LAST: Cell<Option<(isize, RECT, isize)>> = const {Cell::new(None)}; }
+    unsafe {
+        let h = GetForegroundWindow();
+        let mut r = RECT::default();
+        if h.0.is_null() || GetWindowRect(h, &mut r).is_err() { return false; }
+        let style = GetWindowLongPtrW(h,GWL_STYLE);
+        let state = (h.0 as isize, r, style);
+        if LAST.replace(Some(state)) == Some(state) { return false; }
+        shell::observe_placement(h);
+        true
+    }
+}
+
+fn covers_screen(r: RECT, monitor: RECT, style: u32) -> bool {
+    // Avoid treating an ordinary maximized window or its invisible borders as F11.
+    if style & WS_CAPTION.0 == WS_CAPTION.0 || style & WS_MINIMIZE.0 != 0 { return false; }
+    if style & WS_THICKFRAME.0 != 0 && style & WS_MAXIMIZE.0 != 0 && style & WS_POPUP.0 == 0 { return false; }
+    [(r.left,monitor.left), (r.top,monitor.top), (r.right,monitor.right), (r.bottom,monitor.bottom)]
+        .iter().all(|(a,b)| a.abs_diff(*b) <= 2)
+}
+
+#[test]
+fn fullscreen_distinguishes_f11_from_maximize() {
+    let m = RECT {left:-1920, top:-120, right:0, bottom:960};
+    assert!(covers_screen(m,m,WS_POPUP.0 | WS_MAXIMIZE.0));
+    assert!(covers_screen(RECT{top:-119,right:2,..m},m,WS_POPUP.0));
+    assert!(!covers_screen(m,m,WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0));
+    assert!(!covers_screen(m,m,WS_THICKFRAME.0 | WS_MAXIMIZE.0));
+    assert!(!covers_screen(RECT{bottom:907,..m},m,WS_POPUP.0));
+    assert!(!covers_screen(m,m,WS_MINIMIZE.0));
+}
+
+/// Return canonical monitor coordinates, never a physical frame rounded by DPI.
+fn fullscreen_rect(fg: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute,DWMWA_CLOAKED,DWMWA_EXTENDED_FRAME_BOUNDS};
+    unsafe {
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool()
+            || GetWindowLongPtrW(fg, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 { return None; }
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        if style & WS_CAPTION.0 == WS_CAPTION.0 { return None; }
+        let monitor = window_monitor(fg)?;
+        let mut rect = RECT::default();
+        GetWindowRect(fg, &mut rect).ok()?;
+        if !covers_screen(rect, monitor, style) {
+            DwmGetWindowAttribute(fg,DWMWA_EXTENDED_FRAME_BOUNDS, &mut rect as *mut RECT as _,std::mem::size_of::<RECT>() as u32).ok()?;
+            if !covers_screen(rect, monitor, style) { return None; }
         }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &mut cloaked as *mut u32 as _, 4);
+        if cloaked != 0 { return None; }
         const OVERLAYS: [&str; 9] = [
             "ScreenClippingHost.exe", "SnippingTool.exe", "ScreenSketch.exe", "ShareX.exe", "Lightshot.exe",
             "Greenshot.exe", "PowerToys.ScreenRuler.exe", "PowerToys.PowerOCR.exe", "PowerToys.ColorPickerUI.exe",
@@ -1047,17 +1158,7 @@ fn fullscreen_rect(fg: HWND) -> Option<RECT> {
         if ["Progman", "WorkerW", "Shell_TrayWnd"].contains(&cls.as_str()) {
             return None;
         }
-        // anything with a title bar is not fullscreen, even when it covers the whole screen because no AppBar
-        // space is reserved; a fullscreen app sits exactly on the monitor without one. Not IsZoomed: Chrome and
-        // Edge keep WS_MAXIMIZE when a maximized window goes fullscreen (F11, YouTube), only the caption goes.
-        if GetWindowLongPtrW(fg, GWL_STYLE) & WS_CAPTION.0 as isize == WS_CAPTION.0 as isize {
-            return None;
-        }
-        let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
-            return None;
-        }
-        Some(r)
+        Some(monitor)
     }
 }
 
@@ -1076,27 +1177,41 @@ fn set_spotlight_hotkey(on: bool)->bool {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|s|s=="--apply-update") {
+        std::process::exit(if update::worker().is_ok(){0}else{1});
+    }
+    if std::env::args_os().nth(1).is_some_and(|s|s=="--self-test") {
+        std::process::exit(if platform::self_test() {0} else {1});
+    }
+    if std::env::args_os().nth(1).is_some_and(|s|s=="--version") {
+        use std::io::Write;
+        let _=writeln!(std::io::stdout(),"MacDock {}",update::VERSION);
+        return;
+    }
     if std::env::args_os().nth(1).is_some_and(|v|v=="--gpu-meter-pipe") {
         power::serve_gpu();
         return;
     }
-    if std::env::args().any(|a| a == "--restore") {
+    if std::env::args_os().any(|a| a == "--restore") {
         // escape hatch if the dock was killed while the taskbar was hidden
+        stage::recover();
         taskbar::restore(true);
         genie::restore_system_animation();
         return;
     }
+    update::cleanup();
     // no console in a windows-subsystem exe: keep the last panic where it can be read
     std::panic::set_hook(Box::new(|info| {
         let _ = std::fs::create_dir_all(config::dir());
         let bt = std::backtrace::Backtrace::force_capture();
         let _ = std::fs::write(format!("{}\\panic.log", config::dir()), format!("{info}\n{bt}"));
-        taskbar::restore(true);
-        genie::restore_system_animation();
+        stage::recover();
+        taskbar::restore(false);
+        genie::recover_motion();
     }));
     // one dock at a time; the C# build uses the same name, so the two never run together
     // after "Restart MacDock" the old process may still be shutting down: wait for it a few seconds
-    let tries = if std::env::args().any(|a| a == "--restart") { 200 } else { 1 }; // up to 20 s
+    let tries = if std::env::args_os().any(|a| a == "--restart") { 200 } else { 1 }; // up to 20 s
     // Owning the mutex is what counts, not its name existing: a copy stuck on its way out (one thread caught in a
     // driver, 25 Nov 2026) still holds the name open after the thread that owned it is gone, and that is
     // WAIT_ABANDONED here, free to take, where testing the name alone kept every new copy out until a reboot.
@@ -1121,8 +1236,10 @@ fn main() {
         return;
     }
     stage::recover();
-    menubar::heal_login();
-    let cfg = Config::load();
+    let mut cfg = Config::load();
+    stage::recover_interrupted(&mut cfg);
+    if std::env::args_os().any(|a|a=="--no-stage"){cfg.stage_manager=false;}
+    if std::env::args_os().any(|a|a=="--stage-icons"){cfg.stage_icons_only=true;}
     i18n::set(&cfg.language);
     gfx::load_fonts();
     gfx::set_interface_font(&cfg.interface_font);
@@ -1145,14 +1262,19 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = windows::Win32::System::Ole::OleInitialize(None); // drag and drop onto the dock
     }
+    switcher::configure(&cfg);
     if cfg.hide_taskbar {
         taskbar::hide();
+    }else{
+        taskbar::recover_if_needed();
     }
     let hwnd = dock::create_window();
     dropfiles::register(hwnd);
     let genie = cfg.genie.then(genie::Genie::new);
     let bar = cfg.menu_bar.then(|| {
         let mut b = menubar::MenuBar::new(menubar::create_window(), cfg.tray_icons, cfg.ai_usage, cfg.battery_percent);
+        b.set_logo(&cfg.menu_logo);
+        b.configure_status(&cfg);
         b.set_solid_option(cfg.menu_bar_solid);
         b.set_reduce_motion(cfg.reduce_motion);
         b
@@ -1160,10 +1282,10 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     if cfg.menu_bar && cfg.ai_usage {
         ai_usage::start(cfg.claude_limit_5h, cfg.claude_usage_oauth, || {});
     }
+    widgets::set_frost(cfg.widget_frost);
     let want_widgets = cfg.desktop_widgets;
-    let want_switcher = cfg.app_switcher;
-    let started = [cfg.menu_bar, want_widgets, want_switcher, cfg.claude_usage_oauth];
-    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
+    let started = [cfg.menu_bar, want_widgets, cfg.claude_usage_oauth];
+    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, primary_owner:None, bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
     app.apply_genie_timing();
     if app.dock.config().launchpad_style == "classic" {
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)
@@ -1177,10 +1299,6 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         widgets::reduce_motion(app.dock.cfg.reduce_motion);
         widgets::start(); // after the bar and dock reserved their strips, so the work area is final
     }
-    if want_switcher {
-        switcher::set_backtick(app.dock.config().alt_backtick);
-        switcher::start();
-    }
     // Hover previews belong to Dock, independently of Alt+Tab.
     fan::start();
     picker::start();
@@ -1189,18 +1307,19 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
 
     hang::watch(hwnd);
     update::start(app.dock.cfg.update_check);
+    stage::set_icons_only(app.dock.cfg.stage_icons_only);
     stage::set_sidebar(app.dock.cfg.stage_sidebar);
-    if app.dock.cfg.stage_manager || std::env::args_os().any(|a|a=="--stage") {
+    if !std::env::args_os().any(|a|a=="--no-stage") && (app.dock.cfg.stage_manager || std::env::args_os().any(|a|a=="--stage" || a=="--stage-icons")) {
         stage::startup();
         app.dock.cfg.stage_manager=stage::enabled();
-        app.update_fullscreen();
     }
-    if std::env::args().any(|a| a == "--settings") {
+    if std::env::args_os().any(|a| a == "--settings") {
         app.open_settings();
     }
     if let Some(g) = app.genie.as_mut() {
         g.start();
     }
+    app.update_fullscreen();
     let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART]
         .iter()
         .map(|&e| unsafe { SetWinEventHook(e, e, None, Some(on_win_event), 0, 0, WINEVENT_SKIPOWNPROCESS) })
@@ -1235,8 +1354,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             if !app.awake() && EVENTS.with(|q|q.borrow().is_empty()) {
                 // asleep: block until something happens
                 hang::mark(hang::IDLE, 0, 0);
-                if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-                    break;
+                match GetMessageW(&mut msg, HWND::default(), 0, 0).0 {
+                    -1=>break,
+                    0 if note_editor::allow_exit()=>break,
+                    0=>continue,
+                    _=>{}
                 }
                 if msg.message == WM_HOTKEY {
                     if msg.wParam.0==1 || (msg.wParam.0==winkey::SPOTLIGHT_TAP && app.dock.cfg.win_spotlight) {push(Ev::Spotlight);}
@@ -1244,8 +1366,10 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     else if notices_key && msg.wParam.0==3 {push(Ev::Notices);}
                 }
                 hang::mark(hang::DISPATCH, msg.message, msg.hwnd.0 as isize);
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                if !note_editor::handle_key(&msg) {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
             // Do not let a flood of window messages monopolize a display frame.
             // Never drop input or timer messages: resume the pump on the next frame.
@@ -1255,7 +1379,8 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             while !EVENTS.with(|q|matches!(q.borrow().last(),Some(Ev::Genie(genie::GenieEv::Down(..)) | Ev::MinimizeStart(_))))
                 && PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
-                    break 'run;
+                    if note_editor::allow_exit() {break 'run;}
+                    continue;
                 }
                 if msg.message == WM_HOTKEY {
                     if msg.wParam.0==1 || (msg.wParam.0==winkey::SPOTLIGHT_TAP && app.dock.cfg.win_spotlight) {push(Ev::Spotlight);}
@@ -1263,8 +1388,10 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     else if notices_key && msg.wParam.0==3 {push(Ev::Notices);}
                 }
                 hang::mark(hang::DISPATCH, msg.message, msg.hwnd.0 as isize);
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                if !note_editor::handle_key(&msg) {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
                 if pumping.is_some_and(|t|t.elapsed().as_micros() >= 1800) { break; }
             }
             loop {
@@ -1282,7 +1409,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                         }
                     }
                     hang::mark(hang::EVENT, ev_kind(&e), 0);
-                    if !app.handle(e) {
+                    if !app.handle(e) && note_editor::allow_exit() {
                         break 'run;
                     }
                 }
@@ -1310,6 +1437,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 let t1 = std::time::Instant::now();
                 hang::mark(hang::GENIE, 0, 0);
                 if let Some(g) = app.genie.as_mut() {
+                    g.track_icon(std::iter::once(&app.dock).chain(app.secondary.iter()));
                     g.frame();
                 }
                 let t2 = std::time::Instant::now();
@@ -1328,6 +1456,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         if let Some(g) = app.genie.as_mut() {
             g.stop();
         }
+        app.close_flyout();
         if let Some(b) = app.bar.as_mut() {
             b.shutdown();
         }

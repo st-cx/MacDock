@@ -729,7 +729,14 @@ pub fn ui_face() -> &'static str {
         i => &interface_fonts()[i],
     }
 }
-pub const ICONS: &str = "Segoe Fluent Icons";
+pub fn icon_face() -> &'static str { crate::platform::features().symbols }
+
+pub fn font_status() -> [bool;4] {
+    load_fonts();
+    let (latin,han)=PRIVATE_FONTS.get().copied().unwrap_or_default();
+    let (display,text)=WIDGET_FACES.get().copied().unwrap_or_default();
+    [latin,han,display,text]
+}
 
 /// Measure text in pixels without rasterizing it.
 /// Text is drawn and measured over and over with the same strings (every frame of an animation, every
@@ -779,7 +786,7 @@ fn measure_gdi(s: &str, f: Font) -> (i32, i32) {
     }
 }
 
-unsafe fn make_font(f: Font) -> HFONT {
+pub(crate) unsafe fn make_font(f: Font) -> HFONT {
     let face = wide(f.face);
     CreateFontW(
         -f.px, 0, 0, 0, f.weight, 0, 0, 0,
@@ -1046,6 +1053,7 @@ pub fn blit_over(dst: &mut tiny_skia::PixmapMut, src: &Pixmap, x: i32, y: i32) {
 
 /// A white wash over `pm`, fading from alpha `a0` at device row `top` to `a1` at `top + h` (rows relative to
 /// the pixmap), only where `pm` is already covered, so the shape's edge stays put.
+#[cfg(test)]
 pub fn white_wash(pm: &mut Pixmap, top: f32, h: f32, a0: u8, a1: u8) {
     let w = pm.width() as usize;
     for (row, line) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
@@ -1070,6 +1078,7 @@ pub fn white_wash(pm: &mut Pixmap, top: f32, h: f32, a0: u8, a1: u8) {
 
 /// `white_wash` with a shade laid down first (`shade` = colour and alpha), in the same single pass: a glass
 /// window's tint and wash, which as two tiny-skia fills cost a few ms a frame while Spotlight grows.
+#[cfg(test)]
 pub fn shade_wash(pm: &mut Pixmap, top: f32, h: f32, shade: (u8, u8, u8, u8), a0: u8, a1: u8) {
     let w = pm.width() as usize;
     let sa = shade.3 as u32;
@@ -1111,38 +1120,6 @@ pub fn over_sparse(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-/// A light blur (about 1 px): two [1 2 1] passes each way, in integers. Cheap enough to run on every
-/// frame of video behind the dock.
-pub fn soften(pm: &mut Pixmap) {
-    let (w, h) = (pm.width() as usize, pm.height() as usize);
-    if w < 3 || h < 3 {
-        return;
-    }
-    let data = pm.data_mut();
-    let mut tmp = vec![0u8; data.len()];
-    let row = w * 4;
-    for _ in 0..2 {
-        // horizontal: data -> tmp
-        for y in 0..h {
-            let (s, d) = (&data[y * row..][..row], &mut tmp[y * row..][..row]);
-            d[..4].copy_from_slice(&s[..4]);
-            d[row - 4..].copy_from_slice(&s[row - 4..]);
-            for i in 4..row - 4 {
-                d[i] = ((s[i - 4] as u16 + 2 * s[i] as u16 + s[i + 4] as u16 + 2) >> 2) as u8;
-            }
-        }
-        // vertical: tmp -> data
-        data[..row].copy_from_slice(&tmp[..row]);
-        data[(h - 1) * row..].copy_from_slice(&tmp[(h - 1) * row..]);
-        for y in 1..h - 1 {
-            let (a, b, c) = (&tmp[(y - 1) * row..][..row], &tmp[y * row..][..row], &tmp[(y + 1) * row..][..row]);
-            let d = &mut data[y * row..][..row];
-            for i in 0..row {
-                d[i] = ((a[i] as u16 + 2 * b[i] as u16 + c[i] as u16 + 2) >> 2) as u8;
-            }
-        }
-    }
-}
 
 /// A box blur run three times each way (close to a gaussian of about `radius`). Outside the picture counts as
 /// transparent. The vertical passes walk whole rows with one sum per byte, so they read memory in order and
@@ -1431,8 +1408,24 @@ pub fn draw_pixmap_aa(dst: &mut PixmapMut, src: &Pixmap, opacity: f32, quality: 
     dst.fill_rect(rect, &paint, t, None);
 }
 
+/// A cache worker may not have initialized COM yet. Pair every successful
+/// call, including S_FALSE. An existing STA stays in its original apartment.
+struct ImagingApartment(bool);
+impl ImagingApartment {
+    fn enter()->Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        Self(unsafe { CoInitializeEx(None,COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+impl Drop for ImagingApartment {
+    fn drop(&mut self) {
+        if self.0 {unsafe {windows::Win32::System::Com::CoUninitialize();}}
+    }
+}
+
 /// Decode an image file (PNG etc.) with WIC into premultiplied BGRA, shrunk to fit `max_px` if larger.
 pub fn image_file(path: &str, max_px: u32) -> Option<Pixmap> {
+    let _com=ImagingApartment::enter();
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wp = wide(path);
@@ -1443,6 +1436,7 @@ pub fn image_file(path: &str, max_px: u32) -> Option<Pixmap> {
 
 /// Decode an encoded image held in memory (album art).
 pub fn image_bytes(bytes: &[u8], max_px: u32) -> Option<Pixmap> {
+    let _com=ImagingApartment::enter();
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let st = f.CreateStream().ok()?;
@@ -1481,7 +1475,9 @@ unsafe fn decode(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, max_px: u32) -
         sc.Initialize(&frame, dw, dh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
         let cv = f.CreateFormatConverter().ok()?;
         cv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        let mut v = vec![0u8; (dw * dh * 4) as usize];
+        let pixels=dw.checked_mul(dh)?;
+        if pixels>64*1024*1024 {return None;}
+        let mut v = vec![0u8; pixels as usize * 4];
         cv.CopyPixels(std::ptr::null(), dw * 4, &mut v).ok()?;
         Pixmap::from_vec(v, IntSize::from_wh(dw, dh)?)
     }
@@ -1509,32 +1505,17 @@ pub fn icon_pixmap(h: HICON, px: u32) -> Option<Pixmap> {
     if h.0.is_null() || px == 0 {
         return None;
     }
-    let draw = |bg: u8| -> Option<Vec<u8>> {
-        unsafe {
-            let dc = CreateCompatibleDC(HDC::default());
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: px as i32, biHeight: -(px as i32), biPlanes: 1,
-                    biBitCount: 32, biCompression: BI_RGB.0, ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            if dc.0.is_null() { return None; }
-            let Ok(bmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-                let _ = DeleteDC(dc);
-                return None;
-            };
-            let old = SelectObject(dc, bmp);
-            std::ptr::write_bytes(bits as *mut u8, bg, (px * px * 4) as usize);
-            let ok = DrawIconEx(dc, 0, 0, h, px as i32, px as i32, 0, HBRUSH::default(), DI_NORMAL).is_ok();
-            let _ = GdiFlush();
-            let v = std::slice::from_raw_parts(bits as *const u8, (px * px * 4) as usize).to_vec();
-            SelectObject(dc, old);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(dc);
-            ok.then_some(v)
+    // A closed source can invalidate its icon between WM_GETICON and this
+    // draw. Use the same checked RAII surface as the rest of the renderer.
+    if px>4096{return None;}
+    let mut surface=Surface::new(px,px)?;
+    let mut draw = |bg: u8| -> Option<Vec<u8>> {
+        surface.bytes().fill(bg);
+        unsafe{
+            DrawIconEx(surface.dc(),0,0,h,px as i32,px as i32,0,HBRUSH::default(),DI_NORMAL).ok()?;
+            if !GdiFlush().as_bool(){return None;}
         }
+        Some(surface.bytes().to_vec())
     };
     let (b, wh) = (draw(0)?, draw(255)?);
     let mut out = vec![0u8; b.len()];
@@ -1550,10 +1531,35 @@ pub fn icon_pixmap(h: HICON, px: u32) -> Option<Pixmap> {
     Pixmap::from_vec(out, IntSize::from_wh(px, px)?)
 }
 
-/// Write opaque BGRA pixels as a PNG with WIC. Callable from any thread (initializes COM for it).
+/// WIC PNG encoders expect straight alpha. A cached logo read by WIC later
+/// must not have its antialiased edges multiplied by alpha twice.
+pub fn save_icon(path:&str,pm:&Pixmap)->bool {
+    let mut pixels=pm.data().to_vec();
+    for p in pixels.chunks_exact_mut(4) {
+        let a=p[3] as u32;
+        if a!=0 && a!=255 {
+            for v in &mut p[..3] {*v=((*v as u32*255+a/2)/a).min(255) as u8;}
+        }
+    }
+    save_png(path,pm.width(),pm.height(),&pixels)
+}
+
+#[test]
+fn png_logo_keeps_translucent_edges_on_a_fresh_thread() {
+    let path=format!(r"{}\target\translucent_logo.png",env!("CARGO_MANIFEST_DIR"));
+    let mut pm=Pixmap::new(2,2).unwrap();
+    for p in pm.data_mut().chunks_exact_mut(4) {p.copy_from_slice(&[24,60,99,120]);}
+    assert!(save_icon(&path,&pm));
+    let decoded=image_file(&path,2).unwrap();
+    assert!(decoded.data().iter().zip(pm.data()).all(|(a,b)|a.abs_diff(*b)<=1));
+    let _=std::fs::remove_file(&path);
+}
+
+/// Write straight BGRA pixels as a PNG with WIC. Callable from any thread (initializes COM for it).
 pub fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) -> bool {
+    if w==0 || h==0 || w.checked_mul(h).and_then(|n|n.checked_mul(4)).map(|n|n as usize)!=Some(bgra.len()) { return false; }
+    let _com=ImagingApartment::enter();
     unsafe {
-        let initialized = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok();
         let run = || -> windows::core::Result<()> {
             let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let stream = f.CreateStream()?;
@@ -1579,9 +1585,7 @@ pub fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) -> bool {
             enc.Commit()?;
             Ok(())
         };
-        let saved = run().is_ok();
-        if initialized { windows::Win32::System::Com::CoUninitialize(); }
-        saved
+        run().is_ok()
     }
 }
 
@@ -1729,6 +1733,7 @@ fn panel_limits_bright_wallpaper_without_an_inset_seam() {
     assert!(p.data().chunks_exact(4).all(|v|v[..3].iter().all(|ch|*ch<=v[3])));
 }
 
+#[cfg(test)]
 pub fn liquid_glass(
     src: &Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, band: f32, origin: (f32, f32), src_at: (f32, f32),
 ) -> Option<(Pixmap, i32, i32)> {
@@ -2308,4 +2313,37 @@ pub fn new_d3d() -> Option<(windows::Win32::Graphics::Direct3D11::ID3D11Device, 
         let _ = unsafe { mt.SetMultithreadProtected(true) };
     }
     Some((dev, ctx))
+}
+
+/// Give apps with no shell icon a stable visual identity. Call once per
+/// cached item, never launch a shell extension to render a fallback.
+pub fn monogram(name:&str,px:u32)->Option<Pixmap>{
+    use tiny_skia::{Paint,Color,FillRule,Transform,PixmapPaint};
+    let paint=|rgb:(u8,u8,u8),a| {
+        let mut p=Paint::default();
+        p.set_color(Color::from_rgba8(rgb.2,rgb.1,rgb.0,a));
+        p
+    };
+    let mut pm=Pixmap::new(px,px)?;
+    let side=px as f32;
+    let path=rrect(side*0.045,side*0.045,side*0.91,side*0.91,side*0.218)?;
+    let initial=name.chars().find(|c|c.is_alphanumeric()).unwrap_or('?');
+    let colors=[(77,114,210),(66,133,143),(201,101,93),(118,95,200)];
+    pm.fill_path(&path,&paint(colors[initial as usize%colors.len()],245),FillRule::Winding,Transform::identity(),None);
+    pm.stroke_path(&path,&paint((255,255,255),70),&tiny_skia::Stroke{width:side*0.015,..Default::default()},Transform::identity(),None);
+    let f=Font{face:ui_face(),px:(side*0.49).round() as i32,weight:650};
+    if let Some(letter)=text_ex(&initial.to_ascii_uppercase().to_string(),f,(255,255,255)){
+        let (x,y)=((px as i32-letter.width() as i32)/2,(px as i32-letter.height() as i32)/2);
+        pm.draw_pixmap(x,y,letter.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
+    }
+    Some(pm)
+}
+
+#[test]
+fn fallback_icon_uses_a_readable_initial() {
+    for name in ["MacDock","计算器","🎨 图像","123","🤷",""] {
+        let pm=monogram(name,48).unwrap();
+        assert!(pm.data().chunks_exact(4).any(|p|p[3]>220 && p[0]>210 && p[1]>210 && p[2]>210));
+        assert_eq!(pm.data()[3],0);
+    }
 }

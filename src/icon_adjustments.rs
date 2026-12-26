@@ -1,5 +1,5 @@
 //! Optional Dock artwork, independent of the shared, auto-saved config.json.
-//! Rules are immutable during the process, so the existing (spec, exe, ...) cache key is sufficient.
+//! Legacy rules are immutable. In-app edits override them, keyed by launch target.
 use serde_json::Value;
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::OnceLock};
 use tiny_skia::Pixmap;
@@ -58,9 +58,72 @@ pub fn render(spec: &str, exe: Option<&str>, px: u32) -> Option<Pixmap> {
         .or_else(|| crate::shell::icon(exe?, px.max(128))))
 }
 
+pub fn key(spec:&str)->String{format!("pin:{}",spec.to_lowercase())}
+
+/// Use the launch target for both unpinned and pinned instances. Older
+/// versions stored the original per-item key or a direct path.
+pub fn setting<'a>(cfg:&'a crate::config::Config,item:&str,spec:&str)->Option<&'a Value>{
+    cfg.icon_overrides.get(&key(spec)).or_else(||cfg.icon_overrides.get(item))
+}
+pub fn size(value:&Value)->Option<u8>{value["Size"].as_u64().filter(|n|(50..=100).contains(n)).map(|n|n as u8)}
+fn local_image(value:&Value)->Option<&str>{
+    let file=value["Image"].as_str()?;
+    let stem=file.strip_suffix(".png")?;
+    (stem.len()==32 && stem.bytes().all(|b|b.is_ascii_hexdigit())).then_some(file)
+}
+fn read_image(path:&str,px:u32)->Option<Pixmap>{
+    let ext=Path::new(path).extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let raw=match ext.as_str(){
+        "lnk"|"exe"|"dll"=>crate::shell::icon(path,px),
+        _=>crate::gfx::image_file(path,px)
+    }?;
+    raw.pixels().iter().any(|p|p.alpha()>=16).then_some(raw)
+}
+pub fn source(value:&Value,px:u32)->Option<Pixmap>{
+    if let Some(leaf)=local_image(value){
+        let path=PathBuf::from(crate::config::dir()).join("icon-adjustments").join(leaf);
+        return read_image(path.to_str()?,px);
+    }
+    // Read legacy string-based choices without writing paths to new entries.
+    read_image(value.as_str()?,px)
+}
+pub fn choose(owner:windows::Win32::Foundation::HWND)->Option<String>{
+    let path=crate::shell::pick_icon_file(owner)?;
+    let dir=PathBuf::from(crate::config::dir()).join("icon-adjustments");
+    let ok=(||{
+        let raw=read_image(&path,512)?;
+        std::fs::create_dir_all(&dir).ok()?;
+        let name=format!("{:032x}.png",unsafe{windows::Win32::System::Com::CoCreateGuid()}.ok()?.to_u128());
+        let out=dir.join(&name);
+        crate::gfx::save_icon(out.to_str()?,&raw).then_some(name)
+    })();
+    if ok.is_none(){
+        let msg=crate::shell::wide(crate::i18n::t("Choose a readable image or app icon."));
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe{MessageBoxW(owner,windows::core::PCWSTR(msg.as_ptr()),windows::core::w!("MacDock"),MB_OK|MB_ICONWARNING);}
+    }
+    ok
+}
+pub const SIZES:[u8;7]=[50,60,70,80,85,90,100];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn customization_survives_pinning_and_rejects_untrusted_paths(){
+        let spec=r"C:\工具\Photos.exe";
+        let mut cfg=crate::config::Config::default();
+        let key=key(spec);
+        cfg.icon_overrides.insert(key.clone(),serde_json::json!({"Size":85,"Image":"12345678901234567890123456789012.png"}));
+        let val=setting(&cfg,"running:1",spec).unwrap();
+        assert_eq!(setting(&cfg,&key,&spec.to_lowercase()),Some(val));
+        assert_eq!(size(val),Some(85));
+        assert!(local_image(val).is_some());
+        for file in ["../local.png","a.dll","\\\\server\\share\\test.png",""]{
+            let val=serde_json::json!({"Size":170,"Image":file});
+            assert_eq!(local_image(&val),None);assert_eq!(size(&val),None);
+        }
+    }
 
     #[test]
     fn exact_pin_wins_over_exe_and_unrelated_apps_stay_native() {

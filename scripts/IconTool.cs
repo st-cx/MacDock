@@ -32,7 +32,7 @@ namespace MacDockTools
             try
             {
                 string root = Path.Combine(Environment.GetEnvironmentVariable("APPDATA") ?? "",
-                    "MacDock-Preview-V2");
+                    "MacDock-StCX");
                 using (var form = new IconTool(new IconRules(root))) Application.Run(form);
             }
             catch (Exception ex)

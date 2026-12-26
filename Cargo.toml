@@ -1,14 +1,17 @@
 [package]
 name = "macdock"
-version = "0.8.4"
+version = "50.0.0"
 edition = "2021"
-description = "A macOS-style dock and menu bar for Windows 11"
+description = "A macOS-style dock and menu bar for Windows 10 and 11"
 license = "MIT"
-repository = "https://github.com/Yuniuy/MacDock"
+repository = "https://github.com/st-cx/MacDock"
 
 [dependencies]
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 serde_json = "1"
+sha2 = "0.10"
+rayon = "1.10"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 windows-core = "0.58"
 
 [dependencies.windows]
@@ -86,6 +89,10 @@ features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
 ]
+
+[dev-dependencies.windows]
+version = "0.58"
+features = ["Win32_System_StationsAndDesktops"]
 
 [profile.release]
 opt-level = 3

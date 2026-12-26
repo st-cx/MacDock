@@ -28,7 +28,7 @@ pub fn set_paused(on: bool) {
     PAUSED.store(on, Ordering::Relaxed);
 }
 
-fn notify() {
+pub(crate) fn notify() {
     let h = NOTIFY.load(Ordering::Relaxed);
     if h != 0 {
         unsafe {
@@ -38,8 +38,8 @@ fn notify() {
 }
 
 // Local counters only. A single in-flight read per metric serves all monitors.
-type Counters = HashMap<windows::core::GUID,(u64,u64)>;
-fn adapters() -> Option<Counters> {
+pub(crate) type Counters = HashMap<windows::core::GUID,(u64,u64)>;
+pub(crate) fn adapters() -> Option<Counters> {
     use windows::Win32::NetworkManagement::IpHelper::{GetIfTable2,FreeMibTable};
     unsafe {
         let mut p = std::ptr::null_mut();
@@ -53,7 +53,7 @@ fn adapters() -> Option<Counters> {
     }
 }
 
-fn speed(prev: &Counters, next: &Counters, dt:f64) -> Option<[u64;2]> {
+pub(crate) fn speed(prev: &Counters, next: &Counters, dt:f64) -> Option<[u64;2]> {
     if !(0.25..=20.).contains(&dt) { return None; }
     let mut delta = [0u64;2];
     for (id,(rx,tx)) in next {
@@ -87,37 +87,32 @@ fn drives() -> Vec<(char,u64,u64)> {
 
 #[derive(Default)]
 struct Readout {
-    last: Option<(Instant,Counters)>,
-    rate: Option<[u64;2]>,
     disks: Vec<(char,u64,u64)>,
-    next: [Option<Instant>;2],
-    busy: [bool;2],
+    next: Option<Instant>,
+    busy: bool,
 }
+
 pub fn readout(network:bool) -> (Option<[u64;2]>,Vec<(char,u64,u64)>) {
+    if network {
+        if PAUSED.load(Ordering::Relaxed) {return (None,vec![]);}
+        return (crate::net_stats::sample(false).speed,vec![]);
+    }
     static CACHE: OnceLock<Mutex<Readout>> = OnceLock::new();
     let state = CACHE.get_or_init(Default::default);
     let mut m = state.lock().unwrap_or_else(|e|e.into_inner());
-    let i = network as usize;
-    if !m.busy[i] && m.next[i].is_none_or(|at| Instant::now()>=at) && !PAUSED.load(Ordering::Relaxed) {
-        m.busy[i] = true;
-        if std::thread::Builder::new().name("widget-counters".into()).spawn(move || {
-            let counters = network.then(adapters).flatten();
-            let disks = (!network).then(drives);
-            let now = Instant::now();
+    if !m.busy && m.next.is_none_or(|at|Instant::now()>=at) && !PAUSED.load(Ordering::Relaxed) {
+        m.busy = true;
+        if std::thread::Builder::new().name("widget-drives".into()).spawn(move || {
+            let disks = drives();
             let mut m = state.lock().unwrap_or_else(|e|e.into_inner());
-            if let Some(list) = disks { m.disks=list; }
-            if network {
-                m.rate = m.last.as_ref().zip(counters.as_ref()).and_then(|((at,prev),next)|
-                    speed(prev,next,now.duration_since(*at).as_secs_f64()));
-                m.last = counters.map(|v|(now,v));
-            }
-            m.busy[i] = false;
-            m.next[i] = Some(now + Duration::from_secs(if network {4} else {29}));
+            m.disks=disks;
+            m.busy=false;
+            m.next=Some(Instant::now()+Duration::from_secs(29));
             drop(m);
             notify();
-        }).is_err() { m.busy[i]=false; }
+        }).is_err(){m.busy=false;}
     }
-    if network { (m.rate,vec![]) } else { (None,m.disks.clone()) }
+    (None,m.disks.clone())
 }
 
 #[test]
@@ -667,7 +662,7 @@ fn enc(s: &str) -> String {
 
 fn fetch_weather(city: &str, lang: &str) -> Result<Weather, String> {
     let get = |host: &str, path: &str| -> Result<serde_json::Value, String> {
-        let (status, body) = crate::claude_oauth::get(host, path, "Accept: application/json\r\n")?;
+        let (status, body) = crate::http::get(host, path, "Accept: application/json\r\n")?;
         if status != 200 {
             return Err(crate::i18n::fmt!("weather service answered {status}", "天气服务返回状态码 {status}"));
         }
@@ -824,15 +819,6 @@ pub fn notes() -> (Arc<String>, u64) {
     cached(&NOTES, &notes_path())
 }
 
-/// Open a file in its editor, made first (with a first line saying what it is for) if missing.
-pub fn edit_file(path: &str, first: &str) {
-    if !std::path::Path::new(path).exists() {
-        let _ = std::fs::create_dir_all(crate::config::dir());
-        let _ = std::fs::write(path, first);
-    }
-    crate::shell::launch(path);
-}
-
 pub fn tasks_header() -> &'static str {
     if crate::i18n::lang() == crate::i18n::Lang::ZhCn {
         return "# 每行填写一项任务。可在桌面小组件中勾选完成，每天早晨会自动取消勾选。\r\n";
@@ -902,8 +888,12 @@ pub fn tasks() -> (Vec<(bool, String)>, u64) {
     if list.iter().any(|t| t.0) {
         let today = local_day(SystemTime::now());
         if mtime(&path).and_then(local_day).is_some_and(|d| Some(d) != today) {
-            let _ = std::fs::write(&path, set_task(&text, None, false));
-            return tasks();
+            // On a read-only file or a clock change, unbounded recursion used to
+            // overflow the stack. Make one attempt, then show the file on disk.
+            if crate::config::write_file(std::path::Path::new(&path),set_task(&text,None,false).as_bytes()).is_ok() {
+                let (updated,stamp)=cached(&TASKS,&path);
+                return (parse_tasks(&updated),stamp);
+            }
         }
     }
     (list, stamp)
@@ -913,7 +903,9 @@ pub fn toggle_task(i: usize) {
     let path = tasks_path();
     let (text, _) = cached(&TASKS, &path);
     let Some(done) = parse_tasks(&text).get(i).map(|t| t.0) else { return };
-    let _ = std::fs::write(&path, set_task(&text, Some(i), !done));
+    if crate::config::write_file(std::path::Path::new(&path),set_task(&text,Some(i),!done).as_bytes()).is_ok() {
+        notify();
+    }
 }
 
 #[cfg(test)]

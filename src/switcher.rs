@@ -16,7 +16,7 @@
 //! Reduce motion), frames paced to the display by a thread that waits on DwmFlush.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicIsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config;
 use crate::gfx::{self, Font, Surface};
 use crate::shell::{self, AppWindow, Shell};
 
@@ -49,9 +48,10 @@ const MARGIN: f32 = 40.0; // shadow room around the panel
 const SHOW_DELAY_MS: u32 = 90; // a quicker Alt+Tab tap switches without flashing the panel
 const FADE_MS: f32 = 110.0; // the panel fades in
 const SLIDE_MS: f32 = 105.0; // the selection glides to the next app
-const GLASS_WAIT: Duration = Duration::from_millis(300); // then the panel shows on plain glass rather than wait on
+const GLASS_WAIT: Duration = Duration::from_millis(8); // then the panel shows on plain glass rather than wait on
 const ICON_CACHE: usize = 48; // icons kept, apps no longer running included, before the cache is trimmed
 
+const WM_MOUSELEAVE:u32=0x02A3;
 const TIMER_SHOW: usize = 1;
 const TIMER_POLL: usize = 2; // Alt released but its key-up missed (hook timed out, secure desktop): commit anyway
 
@@ -65,8 +65,24 @@ const WM_SW_ICON: u32 = WM_APP + 7; // icons came back from the loader thread
 const WM_SW_FRAME: u32 = WM_APP + 8; // the display took a frame: draw the next one
 const WM_SW_CYCLE: u32 = WM_APP + 9; // Alt+`: wparam 1 = backwards
 
+const WM_SW_CLOSE_ONE: u32 = WM_APP + 10;
+static THIS_SCREEN: AtomicBool = AtomicBool::new(false);
+static PER_WINDOW: AtomicBool = AtomicBool::new(false);
 static HWND_SW: AtomicIsize = AtomicIsize::new(0);
-static ACTIVE: AtomicBool = AtomicBool::new(false); // an Alt+Tab session is running: the hook eats our keys
+// The hook and the panel run independently. Closing a slow previous session
+// must never release the shortcuts of the next one.
+static SESSION: AtomicIsize = AtomicIsize::new(0);
+static SEQUENCE: AtomicIsize = AtomicIsize::new(1);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static SPAWNED: AtomicBool = AtomicBool::new(false);
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+const WM_SW_TOGGLE:u32=WM_APP+11;
+
+fn release_session(active:&AtomicIsize, token:isize) {
+    if token!=0 {
+        let _=active.compare_exchange(token,0,Ordering::AcqRel,Ordering::Relaxed);
+    }
+}
 static BACKTICK: AtomicBool = AtomicBool::new(true); // Alt+` cycles the app's windows (the AltBacktick setting)
 static ANIMATING: AtomicBool = AtomicBool::new(false); // the pacer thread posts WM_SW_FRAME each frame
 static FRAME_QUEUED: AtomicBool = AtomicBool::new(false); // one WM_SW_FRAME at a time in the queue
@@ -75,8 +91,16 @@ static LOADED: Mutex<Vec<(String, u32, Option<Pixmap>)>> = Mutex::new(Vec::new()
 struct App {
     key: String,
     name: String,
+    pids: Vec<u32>, // captured with the window list, never refreshed to authorize a close
     wins: Vec<HWND>, // front first
     icon: String, // the Icon drawn: the app's, shared by all its windows when listed per window
+}
+
+impl App {
+    fn valid_windows(&self)->Vec<HWND>{
+        self.wins.iter().copied().zip(&self.pids)
+            .filter_map(|(h,&pid)|(pid!=0 && shell::window_pid(h)==pid).then_some(h)).collect()
+    }
 }
 
 /// An app's name and icon, kept across Alt+Tabs.
@@ -97,6 +121,7 @@ struct IconJob {
 }
 
 struct Switcher {
+    session:isize,
     hwnd: HWND,
     shell: Shell,
     icons: HashMap<String, Icon>,
@@ -104,6 +129,7 @@ struct Switcher {
     loader: Option<mpsc::Sender<IconJob>>,
     apps: Vec<App>,
     sel: usize,
+    pressed: Option<(u32,usize,bool)>,
     shown: bool,
     s: f32,
     pos: (i32, i32),
@@ -173,16 +199,25 @@ fn paint(rgb: (u8, u8, u8), a: u8) -> Paint<'static> {
 /// The selected app's name for a panel this wide: at most 39 characters, then cut with an ellipsis
 /// until it fits `room` px. A name wider than the panel has nowhere to go, so it is shortened instead.
 fn fit_name(name: &str, font: Font, room: f32) -> (String, Option<Pixmap>) {
-    let mut keep: Vec<char> = name.chars().take(39).collect();
-    let mut text: String =
-        if name.chars().count() > 39 { keep.iter().chain(Some(&'…')).collect() } else { keep.iter().collect() };
-    let mut t = gfx::text_ex(&text, font, (255, 255, 255));
-    while keep.len() > 1 && t.as_ref().is_some_and(|p| p.width() as f32 > room) {
-        keep.pop();
-        text = keep.iter().chain(Some(&'…')).collect();
-        t = gfx::text_ex(&text, font, (255, 255, 255));
+    let keep: Vec<char> = name.chars().take(40).collect();
+    let render=|n:usize|{
+        let mut text:String=keep[..n].iter().collect();
+        if n<keep.len(){text.push('…');}
+        let pm=gfx::text_ex(&text,font,(255,255,255));
+        (text,pm)
+    };
+    let mut hi=keep.len().min(39);
+    let full=render(hi);
+    if hi<=1 || full.1.as_ref().is_none_or(|p|p.width() as f32<=room){return full;}
+    let mut lo=1;
+    let mut best=render(lo);
+    while lo+1<hi{
+        let mid=(lo+hi)/2;
+        let next=render(mid);
+        if next.1.as_ref().is_some_and(|p|p.width() as f32<=room){lo=mid;best=next;}
+        else{hi=mid;}
     }
-    (text, t)
+    best
 }
 
 /// The x of the selected app's name: centred under its icon, kept `12 * s` inside the panel edges.
@@ -301,6 +336,7 @@ impl Switcher {
             if !self.per_window {
                 if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
                     a.wins.push(w.hwnd);
+                    a.pids.push(w.pid);
                     continue;
                 }
             }
@@ -324,9 +360,9 @@ impl Switcher {
                 // is what it draws. A window with no title is named after its app.
                 let title = w.title.trim();
                 let name = if title.is_empty() { ic.name.clone() } else { title.to_string() };
-                apps.push(App { key: format!("win:{}", w.hwnd.0 as isize), name, icon: key, wins: vec![w.hwnd] });
+                apps.push(App { pids: vec![w.pid], key: format!("win:{}", w.hwnd.0 as isize), name, icon: key, wins: vec![w.hwnd] });
             } else {
-                apps.push(App { key: key.clone(), name: ic.name.clone(), icon: key, wins: vec![w.hwnd] });
+                apps.push(App { pids: vec![w.pid], key: key.clone(), name: ic.name.clone(), icon: key, wins: vec![w.hwnd] });
             }
         }
         if self.icons.len() > ICON_CACHE {
@@ -358,9 +394,8 @@ impl Switcher {
         let mut seen = false;
         for (key, px, pm) in got {
             let Some(ic) = self.icons.get_mut(&key) else { continue };
-            if pm.is_some() {
-                ic.pm = pm;
-            }
+            if pm.is_some() {ic.pm=pm;}
+            else if ic.pm.is_none(){ic.pm=gfx::monogram(&ic.name,px);}
             ic.px = px; // a failed load is not asked again at this size; an older icon stays
             seen |= self.apps.iter().any(|a| a.icon == key);
         }
@@ -420,6 +455,18 @@ impl Switcher {
         })
     }
 
+    fn close_circle(&self, i: usize) -> (f32, f32, f32) {
+        let (x,y) = self.cell_origin(i);
+        let r = (self.cell * 0.107).clamp(7.5*self.s, 10.*self.s);
+        (x+self.cell-r-3.*self.s, y+r+3.*self.s, r)
+    }
+
+    fn close_at(&self, x:f32, y:f32) -> Option<usize> {
+        let i = self.cell_at(x, y)?;
+        let (u, v, r) = self.close_circle(i);
+        ((x-u).hypot(y-v) <= r+2.5*self.s).then_some(i)
+    }
+
     /// The selection square's x: gliding from where it was towards the selected cell.
     fn highlight_x(&self, now: Instant) -> f32 {
         let to = self.cell_origin(self.sel).0;
@@ -460,7 +507,8 @@ impl Switcher {
         }
         let (_, _, pw, _) = self.panel();
         let font = Font { face: gfx::ui_face(), px: (14.0 * self.s).round() as i32, weight: 600 };
-        let (_, t) = fit_name(&a.name, font, (pw - 24.0 * self.s).max(1.0));
+        let name = if a.wins.len() > 1 { format!("{}  ·  {}", a.name, a.wins.len()) } else { a.name.clone() };
+        let (_, t) = fit_name(&name, font, (pw - 24.0 * self.s).max(1.0));
         self.label = Some((a.key.clone(), self.size.0, t));
     }
 
@@ -498,6 +546,20 @@ impl Switcher {
                     if let Some(p) = gfx::rrect(cx + inset, cy + inset, target, target, target * 0.225) {
                         pm.fill_path(&p, &paint((255, 255, 255), 0x18), FillRule::Winding, Transform::identity(), None);
                     }
+                }
+            }
+            let (x,y,r) = self.close_circle(i);
+            if let Some(p) = tiny_skia::PathBuilder::from_circle(x, y, r) {
+                let selected = i == self.sel;
+                let bg = if selected { (238,69,76) } else { (35,40,50) };
+                let stroke = tiny_skia::Stroke{ width: 1.45*s, line_cap:tiny_skia::LineCap::Round, ..Default::default() };
+                pm.fill_path(&p, &paint(bg, if selected {250} else {212}), FillRule::Winding, Transform::identity(), None);
+                pm.stroke_path(&p, &paint((255,255,255), 85), &tiny_skia::Stroke{width:s*0.8,..Default::default()}, Transform::identity(), None);
+                let mut cross = tiny_skia::PathBuilder::new();
+                let d = r * 0.33;
+                for a in [-d, d] { cross.move_to(x-d,y+a); cross.line_to(x+d,y-a); }
+                if let Some(path) = cross.finish() {
+                    pm.stroke_path(&path, &paint((255,255,255), 255), &stroke, Transform::identity(), None);
                 }
             }
         }
@@ -572,12 +634,8 @@ impl Switcher {
     }
 
     fn end(&mut self) {
+        release_session(&SESSION,std::mem::take(&mut self.session));
         unsafe {
-            // a new Alt+Tab may already be waiting (the hook runs on its own thread): leave its session on
-            let mut m = MSG::default();
-            if !PeekMessageW(&mut m, self.hwnd, WM_SW_TAB, WM_SW_TAB, PM_NOREMOVE).as_bool() {
-                ACTIVE.store(false, Ordering::Relaxed);
-            }
             let _ = KillTimer(self.hwnd, TIMER_SHOW);
             let _ = KillTimer(self.hwnd, TIMER_POLL);
             if self.shown {
@@ -587,6 +645,7 @@ impl Switcher {
         ANIMATING.store(false, Ordering::Relaxed);
         FRAME_QUEUED.store(false, Ordering::Relaxed); // a frame still queued just draws nothing
         self.shown = false;
+        self.pressed = None;
         self.glass = None;
         self.glass_job = None;
         self.surface = None;
@@ -597,9 +656,8 @@ impl Switcher {
     }
 
     fn start(&mut self, back: bool) {
-        // read per Alt+Tab, so the Settings switch applies to the next one
-        self.this_screen = config::switcher_this_screen();
-        self.per_window = config::switcher_per_window();
+        self.this_screen = THIS_SCREEN.load(Ordering::Relaxed);
+        self.per_window = PER_WINDOW.load(Ordering::Relaxed);
         self.first = 0;
         self.mon = target_monitor();
         self.collect();
@@ -609,7 +667,8 @@ impl Switcher {
         }
         self.place();
         self.want_icons();
-        self.spawn_glass();
+        // For rapid taps the release is already queued. Skip capture entirely.
+        if SESSION.load(Ordering::Acquire)==self.session { self.spawn_glass(); }
         let n = self.apps.len();
         self.sel = if n == 1 { 0 } else if back { n - 1 } else { 1 };
         self.reveal();
@@ -658,7 +717,7 @@ impl Switcher {
     }
 
     fn commit(&mut self) {
-        let wins = self.apps.get(self.sel).map(|a| a.wins.clone()).unwrap_or_default();
+        let wins = self.apps.get(self.sel).map(App::valid_windows).unwrap_or_default();
         self.end();
         let Some(&front) = wins.first() else { return };
         let hidden = crate::genie::take_hidden(&wins);
@@ -704,12 +763,21 @@ impl Switcher {
         }
     }
 
+    // Close only the front window of a group. WM_CLOSE lets the app ask to save edits.
+    // Never redirect the close if a window disappeared or its handle was recycled.
+    fn close_one(&mut self, i:usize) {
+        if !self.shown { return; }
+        let Some((h, pid)) = self.apps.get(i).and_then(|a| Some((*a.wins.first()?, *a.pids.first()?))) else { return };
+        self.end();
+        if pid != 0 && shell::window_pid(h) == pid { shell::close(h); }
+    }
+
     fn quit_selected(&mut self) {
         if self.sel >= self.apps.len() {
             return;
         }
         let a = self.apps.remove(self.sel);
-        let targets: Vec<_> = a.wins.iter().map(|&h| (h, shell::window_pid(h))).collect();
+        let targets: Vec<_> = a.wins.iter().copied().zip(a.pids.iter().copied()).collect();
         self.end();
         if crate::dock::confirm_close_all(HWND::default(), &a.name, targets.len()) {
             for (h, pid) in targets {
@@ -720,8 +788,11 @@ impl Switcher {
 
     fn hide_selected(&mut self) {
         if let Some(a) = self.apps.get(self.sel) {
-            crate::genie::remember_hidden(&a.wins);
-            crate::genie::minimize_all(&a.wins);
+            let windows=a.valid_windows();
+            if !windows.is_empty(){
+                crate::genie::remember_hidden(&windows);
+                crate::genie::minimize_all(&windows);
+            }
         }
     }
 }
@@ -760,70 +831,158 @@ fn post(msg: u32, wp: usize) {
     }
 }
 
-unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code < 0 {
-        return CallNextHookEx(HHOOK::default(), code, wp, lp);
-    }
-    let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-    let vk = k.vkCode as u16;
-    if vk == 0xE8 && k.flags.0 & LLKHF_INJECTED.0 != 0 {
-        return CallNextHookEx(HHOOK::default(), code, wp, lp); // our own dummy key
-    }
-    let is_down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-    let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0 || down(VK_MENU.0 as i32);
-    let active = ACTIVE.load(Ordering::Relaxed);
+// State lives on the hook thread. Windows updates GetAsyncKeyState *after* a hook
+// returns. Pair the swallowed downs with their ups even if Alt was released first.
+#[derive(Default)]
+struct Keys {
+    alt: u8,
+    owned: [u64; 4],
+    activity: bool,
+}
 
-    if vk == VK_TAB.0 && alt && !down(VK_LWIN.0 as i32) && !down(VK_RWIN.0 as i32) {
-        if is_down {
-            if !active {
-                ACTIVE.store(true, Ordering::Relaxed);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Route { Pass, Eat, Post(u32, usize) }
+
+impl Keys {
+    fn route(&mut self, key: VIRTUAL_KEY, pressed: bool, alt_flag: bool, win: bool, ctrl: bool, shift: bool, active: bool) -> Route {
+        self.activity = true;
+        let alt_bit = match key { VK_LMENU | VK_MENU => 1, VK_RMENU => 2, _ => 0 };
+        if alt_bit != 0 {
+            if pressed { self.alt |= alt_bit; } else { self.alt &= !alt_bit; }
+            return if !pressed && active && self.alt == 0 { Route::Post(WM_SW_COMMIT, 0) } else {Route::Pass};
+        }
+        if key.0 > 255 { return Route::Pass; }
+        let slot = &mut self.owned[key.0 as usize / 64];
+        let bit = 1u64 << (key.0 % 64);
+        let owned = *slot & bit != 0;
+        if !pressed {
+            *slot &= !bit;
+            return if owned { Route::Eat } else { Route::Pass };
+        }
+        if owned && matches!(key, VK_DELETE | VK_W | VK_F4 | VK_Q | VK_H | VK_ESCAPE | VK_RETURN) { return Route::Eat; }
+        let alt = alt_flag || self.alt != 0;
+        let route = match key {
+            VK_TAB if !win && !ctrl && alt => (WM_SW_TAB, shift as usize),
+            VK_OEM_3 if alt && !ctrl && !win && !active && BACKTICK.load(Ordering::Relaxed) => (WM_SW_CYCLE, shift as usize),
+            _ if !active || win || ctrl => return if owned { Route::Eat } else { Route::Pass },
+            VK_ESCAPE => (WM_SW_CANCEL, 0),
+            VK_LEFT => (WM_SW_MOVE, 0),
+            VK_RIGHT => (WM_SW_MOVE, 1),
+            VK_HOME => (WM_SW_MOVE, 2),
+            VK_END => (WM_SW_MOVE, 3),
+            VK_RETURN => (WM_SW_COMMIT, 0),
+            VK_DELETE | VK_W | VK_F4 => (WM_SW_CLOSE_ONE, 0),
+            VK_Q => (WM_SW_QUIT, 0),
+            VK_H => (WM_SW_HIDE, 0),
+            _ => return Route::Pass,
+        };
+        *slot |= bit;
+        Route::Post(route.0, route.1)
+    }
+}
+
+thread_local! { static KEYS: std::cell::RefCell<Keys> = Default::default(); }
+
+unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let pass = || CallNextHookEx(HHOOK::default(), code, wp, lp);
+    if code != HC_ACTION as i32 || lp.0 == 0 { return pass(); }
+    let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+    let key = VIRTUAL_KEY(k.vkCode as u16);
+    if !ENABLED.load(Ordering::Acquire){return pass();}
+    let mut token=SESSION.load(Ordering::Acquire);
+    let active=token!=0;
+    if !active && !matches!(key, VK_MENU | VK_LMENU | VK_RMENU | VK_TAB | VK_OEM_3 |
+        VK_ESCAPE | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_RETURN | VK_DELETE | VK_W | VK_F4 | VK_Q | VK_H) {
+        return pass();
+    }
+    let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let alt_key = matches!(key,VK_MENU|VK_LMENU|VK_RMENU);
+    let mod_check = pressed && !alt_key && (active || matches!(key, VK_TAB|VK_OEM_3));
+    let win = mod_check && (down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32));
+    let ctrl = mod_check && down(VK_CONTROL.0 as i32);
+    let shift = mod_check && down(VK_SHIFT.0 as i32);
+    let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0 || (mod_check && down(VK_MENU.0 as i32));
+    let route = KEYS.with(|keys| {
+        let Ok(mut keys) = keys.try_borrow_mut() else {return Route::Pass};
+        // A secure-desktop transition can lose Alt-up. A subsequent plain Tab must be left alone.
+        if !alt && !active && wp.0 as u32 == WM_KEYDOWN && !alt_key {keys.alt = 0;}
+        keys.route(key, pressed, alt, win, ctrl, shift, active)
+    });
+    match route {
+        Route::Pass => pass(),
+        Route::Eat => LRESULT(1),
+        Route::Post(msg, arg) => {
+            if msg==WM_SW_TAB && !active {
+                token=SEQUENCE.fetch_add(1,Ordering::Relaxed);
+                if token==0 {token=SEQUENCE.fetch_add(1,Ordering::Relaxed);}
+                SESSION.store(token,Ordering::Release);
             }
-            post(WM_SW_TAB, down(VK_SHIFT.0 as i32) as usize);
-        }
-        return LRESULT(1);
-    }
-    // Alt+` (the key under Esc): this hook exists only while the switcher runs, and an Alt+Tab session keeps its keys
-    if vk == VK_OEM_3.0 && alt && !active && BACKTICK.load(Ordering::Relaxed) && !down(VK_LWIN.0 as i32) && !down(VK_RWIN.0 as i32) {
-        if is_down {
-            post(WM_SW_CYCLE, down(VK_SHIFT.0 as i32) as usize);
-        }
-        return LRESULT(1);
-    }
-    if !active {
-        return CallNextHookEx(HHOOK::default(), code, wp, lp);
-    }
-    if !is_down && (vk == VK_LMENU.0 || vk == VK_RMENU.0 || vk == VK_MENU.0) {
-        ACTIVE.store(false, Ordering::Relaxed);
-        post(WM_SW_COMMIT, 0);
-        return CallNextHookEx(HHOOK::default(), code, wp, lp);
-    }
-    let msg = match VIRTUAL_KEY(vk) {
-        VK_ESCAPE => Some((WM_SW_CANCEL, 0)),
-        VK_LEFT => Some((WM_SW_MOVE, 0)),
-        VK_RIGHT => Some((WM_SW_MOVE, 1)),
-        VK_HOME => Some((WM_SW_MOVE, 2)),
-        VK_END => Some((WM_SW_MOVE, 3)),
-        VK_RETURN => Some((WM_SW_COMMIT, 0)),
-        VK_Q => Some((WM_SW_QUIT, 0)),
-        VK_H => Some((WM_SW_HIDE, 0)),
-        _ => None,
-    };
-    if let Some((m, w)) = msg {
-        if is_down {
-            if m == WM_SW_CANCEL || m == WM_SW_COMMIT {
-                ACTIVE.store(false, Ordering::Relaxed);
+            if msg==WM_SW_COMMIT || msg==WM_SW_CANCEL {release_session(&SESSION,token);}
+            let window = Switcher::hwnd();
+            if window.0.is_null() || PostMessageW(window, msg, WPARAM(arg), LPARAM(token)).is_err() {
+                release_session(&SESSION,token);
+                KEYS.with(|v| *v.borrow_mut() = Keys::default());
+                return pass();
             }
-            post(m, w);
+            // Alt-down reached the foreground application. Always balance it.
+            if alt_key { pass() } else { LRESULT(1) }
         }
-        return LRESULT(1);
     }
-    CallNextHookEx(HHOOK::default(), code, wp, lp)
+}
+
+#[cfg(test)]
+mod routing {
+    use super::*;
+    #[test]
+    fn delayed_panel_cleanup_does_not_disarm_a_new_session(){
+        let active=AtomicIsize::new(12);
+        release_session(&active,11);
+        assert_eq!(active.load(Ordering::Relaxed),12);
+        release_session(&active,12);
+        assert_eq!(active.load(Ordering::Relaxed),0);
+    }
+
+    #[test]
+    fn rapid_alt_tab_balances_key_up_in_either_order() {
+        let mut keys = Keys::default();
+        for n in 0..200 {
+            let alt = if n % 3 == 0 {VK_RMENU} else {VK_LMENU};
+            let back = n % 2 == 1;
+            assert_eq!(keys.route(alt,true,false,false,false,false,false), Route::Pass);
+            assert_eq!(keys.route(VK_TAB,true,false,false,false,back,false), Route::Post(WM_SW_TAB,back as usize));
+            if back {assert_eq!(keys.route(VK_TAB,false,true,false,false,true,true),Route::Eat);}
+            assert_eq!(keys.route(alt,false,true,false,false,false,true),Route::Post(WM_SW_COMMIT,0));
+            if !back {assert_eq!(keys.route(VK_TAB,false,false,false,false,false,false),Route::Eat);}
+            assert_eq!(keys.route(VK_TAB,true,false,false,false,false,false),Route::Pass);
+        }
+    }
+    #[test]
+    fn close_is_single_shot_and_win_tab_is_untouched() {
+        let mut keys = Keys::default();
+        assert_eq!(keys.route(VK_TAB,true,true,true,false,false,false),Route::Pass);
+        assert_eq!(keys.route(VK_TAB,true,true,false,true,false,false),Route::Pass);
+        for k in [VK_W, VK_DELETE, VK_F4] {
+            assert_eq!(keys.route(k,true,false,false,false,false,false),Route::Pass);
+            assert_eq!(keys.route(k,true,true,false,false,false,true),Route::Post(WM_SW_CLOSE_ONE,0));
+            assert_eq!(keys.route(k,true,true,false,false,false,true),Route::Eat);
+            assert_eq!(keys.route(k,false,false,false,false,false,false),Route::Eat);
+        }
+    }
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(msg,WM_SW_COMMIT|WM_SW_CANCEL|WM_SW_MOVE|WM_SW_CLOSE_ONE|WM_SW_QUIT|WM_SW_HIDE)
+        && lp.0!=0 && with(|s|s.session!=lp.0).unwrap_or(true) {return LRESULT(0);}
     match msg {
         WM_SW_TAB => {
-            with(|s| if s.apps.is_empty() { s.start(wp.0 == 1) } else { s.step(wp.0 == 1) });
+            with(|s| {
+                if !ENABLED.load(Ordering::Acquire) {s.end();return;}
+                if s.session!=lp.0 || s.apps.is_empty() {
+                    if !s.apps.is_empty() {s.end();}
+                    s.session=lp.0;
+                    s.start(wp.0==1);
+                } else {s.step(wp.0==1);}
+            });
             return LRESULT(0);
         }
         WM_SW_CYCLE => {
@@ -840,6 +999,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_SW_CANCEL => {
             with(|s| s.end());
+            return LRESULT(0);
+        }
+        WM_SW_CLOSE_ONE => {
+            with(|s| s.close_one(s.sel));
             return LRESULT(0);
         }
         WM_SW_QUIT => {
@@ -861,7 +1024,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER if wp.0 == TIMER_SHOW => {
             let _ = KillTimer(h, TIMER_SHOW);
-            with(|s| s.show(true));
+            with(|s| if s.session!=0 && SESSION.load(Ordering::Acquire)==s.session {s.show(true)});
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_POLL => {
@@ -880,31 +1043,51 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             });
             return LRESULT(0);
         }
-        WM_LBUTTONUP => {
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP => {
             let (x, y) = ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
             with(|s| {
-                if let Some(i) = s.cell_at(x, y) {
-                    s.sel = i;
-                    s.commit();
+                let down=matches!(msg,WM_LBUTTONDOWN|WM_MBUTTONDOWN);
+                let middle=matches!(msg,WM_MBUTTONDOWN|WM_MBUTTONUP);
+                let button=if middle{WM_MBUTTONDOWN}else{WM_LBUTTONDOWN};
+                let hit=s.cell_at(x,y).map(|i|(button,i,middle || s.close_at(x,y)==Some(i)));
+                if down {
+                    s.pressed=hit;
+                    let mut track=TRACKMOUSEEVENT{cbSize:std::mem::size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:h,..Default::default()};
+                    let _=TrackMouseEvent(&mut track);
+                    return;
                 }
+                let Some((_,i,close))=s.pressed.take().filter(|p|Some(*p)==hit) else{return};
+                if close{s.close_one(i);}else{s.sel=i;s.commit();}
             });
             return LRESULT(0);
         }
+        WM_CANCELMODE | WM_CAPTURECHANGED | WM_MOUSELEAVE => {with(|s|s.pressed=None);}
         _ => {}
     }
     DefWindowProcW(h, msg, wp, lp)
 }
 
-/// Whether Alt+` cycles windows (the AltBacktick setting): set on the app's thread at start and on each change.
-pub fn set_backtick(on: bool) {
-    BACKTICK.store(on, Ordering::Relaxed);
+/// Pin options in memory so starting a cycle never reads the profile from disk.
+pub fn configure(c: &crate::config::Config) {
+    BACKTICK.store(c.alt_backtick, Ordering::Relaxed);
+    THIS_SCREEN.store(c.switcher_this_screen, Ordering::Relaxed);
+    PER_WINDOW.store(c.switcher_per_window, Ordering::Relaxed);
+    let on=c.app_switcher;
+    if ENABLED.swap(on,Ordering::AcqRel)==on {return;}
+    if on && !SPAWNED.swap(true,Ordering::AcqRel) {
+        start();
+    } else if !on {
+        SESSION.store(0,Ordering::Release);
+        if HWND_SW.load(Ordering::Acquire)!=0 {post(WM_SW_CANCEL,0);}
+    }
+    let tid=HOOK_THREAD.load(Ordering::Acquire);
+    if tid!=0 {unsafe {let _=PostThreadMessageW(tid,WM_SW_TOGGLE,WPARAM(0),LPARAM(0));}}
 }
 
-/// Start the switcher thread: its window, the keyboard hook and a message loop.
-pub fn start() {
+fn start() {
     std::thread::spawn(|| unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let hinst = GetModuleHandleW(None).unwrap();
+        let Ok(hinst)=GetModuleHandleW(None) else {SPAWNED.store(false,Ordering::Release);return;};
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
@@ -917,17 +1100,20 @@ pub fn start() {
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             w!("MacDockSwitcher"), w!("MacDock Switcher"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None,
         ) else {
+            SPAWNED.store(false,Ordering::Release);
             return;
         };
-        HWND_SW.store(hwnd.0 as isize, Ordering::Relaxed);
+        HWND_SW.store(hwnd.0 as isize, Ordering::Release);
         let vdm: Option<IVirtualDesktopManager> = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok();
         let sw = Switcher {
+            session:0,
             hwnd, shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(), sel: 0,
             shown: false, s: 1.0, pos: (0, 0), size: (1, 1), cell: 1.0, glass: None, glass_job: None, surface: None,
             label: None, shown_at: None, slide: None, vdm, mon: target_monitor(), this_screen: true,
-            per_window: false, vis: 0, first: 0,
+            per_window: false, vis: 0, first: 0, pressed: None,
         };
         STATE.with(|st| *st.borrow_mut() = Some(sw));
+        hook_thread();
         with(|s| {
             // ask for the running apps' icons now, so the first Alt+Tab has them
             s.collect();
@@ -935,9 +1121,8 @@ pub fn start() {
             s.want_icons();
             s.apps.clear();
         });
-        hook_thread();
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -950,14 +1135,40 @@ pub fn start() {
 /// Alt+Tab reached Windows and opened its own switcher. Windows also drops a hook that keeps timing out.
 fn hook_thread() {
     std::thread::spawn(|| unsafe {
-        let hinst = GetModuleHandleW(None).unwrap();
-        let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0) else { return };
+        let Ok(hinst) = GetModuleHandleW(None) else {return;};
+        let install = || SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0).ok();
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        let _=PeekMessageW(&mut msg,HWND::default(),0,0,PM_NOREMOVE);
+        HOOK_THREAD.store(windows::Win32::System::Threading::GetCurrentThreadId(),Ordering::Release);
+        let mut hook=if ENABLED.load(Ordering::Acquire){install()}else{None};
+        // Windows can silently drop a timed-out low-level hook after sleep or heavy load.
+        // Retry failed installs, or renew an inactive hook. Never remove a working hook first.
+        let mut timer = SetTimer(HWND::default(), 0, 15_000, None);
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+            if msg.message==WM_SW_TOGGLE || (msg.message==WM_TIMER && msg.wParam.0==timer) {
+                if !ENABLED.load(Ordering::Acquire) {
+                    if let Some(old)=hook.take() {let _=UnhookWindowsHookEx(old);}
+                    if timer!=0 {let _=KillTimer(HWND::default(),timer);timer=0;}
+                    KEYS.with(|v|*v.borrow_mut()=Keys::default());
+                    continue;
+                }
+                if timer==0 {timer=SetTimer(HWND::default(),0,15_000,None);}
+                let active = SESSION.load(Ordering::Acquire)!=0;
+                let idle = KEYS.with(|k| !std::mem::take(&mut k.borrow_mut().activity));
+                if (hook.is_none() || idle) && !active && !down(VK_MENU.0 as i32) {
+                    if let Some(new) = install() {
+                        if let Some(old) = hook.replace(new) { let _ = UnhookWindowsHookEx(old); }
+                        KEYS.with(|v| *v.borrow_mut() = Keys::default());
+                    }
+                }
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let _ = UnhookWindowsHookEx(hook);
+        HOOK_THREAD.store(0,Ordering::Release);
+        if timer != 0 { let _ = KillTimer(HWND::default(), timer); }
+        if let Some(h) = hook { let _ = UnhookWindowsHookEx(h); }
     });
 }
 
@@ -965,38 +1176,91 @@ fn hook_thread() {
 mod tests {
     use super::*;
 
+    fn demo()->Switcher{
+        Switcher {
+            session:0,
+            hwnd: HWND::default(), shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(),
+            sel: 0, shown: true, s: 1.0, pos: (0, 0), size: (1, 1), cell: 1.0, glass: None, glass_job: None, surface: None,
+            label: None, shown_at: None, slide: None, vdm: None, mon: target_monitor(), this_screen: true,
+            per_window: false, vis: 0, first: 0, pressed: None,
+        }
+    }
+
+    /// Only hidden test windows are touched. Exercise the actual window proc and WM_CLOSE.
+    #[test]
+    #[ignore="creates hidden Win32 controls"]
+    fn close_targets_only_the_matched_visible_session(){
+        unsafe{
+            let hidden=||CreateWindowExW(WINDOW_EX_STYLE::default(),w!("STATIC"),w!("test"),
+                WS_POPUP,0,0,32,32,HWND::default(),HMENU::default(),GetModuleHandleW(None).unwrap(),None).unwrap();
+            let panel=hidden();
+            let target=hidden();
+            let other=hidden();
+            let pid=std::process::id();
+            let mut s=demo();
+            s.hwnd=panel;s.cell=106.;s.vis=1;s.size=(220,240);s.session=57;
+            s.apps.push(App{key:"test".into(),name:"test".into(),icon:"test".into(),wins:vec![target,other],pids:vec![pid+1,pid]});
+            assert_eq!(s.apps[0].valid_windows(),vec![other]);
+            let (x,y,_)=s.close_circle(0);
+            let pos=LPARAM((x.round() as isize)|((y.round() as isize)<<16));
+            let center=LPARAM(108|(108<<16));
+            STATE.with(|st|*st.borrow_mut()=Some(s));
+            let send=|msg,lp|wndproc(panel,msg,WPARAM(0),lp);
+            let mut m=MSG::default();
+            let pending=|m:&mut MSG|PeekMessageW(m,HWND::default(),WM_CLOSE,WM_CLOSE,PM_REMOVE).as_bool();
+            send(WM_SW_CLOSE_ONE,LPARAM(56));
+            send(WM_LBUTTONDOWN,pos);send(WM_LBUTTONUP,center);
+            send(WM_MBUTTONUP,center);
+            assert!(with(|s|s.shown).unwrap());assert!(!pending(&mut m));
+            with(|s|{s.shown=false;s.close_one(0);s.shown=true;});
+            assert!(with(|s|s.shown).unwrap());assert!(!pending(&mut m));
+            let saved=with(|s|s.apps.remove(0)).unwrap();
+            with(|s|s.apps.push(App{key:"stale".into(),name:"test".into(),icon:"".into(),wins:vec![target],pids:vec![pid+1]}));
+            send(WM_SW_CLOSE_ONE,LPARAM(57));
+            assert!(!pending(&mut m));
+            with(|s|{s.apps.push(saved);s.apps[0].pids[0]=pid;s.shown=true;s.session=58;});
+            send(WM_LBUTTONDOWN,pos);send(WM_LBUTTONUP,pos);
+            assert!(pending(&mut m));assert_eq!(m.hwnd,target);DispatchMessageW(&m);
+            assert!(!IsWindow(target).as_bool());
+            assert!(IsWindow(other).as_bool());assert!(!pending(&mut m));
+            STATE.with(|st|*st.borrow_mut()=None);
+            DestroyWindow(panel).unwrap();DestroyWindow(other).unwrap();
+        }
+    }
+
     /// Writes target/switcher_glide.png (the square half way from the first app to the third) and
-    /// target/switcher.png (settled), over the real screen. One app has no icon: its faint tile shows.
+    /// target/switcher.png (settled), over a neutral backdrop. Memo exercises the monogram fallback.
     #[test]
     #[ignore]
     fn switcher_snapshot() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        let mut sw = Switcher {
-            hwnd: HWND::default(), shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(),
-            sel: 0, shown: true, s: 1.0, pos: (0, 0), size: (1, 1), cell: 1.0, glass: None, glass_job: None, surface: None,
-            label: None, shown_at: None, slide: None, vdm: None, mon: target_monitor(), this_screen: true,
-            per_window: false, vis: 0, first: 0,
-        };
+        let mut sw=demo();
         for (name, src) in [
             ("File Explorer", r"C:\Windows\explorer.exe"),
             ("Notepad", r"C:\Windows\System32\notepad.exe"),
             ("Command Prompt", r"C:\Windows\System32\cmd.exe"),
-            ("Missing", r"C:\nowhere\missing.exe"),
+            ("Memo", r"C:\nowhere\missing.exe"),
             ("Registry Editor", r"C:\Windows\regedit.exe"),
         ] {
             let key = format!("exe:{src}");
             sw.icons.insert(key.clone(), Icon { name: name.into(), src: src.into(), exe: None, pm: None, px: 0, asked: 0 });
-            sw.apps.push(App { icon: key.clone(), key, name: name.into(), wins: Vec::new() });
+            sw.apps.push(App { pids: Vec::new(), icon: key.clone(), key, name: name.into(), wins: Vec::new() });
         }
         sw.place();
         let px = sw.icon_px;
         for ic in sw.icons.values_mut() {
-            ic.pm = shell::icon(&ic.src, px).map(|p| crate::tile::native(p, px));
+            ic.pm = if ic.name=="Memo" {gfx::monogram(&ic.name,px)} else {shell::icon(&ic.src, px).map(|p| crate::tile::native(p, px))};
             ic.px = px;
         }
-        sw.glass = build_glass(sw.pos, sw.size, sw.s, sw.panel(), true);
+        sw.glass = build_glass(sw.pos, sw.size, sw.s, sw.panel(), false);
+        for i in 0..sw.apps.len() {
+            let (x,y,_) = sw.close_circle(i);
+            assert_eq!(sw.close_at(x, y), Some(i));
+            let (x,y) = sw.cell_origin(i);
+            assert_eq!(sw.close_at(x+sw.cell/2., y+sw.cell/2.), None);
+        }
         let now = Instant::now();
         sw.slide = Some((sw.cell_origin(0).0, now - Duration::from_millis(30)));
         sw.sel = 2;

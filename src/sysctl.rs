@@ -32,6 +32,25 @@ pub fn volume() -> Option<f32> {
     }
 }
 
+/// Accumulate high-resolution wheel input, update the endpoint once per physical detent.
+pub fn scroll_volume(delta: i16) {
+    thread_local! { static REM: std::cell::Cell<i32> = const {std::cell::Cell::new(0)}; }
+    let amount = REM.get() + delta as i32;
+    REM.set(amount % 120);
+    let steps = amount / 120;
+    if steps == 0 { return; }
+    if let Some(ep) = endpoint() {
+        unsafe {
+            let Ok(level) = ep.GetMasterVolumeLevelScalar() else { return };
+            let next = (level + 0.02 * steps as f32).clamp(0., 1.);
+            if ep.SetMasterVolumeLevelScalar(next, std::ptr::null()).is_ok() &&
+                (steps > 0 || next <= 0.001) {
+                let _ = ep.SetMute(next <= 0.001, std::ptr::null());
+            }
+        }
+    }
+}
+
 pub fn set_volume(v: f32) {
     if let Some(ep) = endpoint() {
         unsafe {

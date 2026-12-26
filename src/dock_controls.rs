@@ -40,7 +40,7 @@ impl Button {
 
 #[derive(Clone,Copy)]
 pub(super) struct Layout {
-    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, wing:f64, rise:f64, compact:bool,
+    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, wing:f64, rise:f64, compact:bool, quick:bool,
 }
 
 impl Layout {
@@ -50,7 +50,13 @@ impl Layout {
         let inset=((free-3.*pitch-12.)*0.32).clamp(12.,22.);
         if free<inset+3.*pitch+26. {return None;}
         let anchor=free-8.;
-        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,wing:0.,rise:0.,compact:false})
+        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,wing:0.,rise:0.,compact:false,quick:true})
+    }
+
+    pub(super) fn quick_actions(mut self, enabled:bool) -> Self {
+        self.quick = enabled;
+        if !enabled { self.wing = 0.; }
+        self
     }
 
     pub fn wave_visible(self)->bool {self.extra>=118. && self.height>=43.}
@@ -107,6 +113,7 @@ impl Layout {
         }
         if (y-self.cy).abs()>self.height*0.5 {return None}
         for (idx,(start,_)) in self.groups().into_iter().enumerate(){
+            if idx == 1 && !self.quick { continue; }
             let left=if idx==0 {self.left}else{start};
             let width=self.width(idx);
             if (left..=left+width).contains(&x) {
@@ -121,7 +128,7 @@ impl Layout {
     }
 
     fn groups(self)->[(f64,&'static [Button]);2] {
-        [(self.left+self.transport(),&[Previous,PlayPause,Next]),(self.right,if self.wing>0. {&[Desktop,Overview,Snip,Lock]}else{&[Desktop,Overview]})]
+        [(self.left+self.transport(),&[Previous,PlayPause,Next]),(self.right,if !self.quick {&[]} else if self.wing>0. {&[Desktop,Overview,Snip,Lock]}else{&[Desktop,Overview]})]
     }
 
     pub(super) fn hit(self,x:f64,y:f64)->Option<Button> {
@@ -307,6 +314,7 @@ impl Panels {
         let mut next=[0.;2];
         if let Some(l)=layout {
             for (i,cx) in [l.free-8.,l.right].into_iter().enumerate() {
+                if i == 1 && !l.quick {continue;}
                 let dist=((x-cx)/128.).hypot((y-l.cy)/(l.height*1.22));
                 let t=(1.-dist).clamp(0.,1.) as f32;
                 next[i]=t*t*(3.-2.*t);
@@ -463,6 +471,7 @@ impl Panels {
     fn prepare(&mut self,layout:Layout,base:Transform,dpi:f32,scene:Option<(&Pixmap,f32,f32)>,generation:u64,tint:Tint) {
         let h=layout.height as f32;
         for (idx,(start,_)) in layout.groups().into_iter().enumerate() {
+            if idx == 1 && !layout.quick { self.layers[1] = None; continue; }
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
@@ -531,9 +540,9 @@ impl Panels {
         if self.layers[0].as_ref().is_none_or(|v|v.0.h!=((layout.height+layout.rise) as f32*dpi).round() as u32) {return false;}
         let mut dirty=[RECT::default();2];
         // Resize just the right glass. Clear the union so retracting never leaves a tail.
-        let Some((old,_,_,_))=&self.layers[1] else{return false;};
-        let old_width=old.w;
-        let new_width=(layout.width(1) as f32*dpi).round() as u32;
+        if self.layers[1].is_some() != layout.quick { return false; }
+        let old_width = self.layers[1].as_ref().map_or(0, |v| v.0.w);
+        let new_width = if layout.quick {(layout.width(1) as f32*dpi).round() as u32} else {0};
         if old_width!=new_width {
             if scene.is_none() {return false;}
             self.prepare(layout,Transform::from_scale(dpi,dpi),dpi,scene,generation,tint);
@@ -542,7 +551,7 @@ impl Panels {
         let stride=surface.w as usize*4;
         // Only the left group breathes. Pointer, press and reveal changes still
         // invalidate both groups, even when they fall on the same tick as a beat.
-        let count=if old_width==new_width && self.last_composite==Some(self.revision) {1}else{2};
+        let count=if !layout.quick || (old_width==new_width && self.last_composite==Some(self.revision)) {1}else{2};
         for (idx,slot) in self.layers.iter().take(count).enumerate(){
             let Some((k,_,_,_))=slot else{return false};
             let width=if idx==1 {old_width.max(k.w)}else{k.w};
@@ -564,6 +573,7 @@ impl Panels {
     fn composite(&mut self,layout:Layout,pm:&mut PixmapMut,dpi:f32,count:usize){
         let h=layout.height as f32;
         for (idx,(_,buttons)) in layout.groups().into_iter().take(count).enumerate() {
+            if idx == 1 && !layout.quick { self.layers[1] = None; continue; }
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
@@ -1338,4 +1348,15 @@ fn player_stages_snapshot() {
         p.draw(l,&mut out.as_mut(),Transform::from_scale(2.,2.).post_translate(0.,(cy-115.5)*2.),2.,Some((&bg,0.,0.)),1,None);
     }
     assert!(gfx::save_png("target/player-stages.png",690,640,out.data()));
+}
+
+#[test]
+fn hide_quick_actions_keeps_player_and_releases_hit_targets() {
+    let original = Layout::new(1920., 64., 48., 360.).unwrap().extend(1.);
+    let hidden = original.quick_actions(false);
+    let right = original.right + original.pitch * 0.5 + 6.;
+    assert!(original.hit(right, 64.).is_some());
+    assert!(hidden.hit(right, 64.).is_none());
+    assert!(hidden.light_at(right, 64.).is_none());
+    assert!(hidden.hit(hidden.left + 16., 64.).is_some());
 }

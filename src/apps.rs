@@ -219,6 +219,13 @@ pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usiz
         Entry::item("Remove from Recently Opened").enabled(recent.iter().any(|s| s == spec)),
         Entry::Sep, Entry::item("Automatic Category").checked(!overrides.contains_key(spec))];
     rows.extend(CATS.iter().enumerate().map(|(i, c)| Entry::item(c.0).checked(i == current)));
+    use crate::launchpad::{list,set_member,FAVORITES,PORTABLE};
+    let favorite=list(FAVORITES).iter().any(|s|s==spec);
+    let portable=list(PORTABLE).iter().any(|s|s==spec);
+    let end=rows.len();
+    rows.push(Entry::Sep);
+    rows.push(Entry::item(if favorite {"Remove from My Apps"}else{"Add to My Apps"}));
+    if portable {rows.push(Entry::item("Remove portable shortcut"));}
     match crate::menu::popup(owner, &rows, Anchor::Point(point.x, point.y), scale) {
         Some(0) => return true,
         Some(1) => {
@@ -227,7 +234,13 @@ pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usiz
             return false;
         }
         Some(3) => { overrides.remove(spec); }
-        Some(i) if (4..rows.len()).contains(&i) => { overrides.insert(spec.to_string(), CATS[i - 4].0.into()); }
+        Some(i) if (4..end).contains(&i) => { overrides.insert(spec.to_string(), CATS[i - 4].0.into()); }
+        Some(i) if i==end+1 => {set_member(FAVORITES,spec,!favorite);return false;}
+        Some(i) if i==end+2 && portable => {
+            set_member(PORTABLE,spec,false);
+            set_member(FAVORITES,spec,false);
+            overrides.remove(spec);
+        }
         _ => return false,
     }
     if !writable { return false; }
@@ -283,6 +296,10 @@ const TOUCH_END_MS: u128 = 90;
 
 const ID_SEARCH: u32 = 1;
 const ID_MORE: u32 = 2;
+const ID_ADD: u32 = 3;
+// Keep chip ids below ID_APP, including 70 user folders.
+const MY_APPS:usize = 88;
+const ALL_APPS:usize = 89;
 const ID_CHIP: u32 = 10; // 10.. the category chips
 const ID_APP: u32 = 100; // 100.. the cells drawn, an index into `cells`
 
@@ -296,7 +313,8 @@ pub struct Apps {
     apps: Vec<App>,
     cat_of: Vec<usize>,
     overrides: Categories,
-    folders:Vec<String>, naming:Option<String>, order:std::collections::BTreeMap<String,usize>,
+    favorites:Vec<String>,
+    folders:Vec<String>, naming:Option<Vec<String>>, order:std::collections::BTreeMap<String,usize>,
     /// the categories that have apps, in order
     cats: Vec<usize>,
     recent_specs: Vec<String>,
@@ -331,6 +349,8 @@ impl Apps {
     pub fn new(motion: bool) -> Apps {
         let mut a = Apps::empty(Vec::new(), load_recents(), motion);
         a.overrides = load_categories().unwrap_or_default();
+        a.favorites = crate::launchpad::list(crate::launchpad::FAVORITES);
+        if !a.favorites.is_empty() || a.overrides.values().any(|c|c.starts_with("folder:")) {a.cat=Some(MY_APPS);}
         a.order=std::fs::read(categories_path().with_file_name("app-order.json")).ok()
             .and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         let (area, dpi) = crate::display::cursor_work_area();
@@ -343,7 +363,7 @@ impl Apps {
     fn empty(apps: Vec<App>, recent_specs: Vec<String>, motion: bool) -> Apps {
         Apps {
             work_area: None, width: DEFAULT_W, height: DEFAULT_H, cols: COLS, dark: crate::sysctl::dark(), theme_checked: Instant::now(),
-            apps, cat_of: Vec::new(), overrides: Categories::default(), folders:vec![],naming:None,order:Default::default(), cats: Vec::new(), recent_specs, query: String::new(), cat: None, recent: Vec::new(),
+            apps, cat_of: Vec::new(), overrides: Categories::default(), favorites:Vec::new(), folders:vec![],naming:None,order:Default::default(), cats: Vec::new(), recent_specs, query: String::new(), cat: None, recent: Vec::new(),
             shown: Vec::new(), sel: 0, kb: false, scroll: 0.0, target: 0.0, max_scroll: 0.0, chip_scroll: 0.0,
             chip_max: 0.0, over_chips: false, touch: None, focus: true, focus_t: 1.0, blink: Instant::now(),
             changed: None, last_tick: None, motion,
@@ -352,8 +372,13 @@ impl Apps {
 
     fn fit_work_area(&mut self, area: windows::Win32::Foundation::RECT, dpi: f64) {
         self.work_area = Some((area, dpi));
-        self.width = ((area.right - area.left) as f64 / (2.0 * dpi)) as f32;
-        self.height = (((area.bottom - area.top) as f64 / (2.0 * dpi)) as f32 - 2.0 * PAD.1).max(1.0);
+        // Half the workspace on a large monitor. Keep the header and at least
+        // one complete icon row usable on high-DPI tablets and narrow screens.
+        let room_w=((area.right - area.left) as f64 / dpi.max(0.5)) as f32;
+        let room_h=((area.bottom - area.top) as f64 / dpi.max(0.5)) as f32;
+        self.width = (room_w*0.5).max(406.).min((room_w-2.*MARGIN).max(192.));
+        let outer_h=(room_h*0.5).max(GRID_Y+2.*CELL_H+2.*PAD.1+12.).min(room_h-2.*MARGIN);
+        self.height = (outer_h - 2.0 * PAD.1).max(GRID_Y+CELL_H+6.);
         let cell_width = (DEFAULT_W - 2.0 * PAD.0) / COLS as f32;
         self.cols = ((self.width - 2.0 * PAD.0) / cell_width).round().max(1.0) as usize;
         self.filter();
@@ -377,21 +402,45 @@ impl Apps {
     }
 
     fn group_label(&self,c:usize)->&str {
+        if c==MY_APPS {return t("My Apps");}
+        if c==ALL_APPS {return t("All apps");}
         if c<CATS.len(){t(CATS[c].0)}else{self.folders.get(c-CATS.len()).map(String::as_str).unwrap_or("")}
     }
-    fn assign_group(&mut self,spec:String,key:String){
+    fn assign_group(&mut self,specs:Vec<String>,key:Option<String>){
         let Some(mut data)=load_categories() else{return};
-        data.insert(spec,key);
-        let path=categories_path();
-        let tmp=path.with_extension("group.tmp");
-        if let Ok(bytes)=serde_json::to_vec_pretty(&data) {
-            if std::fs::write(&tmp,bytes).is_ok() && std::fs::rename(tmp,path).is_ok(){
-                self.overrides=data;
-                self.cat=None;
-                self.query.clear();
-                self.chip_scroll=0.;
-                self.sort_out();
+        for spec in specs {
+            match &key {
+                Some(key)=>{data.insert(spec,key.clone());}
+                None=>{data.remove(&spec);}
             }
+        }
+        if serde_json::to_vec_pretty(&data).is_ok_and(|bytes|crate::config::write_file(&categories_path(),&bytes).is_ok()) {
+            self.overrides=data;
+            self.query.clear();
+            self.chip_scroll=0.;
+            self.sort_out();
+            self.set_cat(Some(MY_APPS));
+        }
+    }
+
+    /// A folder occupies a single home cell. Its first member gives it a
+    /// stable position in the existing order without inventing a launch URI.
+    fn folder_cell(&self,ai:usize)->Option<usize>{
+        let category=*self.cat_of.get(ai)?;
+        (self.query.is_empty() && self.cat==Some(MY_APPS) && category>=CATS.len()).then_some(category)
+    }
+    fn name_folder(&mut self,specs:Vec<String>) {
+        self.naming=Some(specs);
+        self.query.clear();
+        self.focus=true;
+        self.blink=Instant::now();
+    }
+    fn open_cell(&mut self,ai:usize)->Cmd{
+        if let Some(folder)=self.folder_cell(ai) {
+            self.set_cat(Some(folder));
+            Cmd::None
+        } else {
+            self.launch(ai)
         }
     }
     fn arrange(&mut self,from:usize,to:usize){
@@ -413,6 +462,8 @@ impl Apps {
         self.cats = [8, 6, 9, 1, 4, 7, 2, 5, 12, 13, 10, 0, 11, 3, OTHER]
             .into_iter().filter(|c| self.cat_of.contains(c)).collect();
         self.cats.splice(0..0,(CATS.len()..CATS.len()+self.folders.len()).filter(|c|self.cat_of.contains(c)));
+        self.cats.insert(0, ALL_APPS);
+        self.cats.insert(0, MY_APPS);
         if self.cat.is_some_and(|c| !self.cats.contains(&c)) {
             self.cat = None;
         }
@@ -438,6 +489,17 @@ impl Apps {
             }).collect();
             hits.sort();
             self.shown = hits.into_iter().map(|h| h.2).collect();
+        } else if self.cat == Some(MY_APPS) {
+            let mut groups=std::collections::HashSet::new();
+            let mut indexes:std::collections::HashMap<_,_>=self.apps.iter().enumerate()
+                .map(|(i,a)|(a.spec.as_str(),i)).collect();
+            self.shown = self.favorites.iter().filter_map(|s|indexes.remove(s.as_str())).filter(|&ai|{
+                let cat=self.cat_of[ai];
+                cat<CATS.len() || groups.insert(cat)
+            }).collect();
+            for (ai,&cat) in self.cat_of.iter().enumerate() {
+                if cat>=CATS.len() && groups.insert(cat) {self.shown.push(ai);}
+            }
         } else if let Some(c) = self.cat {
             self.shown = (0..self.apps.len()).filter(|&i| self.cat_of[i] == c).collect();
         } else {
@@ -544,7 +606,7 @@ impl Apps {
     }
 
     fn title(&self) -> &str {
-        if self.naming.is_some(){return "输入文件夹名称，按 Enter 保存";}
+        if self.naming.is_some(){return t("Name the folder and press Enter");}
         match self.cat {
             Some(c) => self.group_label(c),
             None => if crate::i18n::lang()==crate::i18n::Lang::ZhCn {"搜索应用或文件夹"} else {t("Applications")},
@@ -558,7 +620,10 @@ impl Apps {
         let field=(cw-84.).min(458.).max(64.);
         let start=(cw-field)*0.5;
         let (fx,fw)=(start+30.,field-32.);
-        let hov=ui.hit(ID_SEARCH,0.,-3.,cw-38.,34.);
+        let add=ui.hit(ID_ADD,0.,-2.,32.,32.);
+        ui.inset(0.,-2.,32.,32.,!self.dark,add);
+        ui.glyph(16.,my,'\u{E710}',15.,self.ink(230));
+        let hov=ui.hit(ID_SEARCH,38.,-3.,(cw-76.).max(1.),34.);
         ui.inset(start,-3.,field,34.,!self.dark,hov||self.focus);
         if self.focus {ui.outline(start,-3.,field,34.,16.5,1.,(65,153,255,135));}
         ui.outline(start+12.,my-7.,12.,12.,5.25,1.6,c);
@@ -591,7 +656,7 @@ impl Apps {
 
     fn draw_chips(&mut self, ui: &mut Ui) {
         let cw = ui.w;
-        let widths: Vec<f32> = self.cats.iter().map(|&c| ui.smooth_label_width(self.group_label(c), CHIP_SIZE) + if c>=CATS.len(){36.}else{16.}).collect();
+        let widths: Vec<f32> = self.cats.iter().map(|&c| ui.smooth_label_width(self.group_label(c), CHIP_SIZE) + if (CATS.len()..MY_APPS).contains(&c){36.}else{16.}).collect();
         let gap = 6.0;
         let total: f32 = widths.iter().sum::<f32>() + gap * (widths.len().saturating_sub(1)) as f32;
         self.chip_max = (total - cw).max(0.0);
@@ -608,15 +673,15 @@ impl Apps {
                 let id = ID_CHIP + c as u32;
                 let hov = ui.hit(id, x, CHIP_Y, w, CHIP_H);
                 over |= hov;
-                let on = sel == Some(c);
+                let on = sel.unwrap_or(ALL_APPS) == c;
                 let pressed = ui.pressed == Some(id);
                 if on {ui.fill(x,CHIP_Y,w,CHIP_H,CHIP_H*0.5,crate::flyout::ACCENT4);}
                 else if pressed || hov {ui.inset(x,CHIP_Y,w,CHIP_H,!self.dark,pressed);}
-                if c>=CATS.len() {
+                if (CATS.len()..MY_APPS).contains(&c) {
                     ui.fill(x+8.,CHIP_Y+8.,8.,4.,1.5,(64,175,255,255));
                     ui.fill(x+8.,CHIP_Y+10.,15.,10.,2.,(64,175,255,255));
                 }
-                ui.smooth_label_mid(x+if c>=CATS.len(){28.}else{8.},CHIP_Y+CHIP_H/2.,self.group_label(c),CHIP_SIZE,if on{(255,255,255,255)}else{self.ink(225)},None);
+                ui.smooth_label_mid(x+if (CATS.len()..MY_APPS).contains(&c){28.}else{8.},CHIP_Y+CHIP_H/2.,self.group_label(c),CHIP_SIZE,if on{(255,255,255,255)}else{self.ink(225)},None);
                 x += w + gap + extra;
             }
         });
@@ -635,10 +700,28 @@ impl Apps {
             ui.inset(x+4.,y-1.,cell_w-8.,CELL_H-2.,!self.dark,true);
             ui.outline(x+4.,y-1.,cell_w-8.,CELL_H-2.,18.,1.4,(65,153,255,205));
         }
+        if let Some(group)=self.folder_cell(ai) {
+            let zoom=if ui.pressed==Some(id){0.}else if target_hover {3.}else{2.};
+            let (u,v,side)=(ix-zoom,iy-zoom,ICON+zoom*2.);
+            ui.fill(u,v,side,side,side*0.238,if self.dark {(192,216,253,68)}else{(114,142,184,65)});
+            ui.outline(u,v,side,side,side*0.238,1.,(240,249,255,112));
+            for (slot,(member,_)) in self.cat_of.iter().enumerate().filter(|(_,c)|**c==group).take(4).enumerate(){
+                let size=side*0.378;
+                let (x,y)=(u+side*(0.096+0.43*(slot%2) as f32),v+side*(0.096+0.43*(slot/2) as f32));
+                if let Some(icon)=&self.apps[member].icon {
+                    ui.app_image(icon,x,y,size,size);
+                }else{
+                    crate::launchpad::want_icon(&self.apps[member].spec);
+                    ui.fill(x,y,size,size,size*0.24,self.ink(38));
+                }
+            }
+            ui.app_label(x+cell_w/2.,iy+ICON+7.,self.group_label(group),LABEL_SIZE,self.ink(240),cell_w-8.);
+            return;
+        }
         match &a.icon {
             Some(img) => {
                 let grow=if ui.pressed==Some(id){0.}else if target_hover || self.kb && i==self.sel {5.}else{3.};
-                ui.image(img,ix-grow,iy-grow,ICON+2.*grow,ICON+2.*grow);
+                ui.app_image(img,ix-grow,iy-grow,ICON+2.*grow,ICON+2.*grow);
             }
             None => ui.fill(ix + ICON * 0.08, iy + ICON * 0.08, ICON * 0.84, ICON * 0.84, ICON * 0.22, self.ink(0x1F)),
         }
@@ -653,7 +736,9 @@ impl Apps {
         let cell_w = cw / self.cols as f32;
         let view = self.height - GRID_Y;
         if self.recent.is_empty() && self.shown.is_empty() {
-            let msg = t(if self.apps.is_empty() { "Loading apps…" } else { "No Results" });
+            let msg = t(if self.apps.is_empty() { "Loading apps…" } else if self.cat==Some(MY_APPS) && self.query.is_empty() {
+                "Drag apps to My Apps or use + to add a portable app"
+            } else { "No Results" });
             let mw = ui.text_w(msg, 15.0, 500);
             ui.text_mid((cw - mw) / 2.0, GRID_Y + view / 2.0 - 10.0, msg, 15.0, 500, self.ink(0x99), 0.0);
             return;
@@ -803,26 +888,62 @@ impl Content for Apps {
         if self.naming.is_some(){return;}
         let Some(ai)=from.checked_sub(ID_APP).and_then(|i|self.app_of(i as usize)) else{return};
         let spec=self.apps[ai].spec.clone();
+        if let Some(group)=self.folder_cell(ai) {
+            if to==ID_SEARCH {
+                let members=self.apps.iter().zip(&self.cat_of).filter(|(_,c)|**c==group).map(|(a,_)|a.spec.clone()).collect();
+                self.name_folder(members);
+            }
+            return;
+        }
         if to==ID_SEARCH {
-            self.naming=Some(spec);
-            self.query.clear();self.focus=true;
+            self.name_folder(vec![spec]);
         }else if (ID_CHIP..ID_APP).contains(&to){
             let c=(to-ID_CHIP) as usize;
-            if !self.cats.contains(&c){return;}
+            if !self.cats.contains(&c) {return;}
+            if c==ALL_APPS {
+                if self.cat_of[ai]>=CATS.len() {self.assign_group(vec![spec],None);}
+                return;
+            }
+            if c==MY_APPS {
+                if crate::launchpad::set_member(crate::launchpad::FAVORITES,&spec,true) {
+                    self.favorites=crate::launchpad::list(crate::launchpad::FAVORITES);
+                    if self.cat_of[ai]>=CATS.len() {self.assign_group(vec![spec],None);}
+                    self.set_cat(Some(MY_APPS));
+                }
+                return;
+            }
             let key=if c<CATS.len(){CATS[c].0.to_owned()}else{format!("folder:{}",self.group_label(c))};
-            self.assign_group(spec,key);
+            self.assign_group(vec![spec],Some(key));
+            if c<CATS.len() {self.set_cat(Some(c));}
         }else if self.query.is_empty() && to>=ID_APP+self.recent.len() as u32{
             if let Some(bi)=self.app_of((to-ID_APP) as usize){
                 if ai==bi{return;}
+                if let Some(folder)=self.folder_cell(bi) {
+                    self.assign_group(vec![spec],Some(format!("folder:{}",self.group_label(folder))));
+                    return;
+                }
+                if self.cat==Some(MY_APPS) {
+                    self.name_folder(vec![self.apps[bi].spec.clone(),spec]);
+                    return;
+                }
                 self.arrange(ai,bi);
                 let path=categories_path().with_file_name("app-order.json");
-                let tmp=path.with_extension("tmp");
                 if let Ok(data)=serde_json::to_vec(&self.order){
-                    if std::fs::write(&tmp,data).is_ok(){let _=std::fs::rename(tmp,path);}
+                    let _=crate::config::write_file(&path,&data);
                 }
             }
         }
     }
+    fn click_at(&mut self,id:u32,fx:f32,owner:windows::Win32::Foundation::HWND,_anchor:(i32,i32))->Cmd {
+        if id!=ID_ADD {return self.click(id,fx);}
+        if crate::launchpad::add_portable(owner)==Some(true) {
+            self.favorites=crate::launchpad::list(crate::launchpad::FAVORITES);
+            self.set_cat(Some(MY_APPS));
+            refresh();
+        }
+        Cmd::None
+    }
+
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
         if self.naming.is_some(){return Cmd::None;}
         match id {
@@ -834,11 +955,11 @@ impl Content for Apps {
             ID_MORE => Cmd::Settings,
             _ if (ID_CHIP..ID_APP).contains(&id) => {
                 let c = (id - ID_CHIP) as usize;
-                self.set_cat(if self.cat == Some(c) { None } else { Some(c) });
+                self.set_cat(if self.cat == Some(c) || c == ALL_APPS { None } else { Some(c) });
                 Cmd::None
             }
             _ => match id.checked_sub(ID_APP).and_then(|i| self.app_of(i as usize)) {
-                Some(ai) => self.launch(ai),
+                Some(ai) => self.open_cell(ai),
                 None => Cmd::None,
             },
         }
@@ -847,7 +968,11 @@ impl Content for Apps {
     fn right_click(&mut self, id: u32) -> Cmd {
         match id.checked_sub(ID_APP).filter(|_| id >= ID_APP).and_then(|i| self.app_of(i as usize)) {
             Some(ai) => {
-                if self.apps[ai].spec == "macdock:settings" {
+                if let Some(group)=self.folder_cell(ai) {
+                    let members=self.apps.iter().zip(&self.cat_of).filter(|(_,c)|**c==group).map(|(a,_)|a.spec.clone()).collect();
+                    self.name_folder(members);
+                    Cmd::None
+                } else if self.apps[ai].spec == "macdock:settings" {
                     Cmd::Settings
                 } else {
                     Cmd::Manage(self.apps[ai].spec.clone(), self.cat_of[ai])
@@ -879,7 +1004,7 @@ impl Content for Apps {
                 '\r' if !self.query.trim().is_empty()=>{
                     let key=format!("folder:{}",self.query.trim());
                     if self.folders.len()<70 || self.overrides.values().any(|s|s==&key){
-                        if let Some(spec)=self.naming.take(){self.assign_group(spec,key);}
+                        if let Some(specs)=self.naming.take(){self.assign_group(specs,Some(key));}
                     }
                 }
                 '\u{8}'=>{self.query.pop();}
@@ -896,7 +1021,7 @@ impl Content for Apps {
             }
             '\r' => {
                 if let Some(ai) = self.app_of(self.sel).filter(|_| self.kb || !self.query.is_empty()) {
-                    return self.launch(ai);
+                    return self.open_cell(ai);
                 }
             }
             '\t' => {}
@@ -930,6 +1055,9 @@ impl Content for Apps {
             self.set_query(String::new());
             self.focus = true;
             Cmd::None
+        } else if self.cat.is_some_and(|c|(CATS.len()..MY_APPS).contains(&c)) {
+            self.set_cat(Some(MY_APPS));
+            Cmd::None
         } else if self.cat.is_some() {
             self.set_cat(None);
             Cmd::None
@@ -940,8 +1068,59 @@ impl Content for Apps {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    // Never draw the user's app list, shortcuts or recents in documentation.
+    pub(crate) fn demo_items(zh:bool)->Vec<(String,String)> {
+        let root=std::env::var("SystemRoot").unwrap_or_else(|_|r"C:\Windows".into());
+        [
+            ("File Explorer","文件资源管理器",r"explorer.exe"),
+            ("Notepad","记事本",r"System32\notepad.exe"),
+            ("Calculator","计算器",r"System32\calc.exe"),
+            ("Paint","画图",r"System32\mspaint.exe"),
+            ("Snipping Tool","截图工具",r"System32\SnippingTool.exe"),
+            ("Command Prompt","命令提示符",r"System32\cmd.exe"),
+            ("Registry Editor","注册表编辑器",r"regedit.exe"),
+            ("PowerShell","PowerShell",r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            ("Task Manager","任务管理器",r"System32\Taskmgr.exe"),
+            ("Character Map","字符映射表",r"System32\charmap.exe"),
+            ("Screen reader","讲述人",r"System32\Narrator.exe"),
+            ("Magnifier","放大镜",r"System32\Magnify.exe"),
+            ("Volume Mixer","音量合成器",r"System32\SndVol.exe"),
+            ("Remote Desktop","远程桌面",r"System32\mstsc.exe"),
+            ("Resource Monitor","资源监视器",r"System32\resmon.exe"),
+        ].into_iter().map(|(en,cn,exe)|((if zh {cn}else{en}).into(),format!("{root}\\{exe}"))).collect()
+    }
+
+    #[test]
+    #[ignore="renders only a fixed set of public Windows demo icons"]
+    fn apps_demo() {
+        use std::sync::Arc;
+        use windows::Win32::System::Com::*;
+        let com=unsafe{CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()};
+        crate::gfx::load_fonts();
+        for zh in [true,false] {
+            let lang=if zh {"zh-CN"} else {"en"};
+            crate::i18n::set(lang);
+            let list=demo_items(zh).into_iter().map(|(name,spec)|{
+                let icon=crate::shell::icon(&spec,96).map(|p|crate::tile::native(p,96)).or_else(||crate::gfx::monogram(&name,96)).map(Arc::new);
+                App{name,spec,icon}
+            }).collect::<Vec<_>>();
+            let mut a=Apps::empty(list,Vec::new(),false);
+            a.fit_work_area(windows::Win32::Foundation::RECT{left:0,top:0,right:1680,bottom:934},1.25);
+            a.favorites=a.apps.iter().map(|a|a.spec.clone()).collect();
+            for i in [5,6,7,8] {a.overrides.insert(a.apps[i].spec.clone(),if zh {"folder:系统工具"}else{"folder:Work"}.into());}
+            a.sort_out();
+            a.set_cat(Some(MY_APPS));
+            a.focus=false;
+            a.changed=None;
+            a.dark=false;
+            let (w,h,px)=crate::flyout::snapshot_glass(&mut a,1.25);
+            assert!(crate::gfx::save_png(&format!("target/apps-{lang}.png"),w,h,&px));
+        }
+        if com{unsafe{CoUninitialize()}}
+    }
 
     fn apps(names: &[&str], recent: &[&str]) -> Apps {
         let list = names.iter().map(|n| App { name: n.to_string(), spec: format!("shell:AppsFolder\\{n}"), icon: None }).collect();
@@ -958,6 +1137,38 @@ mod tests {
         assert!(matches!(a.escape(),Cmd::None));
         assert!(matches!(a.escape(),Cmd::Close));
     }
+    #[test]
+    fn favorites_filter_keeps_installed_apps_searchable() {
+        let mut a=apps(&["Terminal","Edge","Portable"],&[]);
+        a.favorites=vec![a.apps[2].spec.clone(),a.apps[0].spec.clone()];
+        a.set_cat(Some(MY_APPS));
+        assert_eq!(a.shown,vec![2,0]);
+        a.set_query("Edge".into());
+        assert_eq!(a.shown,vec![1]);
+        a.click(ID_CHIP+ALL_APPS as u32,0.);
+        assert_eq!(a.shown,vec![0,1,2]);
+    }
+    #[test]
+    fn folders_occupy_one_home_cell_and_keep_apps_searchable(){
+        let mut a=apps(&["Terminal","Paint","Writer","Chess"],&[]);
+        a.favorites=a.apps.iter().map(|a|a.spec.clone()).collect();
+        a.set_cat(Some(MY_APPS));
+        a.drop_on(ID_APP,ID_APP+1);
+        assert_eq!(a.naming.as_ref().unwrap().len(),2);
+        a.escape();
+        for i in [0,1,2] {a.overrides.insert(a.apps[i].spec.clone(),"folder:工具".into());}
+        a.sort_out();
+        assert_eq!(a.shown,vec![0,3]);
+        assert!(matches!(a.click(ID_APP,0.),Cmd::None));
+        assert_eq!(a.shown,vec![0,1,2]);
+        assert_eq!(a.title(),"工具");
+        a.escape();
+        assert_eq!(a.cat,Some(MY_APPS));
+        a.set_query("Writer".into());
+        assert_eq!(a.shown,vec![2]);
+        assert_eq!(a.folder_cell(2),None);
+    }
+
     #[test]
     fn folder_search_and_manual_order(){
         let mut a=apps(&["Word","Paint","Edge"],&[]);
@@ -1077,6 +1288,18 @@ mod tests {
         a.set_query("st".into());
         assert_eq!(a.apps[a.shown[0]].name, "Steam");
         assert!(matches!(a.char('\r'), Cmd::Launch(s) if s.ends_with("Steam")));
+    }
+
+    #[test]
+    fn fits_high_dpi_narrow_work_area() {
+        let mut a=apps(&["Calculator","Terminal","Notes"],&[]);
+        for (w,h,dpi) in [(960,800,3.),(720,1280,2.),(1366,660,1.75),(1024,768,2.5)] {
+            let area=windows::Win32::Foundation::RECT{left:-w,right:0,top:0,bottom:h};
+            a.fit_work_area(area,dpi);
+            assert!(a.width()*dpi as f32 <= w as f32 + 0.1);
+            assert!((a.height+2.*(PAD.1+MARGIN))*dpi as f32 <= h as f32 + 0.1);
+            assert!(a.height>=GRID_Y+CELL_H);
+        }
     }
 
     #[test]

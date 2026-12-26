@@ -338,7 +338,8 @@ pub fn minimize_all(wins: &[HWND]) {
 /// stack the way the genie drew them (Windows may refuse to activate a restored window, leaving it behind).
 pub fn restore_all(front: HWND, minimized: &[HWND]) {
     use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
-    for &w in minimized.iter().rev() {
+    for (i, &w) in minimized.iter().enumerate().rev() {
+        if minimized[..i].contains(&w) { continue; }
         shell::restore(w);
         unsafe {
             let _ = SetWindowPos(w, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -391,6 +392,12 @@ const RESTORE_PAINT: f64 = 0.05; // frames for the window to paint once it is sh
 const RESTORE_FADE: f64 = 0.12;
 
 // ------------------------------------------------------------------ Windows' own minimize animation
+
+static SAVED_MOTION:AtomicI32=AtomicI32::new(-1);
+pub fn recover_motion(){
+    let previous=SAVED_MOTION.swap(-1,Ordering::AcqRel);
+    if previous>=0{set_min_animate(previous==1);}
+}
 
 /// Puts Windows' minimize animation back to the user's saved setting (WindowMetrics\MinAnimate).
 pub fn restore_system_animation() {
@@ -446,17 +453,7 @@ impl R {
 
 /// Windows 11 rounds window corners (build 22000 on); Windows 10 does not.
 fn rounded_corners() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-        let mut buf = [0u16; 16];
-        let mut len = (buf.len() * 2) as u32;
-        let r = unsafe {
-            RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len))
-        };
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        r.is_ok() && String::from_utf16_lossy(&buf[..n]).parse::<u32>().is_ok_and(|b| b >= 22000)
-    })
+    crate::platform::features().rounded
 }
 
 /// The look of a window at `win` (screen pixels) the way DWM draws it: rounded corners on Windows 11 and a
@@ -546,35 +543,35 @@ fn next_vblank() -> Option<(f64, f64)> {
 /// Which way a window pours into its icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pour {
-    /// a bottom dock: down onto the icon's top
+    /// A bottom dock, down to the visual centre.
     Down,
-    /// a left dock: toward decreasing X, into the icon's right edge
+    /// A left dock, towards decreasing X.
     Left,
-    /// a right dock: toward increasing X, into the icon's left edge
+    /// A right dock, towards increasing X.
     Right,
 }
 
-/// Window and icon in the space `shape` already knows. Y runs toward the icon's inward edge and
-/// increases along the way; X is the screen's other axis. The icon is a one-pixel lip on that edge.
+/// Turn the icon centre into the mouth of the funnel. Ending at its bounding
+/// edge left a visible gap for icons with transparent margins.
 fn shaped_pair(win: R, icon: R, pour: Pour) -> (R, R) {
     match pour {
-        Pour::Down => (win, icon),
+        Pour::Down => (win, R { y: icon.y + icon.h * 0.5, ..icon }),
         Pour::Left => (
             R { x: win.y, y: -(win.x + win.w), w: win.h, h: win.w },
-            R { x: icon.y, y: -(icon.x + icon.w), w: icon.h, h: 1.0 },
+            R { x: icon.y, y: -(icon.x + icon.w * 0.5), w: icon.h, h: 1.0 },
         ),
         Pour::Right => (
             R { x: win.y, y: win.x, w: win.h, h: win.w },
-            R { x: icon.y, y: icon.x - 1.0, w: icon.h, h: 1.0 },
+            R { x: icon.y, y: icon.x + icon.w * 0.5, w: icon.h, h: 1.0 },
         ),
     }
 }
 
 /// Genie rows in screen pixels. A bottom dock is `(left, right, y)`. A side dock is `(top, bottom, x)`:
-/// the funnel runs sideways and finishes on the icon's inward edge.
+/// the funnel runs sideways and finishes at the centre of the icon.
 pub fn shape_toward(win: R, icon: R, p: f64, pour: Pour) -> [(f64, f64, f64); ROWS + 1] {
     if pour == Pour::Down {
-        return shape(win, icon, p);
+        return shape(win, shaped_pair(win, icon, pour).1, p);
     }
     let (win_s, icon_s) = shaped_pair(win, icon, pour);
     shape(win_s, icon_s, p)
@@ -585,7 +582,7 @@ pub fn shape_toward(win: R, icon: R, p: f64, pour: Pour) -> [(f64, f64, f64); RO
 }
 
 /// Genie: first the sides bend into a funnel towards the icon (squeeze), then every row slides down and piles
-/// up at the icon's inward edge (slide). p = 0 is the window, p = 1 is fully inside the icon.
+/// up at the icon centre (slide). p = 0 is the window, p = 1 is fully inside the icon.
 /// Returns (left, right, y) per row edge, screen pixels.
 fn shape(win: R, icon: R, p: f64) -> [(f64, f64, f64); ROWS + 1] {
     let travel = (icon.y - win.y).max(1.0);
@@ -619,37 +616,28 @@ fn shape(win: R, icon: R, p: f64) -> [(f64, f64, f64); ROWS + 1] {
             let inset = 0.26*icon.w*bend + taper*bend*(1.-bend)*squeeze;
             let l = win.x + (icon.x - win.x) * bend + inset;
             let r = win.right() + (icon.right() - win.right()) * bend - inset;
-            (l, r, y)
+            // A window can start beyond the destination (mixed-DPI or stacked monitors).
+            // Translate the strip as a whole in that case, without folding its scanlines.
+            (l, r, y + (icon.y - win.y - travel) * slide)
         })
 }
 
 /// Rasterize the strip mesh into `dst` (premultiplied BGRA, `stride` px per row), whose top-left pixel sits at
 /// screen (`ox`, `oy`). Scanline by scanline: find the strip, interpolate its edges, sample bilinearly in
-/// fixed point (two channels per u32 lane pair). Lines go out in small blocks that threads pull from a shared
-/// counter, so fast and slow cores (P/E, or parked cores on battery) finish together.
+/// fixed point (two channels per u32 lane pair). Split into non-overlapping
+/// scanline blocks. The GPU path never needs the CPU thread pool.
 fn raster(dst: &mut [u8], stride: usize, ox: f64, oy: f64, w: usize, h: usize, rows: &[(f64, f64, f64)], tex: &Pixmap) {
-    const BLOCK: usize = 24;
-    let blocks = h.div_ceil(BLOCK);
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16).min(blocks).max(1);
-    let (tw, th) = (tex.width() as usize, tex.height() as usize);
-    let td: &[u32] = bytemuck_u32(tex.data());
-    let base = dst.as_mut_ptr() as usize;
-    let len = dst.len();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || loop {
-        let b = next.fetch_add(1, Ordering::Relaxed);
-        if b >= blocks {
-            return;
-        }
-        let mut seg = 0usize;
-        for ly in b * BLOCK..((b + 1) * BLOCK).min(h) {
-            let off = ly * stride * 4;
-            if off + w * 4 > len {
-                return;
-            }
-            // SAFETY: every line belongs to exactly one block, and blocks are handed out once
-            let line = unsafe { std::slice::from_raw_parts_mut((base + off) as *mut u32, w) };
-            line.fill(0);
+    let (tw,th)=(tex.width() as usize,tex.height() as usize);
+    let Some(required)=h.checked_sub(1).and_then(|n|n.checked_mul(stride)).and_then(|n|n.checked_add(w)) else{return};
+    if rows.len()<=ROWS || w==0 || w>stride || required>dst.len()/4{return;}
+    let td=tex.data().as_chunks::<4>().0;
+    let pixels=&mut dst.as_chunks_mut::<4>().0[..required];
+    let draw=|(b,chunk):(usize,&mut [[u8;4]])|{
+        let mut seg=0;
+        for (local,padded) in chunk.chunks_mut(stride).enumerate(){
+            let ly=b*BLOCK+local;
+            let line=&mut padded[..w];
+            line.fill([0;4]);
             let yc = oy + ly as f64 + 0.5;
             let (top, bot) = (rows[0].2, rows[ROWS].2);
             let vc = ((yc - top + 0.5).clamp(0.0, 1.0)) * ((bot - yc + 0.5).clamp(0.0, 1.0));
@@ -706,23 +694,97 @@ fn raster(dst: &mut [u8], stride: usize, ox: f64, oy: f64, w: usize, h: usize, r
                 let x0t = (sx >> 16) as usize;
                 let fx = ((sx >> 8) & 0xFF) as u32;
                 let x1t = (x0t + 1).min(tw - 1);
-                let top = lerp2(row0[x0t], row0[x1t], fx);
-                let btm = lerp2(row1[x0t], row1[x1t], fx);
+                let top = lerp2(u32::from_ne_bytes(row0[x0t]), u32::from_ne_bytes(row0[x1t]), fx);
+                let btm = lerp2(u32::from_ne_bytes(row1[x0t]), u32::from_ne_bytes(row1[x1t]), fx);
                 let mut c = lerp2(top, btm, fy) & 0x00FF_FFFF;
                 if cov8 < 256 {
-                    let rb = ((c & 0x00FF_00FF) * cov8 >> 8) & 0x00FF_00FF;
-                    let g = ((c & 0x0000_FF00) * cov8 >> 8) & 0x0000_FF00;
+                    let rb = (((c & 0x00FF_00FF) * cov8) >> 8) & 0x00FF_00FF;
+                    let g = (((c & 0x0000_FF00) * cov8) >> 8) & 0x0000_FF00;
                     c = rb | g;
                 }
-                line[x] = c | (cov8.min(255) << 24);
+                line[x] = (c | (cov8.min(255) << 24)).to_ne_bytes();
             }
         }
     };
-    std::thread::scope(|s| {
-        for _ in 1..threads {
-            s.spawn(&work);
+    parallel_rows(pixels,stride,w,h,draw);
+}
+
+const BLOCK:usize=24;
+fn parallel_rows(pixels:&mut [[u8;4]],stride:usize,w:usize,h:usize,draw:impl Fn((usize,&mut [[u8;4]]))+Sync+Send){
+    use rayon::prelude::*;
+    static POOL:std::sync::OnceLock<Option<rayon::ThreadPool>>=std::sync::OnceLock::new();
+    let chunk=stride.saturating_mul(BLOCK);
+    if h>=BLOCK*3 && w.saturating_mul(h)>=100_000 {
+        let pool=POOL.get_or_init(||{
+            let n=std::thread::available_parallelism().map_or(4,|n|n.get()).min(16);
+            if n<2{return None;}
+            rayon::ThreadPoolBuilder::new().num_threads(n).stack_size(512*1024)
+                .thread_name(|i|format!("dock-raster-{i}")).build().ok()
+        });
+        if let Some(pool)=pool{
+            pool.install(||pixels.par_chunks_mut(chunk).enumerate().for_each(draw));
+            return;
         }
-        work();
+    }
+    pixels.chunks_mut(chunk).enumerate().for_each(draw);
+}
+
+/// Side docks have a horizontal stream. Interpolate a vertical span per
+/// destination column and read the source in its original orientation.
+/// This also clears transparent pixels left by the previous frame.
+#[derive(Default,Clone,Copy)]
+struct Column {
+    src:usize, frac:u32,
+    top:f64,bottom:f64,step:f64,coverage:f64
+}
+
+fn raster_side(dst:&mut [u8],stride:usize,ox:f64,oy:f64,w:usize,h:usize,rows:&[(f64,f64,f64)],tex:&Pixmap){
+    let Some(required)=h.checked_sub(1).and_then(|n|n.checked_mul(stride)).and_then(|n|n.checked_add(w)) else{return};
+    if w==0 || w>stride || rows.len()!=ROWS+1 || required>dst.len()/4{return;}
+    let pixels=&mut dst.as_chunks_mut::<4>().0[..required];
+    let reverse=rows[0].2>rows[ROWS].2;
+    let at=|i:usize|rows[if reverse{ROWS-i}else{i}];
+    let (left,right)=(at(0).2,at(ROWS).2);
+    if right-left<1e-3{
+        for row in pixels.chunks_mut(stride){row[..w].fill([0;4]);}
+        return;
+    }
+    let (tw,th)=(tex.width() as usize,tex.height() as usize);
+    let td=tex.data().as_chunks::<4>().0;
+    let mut columns=vec![Column::default();w];
+    let mut seg=0;
+    for (x,c) in columns.iter_mut().enumerate(){
+        let xc=ox+x as f64+0.5;
+        let coverage=(xc-left+0.5).clamp(0.,1.)*(right-xc+0.5).clamp(0.,1.);
+        if coverage<=0.{continue;}
+        let xx=xc.clamp(left,right-1e-6);
+        while seg+1<ROWS && at(seg+1).2<=xx{seg+=1;}
+        let (a,b)=(at(seg),at(seg+1));
+        if b.2-a.2<=1e-6{continue;}
+        let f=((xx-a.2)/(b.2-a.2)).clamp(0.,1.);
+        let top=a.0+f*(b.0-a.0);
+        let bottom=a.1+f*(b.1-a.1);
+        if bottom-top<0.01{continue;}
+        let u=((seg as f64+f)*tw as f64/ROWS as f64-0.5).clamp(0.,(tw-1) as f64);
+        *c=Column{src:u as usize,frac:(u.fract()*256.) as u32,top,bottom,step:th as f64/(bottom-top),coverage};
+    }
+    parallel_rows(pixels,stride,w,h,|(b,chunk)|{
+        for (i,row) in chunk.chunks_mut(stride).enumerate(){
+            let y=oy+(b*BLOCK+i) as f64+0.5;
+            for (pixel,c) in row.iter_mut().zip(&columns){
+                let coverage=((y-c.top+0.5).clamp(0.,1.)*(c.bottom-y+0.5).clamp(0.,1.)*c.coverage*256.+0.5) as u32;
+                if coverage==0{*pixel=[0;4];continue;}
+                let v=((y-c.top)*c.step-0.5).clamp(0.,(th-1) as f64);
+                let sample=|y:usize| {
+                    let p=y*tw;
+                    lerp2(u32::from_ne_bytes(td[p+c.src]),u32::from_ne_bytes(td[p+(c.src+1).min(tw-1)]),c.frac)
+                };
+                let rgb=lerp2(sample(v as usize),sample((v as usize+1).min(th-1)),(v.fract()*256.) as u32);
+                let rb=(((rgb & 0x00FF_00FF)*coverage)>>8)&0x00FF_00FF;
+                let g=(((rgb & 0x0000_FF00)*coverage)>>8)&0x0000_FF00;
+                *pixel=(rb|g|(coverage.min(255)<<24)).to_ne_bytes();
+            }
+        }
     });
 }
 
@@ -731,14 +793,8 @@ fn raster(dst: &mut [u8], stride: usize, ox: f64, oy: f64, w: usize, h: usize, r
 fn lerp2(a: u32, b: u32, f: u32) -> u32 {
     let g = 256 - f;
     let rb = ((a & 0x00FF_00FF) * g + (b & 0x00FF_00FF) * f) >> 8 & 0x00FF_00FF;
-    let ag = ((a >> 8) & 0x00FF_00FF) * g + ((b >> 8) & 0x00FF_00FF) * f & 0xFF00_FF00;
+    let ag = (((a >> 8) & 0x00FF_00FF) * g + ((b >> 8) & 0x00FF_00FF) * f) & 0xFF00_FF00;
     rb | ag
-}
-
-fn bytemuck_u32(b: &[u8]) -> &[u32] {
-    // tiny-skia pixmaps are 4-byte aligned RGBA/BGRA rows
-    assert!(b.as_ptr() as usize % 4 == 0 && b.len() % 4 == 0);
-    unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u32, b.len() / 4) }
 }
 
 // ------------------------------------------------------------------ snapshots
@@ -1254,7 +1310,7 @@ fn snapshot_queue_cancels_stale_and_bounds_backlog() {
 
 fn snap_dir() -> String {
     if cfg!(test) { return format!("{}\\snaps", crate::config::dir()); }
-    format!("{}\\MacDock-Preview-V2\\snaps", std::env::var("LOCALAPPDATA").unwrap_or_default())
+    format!("{}\\MacDock-StCX\\snaps", std::env::var("LOCALAPPDATA").unwrap_or_default())
 }
 
 fn snap_files(h: isize) -> Vec<std::path::PathBuf> {
@@ -1630,7 +1686,9 @@ impl Genie {
 
     pub fn start(&mut self) {
         // Windows' own minimize animation would fight ours
-        self.original_min_animate = Some(read_min_animate().unwrap_or(true));
+        let previous=read_min_animate().unwrap_or(true);
+        self.original_min_animate=Some(previous);
+        SAVED_MOTION.store(previous as i32,Ordering::Release);
         set_min_animate(false);
         self.clean_persisted();
         caption_zone(unsafe {GetForegroundWindow()});
@@ -1648,15 +1706,26 @@ impl Genie {
         }
         OVERLAY.store(0,Ordering::Relaxed);
         stop_mouse_hook();
-        if let Some(on) = self.original_min_animate.take() {
-            set_min_animate(on);
-        }
+        if self.original_min_animate.take().is_some(){recover_motion();}
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
     }
 
     pub fn cover_armed(&self)->bool {self.armed.is_some()}
+
+    /// The dock may still be growing or moving as the window descends. Follow its
+    /// actual target in the same frame, including a reversal during the animation.
+    pub fn track_icon<'a>(&mut self, docks: impl Iterator<Item=&'a crate::dock::Dock>) {
+        let Some(anim) = self.anim.as_mut().filter(|a| a.finished.is_none()) else {return};
+        let Some(h) = anim.items.last().map(|i| hwnd_of(i.h)) else {return};
+        let distance = |b: &R| (anim.icon.x-b.x).abs() + (anim.icon.y-b.y).abs();
+        if let Some(r) = docks.filter(|d| d.pour()==anim.pour).filter_map(|d| d.live_target(h))
+            .min_by(|a,b| distance(a).total_cmp(&distance(b))) {
+            // Do not jump to a copy of the app on a different monitor after unplugging.
+            if distance(&r) < (r.w + anim.icon.w).max(80.) * 3. {anim.icon = r;}
+        }
+    }
 
     pub fn busy(&self) -> bool {
         !self.minimizes.is_empty() || !self.restores.is_empty() || self.anim.is_some()
@@ -2022,47 +2091,13 @@ impl Genie {
         let y1 = ((b - area.y).ceil() as i32 + 1).clamp(0, sf.h as i32);
         let (bw, bh) = ((x1 - x0).max(1), (y1 - y0).max(1));
         let stride = sf.w as usize;
-        let (dw, dh) = (sf.w as isize, sf.h as isize);
         let start = (y0 as usize * stride + x0 as usize) * 4;
         let bytes = sf.bytes();
         let t0 = Instant::now();
         if start < bytes.len() && pour == Pour::Down {
             raster(&mut bytes[start..], stride, area.x + x0 as f64, area.y + y0 as f64, bw as usize, bh as usize, &rows, img);
-        } else if pour != Pour::Down {
-            let (win_s, icon_s) = shaped_pair(win, icon, pour);
-            let shaped = shape(win_s, icon_s, p);
-            let (mut sl, mut sr) = (f64::MAX, f64::MIN);
-            for &(a, c, _) in &shaped {
-                sl = sl.min(a);
-                sr = sr.max(c);
-            }
-            let (st, sb) = (shaped[0].2.min(shaped[ROWS].2), shaped[0].2.max(shaped[ROWS].2));
-            let sw = ((sr - sl).ceil() as usize).max(1) + 2;
-            let sh = ((sb - st).ceil() as usize).max(1) + 2;
-            let mut tmp = vec![0u8; sw * sh * 4];
-            let (sox, soy) = (sl - 1.0, st - 1.0);
-            raster(&mut tmp, sw, sox, soy, sw, sh, &shaped, img);
-            for py in 0..sh {
-                for px in 0..sw {
-                    let si = (py * sw + px) * 4;
-                    if tmp[si + 3] == 0 {
-                        continue;
-                    }
-                    let (sx, sy) = match pour {
-                        Pour::Left => (-(soy + py as f64), sox + px as f64),
-                        _ => (soy + py as f64, sox + px as f64),
-                    };
-                    let dx = (sx - area.x).floor() as isize;
-                    let dy = (sy - area.y).floor() as isize;
-                    if dx < 0 || dy < 0 || dx >= dw || dy >= dh {
-                        continue;
-                    }
-                    let di = (dy as usize * stride + dx as usize) * 4;
-                    if di + 4 <= bytes.len() {
-                        bytes[di..di + 4].copy_from_slice(&tmp[si..si + 4]);
-                    }
-                }
-            }
+        } else if start<bytes.len() {
+            raster_side(&mut bytes[start..],stride,area.x+x0 as f64,area.y+y0 as f64,bw as usize,bh as usize,&rows,img);
         }
         let t1 = Instant::now();
         let a8 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -2329,7 +2364,8 @@ impl Genie {
         if !prepared && !restore && matches!(started, Then::Nothing) && !is_contour(&front.img) {
             self.cover(&front.img, front.win);
         }
-        let area = items.iter().fold(icon, |a, it| a.union(&it.win));
+        // Allow the mouth to move with hover without reallocating a swap chain per frame.
+        let area = items.iter().fold(icon.grow((icon.w * 1.6).clamp(40.,280.)), |a, it| a.union(&it.win));
         self.ensure_surface(area);
         let p0 = if restore { 1.0 } else { 0.0 };
         let set: Vec<(&Arc<Pixmap>, R, f64)> = items.iter().map(|it| (&it.img, it.win, p0)).collect();
@@ -3329,25 +3365,67 @@ mod shape_tests {
     }
 
     #[test]
-    fn side_funnel_lands_on_the_inward_edge() {
-        let win = R { x: 500.0, y: 200.0, w: 800.0, h: 500.0 };
-        let left = R { x: 40.0, y: 420.0, w: 64.0, h: 64.0 };
-        let rows = shape_toward(win, left, 1.0, Pour::Left);
-        let edge = left.x + left.w;
-        assert!(rows.iter().all(|r| (r.2 - edge).abs() < 2.0), "left dock should reach the icon's right edge, got {:?}", rows.last());
-        assert!(rows.iter().all(|r| (r.2 - left.bottom()).abs() > 20.0));
-
-        let right = R { x: 1800.0, y: 420.0, w: 64.0, h: 64.0 };
-        let win = R { x: 200.0, y: 180.0, w: 900.0, h: 600.0 };
-        let rows = shape_toward(win, right, 1.0, Pour::Right);
-        assert!(rows.iter().all(|r| (r.2 - right.x).abs() < 2.0), "right dock should reach the icon's left edge, got {:?}", rows.last());
-        assert!(rows.iter().all(|r| (r.2 - right.bottom()).abs() > 20.0));
+    fn all_edges_end_at_the_visual_center_at_fractional_dpi() {
+        for dpi in [1.,1.25,1.5,1.75,2.,2.5] {
+            for w in [16.,38.,87.,128.] {
+                let icon = R{x:-693.5*dpi,y:802.25*dpi,w:w*dpi,h:w*dpi};
+                for pour in [Pour::Down, Pour::Left, Pour::Right] {
+                    for win in [R{x:90.,y:30.,w:811.,h:710.}, R{x:-1820.,y:2210.,w:100.,h:78.}] {
+                        for (l,r,out) in shape_toward(win,icon,1.,pour) {
+                            let (x,y) = if pour == Pour::Down {((l+r)*0.5,out)} else {(out,(l+r)*0.5)};
+                            assert!((x-icon.x-icon.w*0.5).abs()<1e-6);
+                            assert!((y-icon.y-icon.h*0.5).abs()<1e-6);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod bench {
     use super::*;
+
+    #[test]
+    fn side_docks_preserve_window_orientation_and_clear_previous_pixels(){
+        let (w,h)=(128usize,64usize);
+        let mut tex=Pixmap::new(w as u32,h as u32).unwrap();
+        for (i,p) in tex.data_mut().chunks_exact_mut(4).enumerate(){p.copy_from_slice(&[(i%w) as u8,(i/w) as u8,165,255]);}
+        let win=R{x:-20.,y:30.,w:w as f64,h:h as f64};
+        for pour in [Pour::Left,Pour::Right]{
+            let icon=R{x:if pour==Pour::Left{-80.}else{150.},y:53.,w:32.,h:32.};
+            let mut buf=vec![0u8;w*h*4];
+            raster_side(&mut buf,w,win.x,win.y,w,h,&shape_toward(win,icon,0.,pour),&tex);
+            assert!(buf==tex.data(),"{pour:?} flipped or rotated");
+            raster_side(&mut buf,w,win.x,win.y,w,h,&shape_toward(win,icon,1.,pour),&tex);
+            assert!(buf.iter().all(|b|*b==0));
+        }
+    }
+
+    // Frozen CPU raster fixture. Nontrivial texture, fractional edges, padding
+    // and negative monitor origins exercise all of the bilinear code.
+    #[test]
+    fn cpu_pixel_reference(){
+        let mut tex=Pixmap::new(173,109).unwrap();
+        for (i,c) in tex.data_mut().chunks_exact_mut(4).enumerate(){
+            c.copy_from_slice(&[(i*43) as u8,(i/173*13) as u8,(i/17*67) as u8,255]);
+        }
+        for (width,height) in [(124usize,70usize),(1024,586)]{
+            let stride=width+6;
+            let mut buf=vec![71u8;stride*height*4];
+            let mut rows=[(0.,0.,0.);ROWS+1];
+            for (i,row) in rows.iter_mut().enumerate(){
+                let p=i as f64/ROWS as f64;
+                *row=(-237.25+p*p*90.,width as f64-205.8-p*40.,(height as f64-1.5)*p-52.9);
+            }
+            raster(&mut buf,stride,-230.25,-55.4,width,height,&rows,&tex);
+            assert!(buf.chunks_exact(stride*4).all(|row|row[width*4..].iter().all(|&b|b==71)));
+            let sum=buf.iter().fold(14695981039346656037u64,|a,&b|(a^b as u64).wrapping_mul(1099511628211));
+            assert_eq!(sum,if width==124{9752885224788129673}else{8299832210601330591});
+        }
+    }
+
 
     /// cargo test --release genie_bench -- --ignored --nocapture
     #[test]

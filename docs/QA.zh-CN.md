@@ -1,0 +1,81 @@
+# MacDock v50.0.0 验证记录
+
+本次针对 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 的 Windows x64 分支。验证环境为 Windows 11 build 26100、Rust x64 MSVC。版本号、源码标签和应用内更新标识均为 v50.0.0。
+
+**已验证的范围**包括 Rust 单元测试、隔离桌面中的真实窗口、D3D11 渲染读回、便携包自检与更新回退。未替换日常使用的系统任务栏或全局输入环境。不同 Windows 版本、硬件驱动、第三方快捷键工具及长时间日常使用仍有差异。
+
+## 上游问题逐项对照
+
+2026 年 12 月 26 日复核上游公开 Issue，列表共 7 条。下表描述此 fork 的改动。上游工单状态由上游维护者决定。
+
+| 报告 | 在哪里使用 | 覆盖范围与限制 |
+|---|---|---|
+| [#1 菜单标志、大小、音量和电量](https://github.com/Yuniuy/MacDock/issues/1) | 菜单栏、外观、程序坞 | Windows、苹果、自选图片，独立音量面板，滚轮音量，Ctrl+滚轮缩放，电脑和无线设备电量。已验证开关与图标路由，耳机、鼠标、键盘需向 Windows 报告电量。 |
+| [#2 Chrome 恢复尺寸](https://github.com/Yuniuy/MacDock/issues/2) | 最小化后从程序坞还原 | 读取系统窗口放置状态并核对 HWND、进程与之前的普通窗口边界，消除重复还原。独立 Chrome 配置完成 4 次最大化还原和 2 次普通还原。 |
+| [#3 内置便签](https://github.com/Yuniuy/MacDock/issues/3) | 桌面小组件的便签和任务 | 原生文本编辑控件、深浅外观、快捷保存、未保存提醒、外部改动检测。测试实际编辑控件的中文、表情、换行、UTF-8 BOM 和冲突处理。 |
+| [#4 Windows 10 闪退和 Chrome](https://github.com/Yuniuy/MacDock/issues/4) | 桌面、启动与恢复 | 检查系统能力，移除侧栏私有 DWM 调用，保护失效窗口与资源分配失败路径。Windows 11 上验证 Chrome 及侧栏。缺少原崩溃堆栈与对应 Windows 10 机器，随机闪退仍待原环境确认。 |
+| [#5 Windows 10 支持](https://github.com/Yuniuy/MacDock/issues/5) | 自动选择兼容路径 | 面向 Windows 10 22H2 x64 适配。根据版本使用 Segoe MDL2 Assets、静态玻璃和保守的桌面接口。已做模拟版本判断和发布程序导入表检查，未做 Windows 10 实机验收。 |
+| [#6 启动台、网络和后台图标](https://github.com/Yuniuy/MacDock/issues/6) | 应用与固定项、菜单栏 | 自定义首页、文件夹、便携 EXE/LNK、应用扫描、速率和物理网卡累计量、局域网地址及按需公网地址。后台图标最多四个，Windows 允许的托盘数据有限，未识别的托盘项可能使用运行中应用补充。 |
+| [#7 磨砂强度](https://github.com/Yuniuy/MacDock/issues/7) | 桌面 → 磨砂强度 | 控制模糊半径和底色，覆盖编辑窗口。用合成纹理验证明暗对比、模糊和像素变化，保留浅色外观。 |
+
+## 台前调度左边缘
+
+原侧栏在首次横屏展开时调用私有的 `dwmapi.dll` 序号 147。不同系统构建上无法依赖这条接口。这是代码审查发现的风险，具体设备上的故障原因仍需该设备的崩溃记录确认。
+
+本版使用 [DwmRegisterThumbnail](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/nf-dwmapi-dwmregisterthumbnail) 与 [DwmUpdateThumbnailProperties](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/nf-dwmapi-dwmupdatethumbnailproperties)。每个槽位持有对应的窗口及进程身份，注册失败仍保留位置。横屏采用一张连续缩略图，取消旧的私有透视变形。兼容模式直接绘制标题和图标，跳过实时缩略图和切换飞行动画。
+
+- 每个显示器第一次绘制非空实时预览前尝试在本机建立短暂标记。完成绘制后即移除，常规动画帧不重复写标记。若进程在该步骤中断，重启会尝试启用兼容模式。测试子进程在保护范围内直接退出，父进程验证标记只被消费一次。文件夹不可写会影响这项自动保护。
+- 初次长测额外展开 672 次、绘制 3,864 次，GDI 与 USER 对象数均由 18 / 15 保持为 18 / 15。静态链接的发布测试又完成 12 轮边缘定时触发、额外 1,344 次展开和 7,728 次绘制，累计 1,116 次有效缩略图观测。该轮 GDI / USER 由 35 / 19 变为 35 / 18。
+- 最终发布代码另跑一次上限 64 轮的压力参数。12 轮定时器触发后，额外展开 1,792 次、绘制 10,304 次，累计 1,488 次有效缩略图观测，GDI / USER 从 35 / 19 变为 35 / 18。对象数在测试结束时没有增长，仍需长期运行观察。
+- 测试包含 7 组显示参数、负坐标、竖屏、不同缩放、0/1/4/8 个窗口分组、错误进程标识和中途销毁窗口。使用独立桌面中的真实测试窗口，模拟指针坐标与定时器。没有移动用户的真实鼠标。
+- Chrome 测试另外对同一真实窗口分别做了 6 次实时侧栏和 6 次标题卡展开。使用临时空白配置，不读取日常浏览器数据。
+
+排查入口见[快速上手](quick-start.zh-CN.txt)。新版本在 `%APPDATA%\MacDock-StCX\stage-start.log` 中记录程序版本、系统内部版本、显示器尺寸、缩放和绘制模式。`recovered=true` 表示启动时发现一次绘制中断。请先去掉私人内容再分享排查信息。
+
+## 动画、全屏和 Alt+Tab
+
+- 用半透明窗口真实绘制标记图标，在底部、左侧、右侧分别测量。覆盖 100%、125%、150%、175%、200%、300% 缩放和 16、38、64、128 四种尺寸，静态与弹跳放大合计 360 次。标记可见中心到动画目标的最大距离为 0.707 个物理像素。该结果衡量规则图标的几何对齐，非对称图片的视觉重心可能不同。
+- 在隐藏 D3D11 交换链读回三个方向的网格图像。验证首帧方向、接近收束时的覆盖及最后一帧无残影。抽测进度 0.83 时，每个方向离目标中心最近的有效像素均为 0.707 像素。
+- 在 Chrome 和 Win32 窗口发送系统最小化命令，经实际还原函数验证尺寸。Chrome 最大化窗口识别为普通桌面窗口，启动全屏的窗口识别为全屏。独立桌面中未用实际鼠标点击浏览器标题按钮。窗口状态规则参考 [WINDOWPLACEMENT](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-windowplacement)。
+- 键盘路由覆盖 200 次快速按放、Alt 提前松开、重复按键、Win+Tab、Ctrl 组合键与旧会话结束消息。用隐藏窗口核对 `WM_CLOSE` 投递和进程身份。没有接管实际桌面的全局键盘钩子。Windows 钩子超时行为可参阅 [LowLevelKeyboardProc](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc)。
+
+## 性能与界面
+
+| CPU 回退绘制基准 | v49.7.1 | v50.0.0 |
+|---|---:|---:|
+| 每轮平均耗时的中位数 | 0.68 ms | 0.45 ms |
+| 每轮最慢帧的中位数 | 1.92 ms | 1.93 ms |
+| 所有轮次的单帧峰值 | 2.17 ms | 2.37 ms |
+
+同机使用 release 优化，交替运行两个版本的 `genie_bench` 各 21 轮。每轮 60 帧，输入为 1024×640 测试纹理、1800×1100 窗口与 64×64 图标。平均耗时包括生成行坐标，最慢帧统计的是栅格化部分。平均值中位数降低约 34%，峰值没有同步改善。这是合成 CPU 路径基准，不能用于推算整机帧率、输入延迟或续航。
+
+另核对了实际任务栏只读导入，测试机读取的 3 个固定项全部解析，含 1 个打包应用。Windows 版本、任务栏数据格式和特殊启动参数可能影响匹配。读不到固定列表时尝试传统快捷方式目录。图标缓存区分相同透明边框里的不同图案，后台刷新不保留已释放的应用图片。应用窗口、设置各页和切换器的示例图均由程序绘制。
+
+**交互参考**采用 [macOS 的 Dock 设置](https://support.apple.com/en-me/guide/mac-help/mchlp1119/mac)中基础尺寸与放大分离的思路，参考 [AltTab](https://github.com/lwouis/alt-tab-macos) 的窗口操作、[AppSwitcherBar](https://github.com/adamecr/AppSwitcherBar) 的 Windows 固定项处理及 [Seelen UI](https://github.com/eythaann/Seelen-UI/issues/1686) 的多屏体验反馈。实现沿用本仓库的 Rust 和 Win32 渲染链。
+
+## 发布包检查
+
+- 常规测试通过 303 项，0 项失败。另有 94 项按需运行的测试，覆盖真实桌面、网络、外设和特定用户环境。未批量执行会改变桌面、读取私人信息或依赖未连接设备的测试。
+- `cargo clippy --all-targets --locked` 完成，无错误。仍有代码风格建议，包括固定长度切片遍历、字段初始化和参数数量。
+- 静态链接的 Windows x64 便携包只有白名单指定的 12 个文件。实际解压后的 `--self-test` 通过，四个字体、图标字符和玻璃均正常。导入表未发现额外 VC 运行库依赖。
+- 更新测试覆盖错误摘要、非法路径、意外条目、错误版本、文件锁、替换失败、启动失败与回滚。使用真实更新程序和模拟新旧可执行文件，在独立的中文路径下测试了进程交接。校验失败保留原文件，成功后 12 个文件与候选包一致，目录中的额外文件保留。未对真实安装执行覆盖式升级。
+
+## 复验命令
+
+见 [README](../README.zh-CN.md) 的构建要求。正常测试不依赖登录账户。下列选定测试会用独立桌面、图形设备或只读的系统状态，Chrome 路径需要按安装位置调整。建议逐条执行。
+
+```powershell
+cargo test --locked -- --test-threads=1
+cargo test --locked -- --include-ignored --test-threads=1 fly_settings::tests:: switcher:: note_editor:: pins:: apps_demo
+
+$env:MACDOCK_STAGE_CYCLES = '64'
+cargo test --release --locked stage_edge_regression -- --ignored --nocapture --test-threads=1
+cargo test --release --locked render_regression:: -- --ignored --nocapture --test-threads=1
+cargo test --release --locked hidden_d3d_mesh_is_upright -- --ignored --nocapture
+$env:MACDOCK_TEST_CHROME = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+cargo test --locked desktop_tests:: -- --ignored --nocapture --test-threads=1
+
+cargo test --release --locked genie_bench -- --ignored --nocapture --test-threads=1
+$env:MACDOCK_TEST_PACKAGE = (Resolve-Path '.\dist\MacDock-V50.0.0-Windows-x64.zip').Path
+cargo test --locked packaged_executable_passes_preflight_and_rollback -- --ignored
+```

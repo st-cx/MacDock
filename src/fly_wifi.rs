@@ -92,6 +92,9 @@ struct NetInfo {
 
 #[derive(Default)]
 struct State {
+    local_ip: Option<String>,
+    public_ip: Option<String>,
+    looking_up: bool,
     loaded: bool,
     on: Option<bool>,
     current: Option<(String, u8)>,
@@ -113,6 +116,7 @@ const ID_FIELD: u32 = 4;
 const ID_JOIN: u32 = 5;
 const ID_REFRESH: u32 = 6;
 const ID_SIGNIN: u32 = 7;
+const ID_PUBLIC:u32 = 8;
 const ID_NET: u32 = 100;
 const ROW_H: f32 = 36.0;
 const LIST_MAX: f32 = 330.0;
@@ -126,6 +130,7 @@ pub struct WifiFly {
     st: Arc<Mutex<State>>,
     scroll: usize,
     password: String,
+    sample: crate::net_stats::Sample,
     /// when the last scan was asked for
     scanned: std::time::Instant,
     /// the spinner's clock
@@ -240,7 +245,7 @@ impl WifiFly {
         // show the connected network at once; the scan fills in the rest
         let st = State { current: net::current(), ..Default::default() };
         let now = std::time::Instant::now();
-        WifiFly { hwnd: 0, st: Arc::new(Mutex::new(st)), scroll: 0, password: String::new(), scanned: now, born: now }
+        WifiFly { hwnd: 0, sample: Default::default(), st: Arc::new(Mutex::new(st)), scroll: 0, password: String::new(), scanned: now, born: now }
     }
 
     fn run(&self, f: impl FnOnce(&Mutex<State>) + Send + 'static) {
@@ -329,6 +334,12 @@ impl Content for WifiFly {
     }
     fn opened(&mut self, hwnd: isize) {
         self.hwnd = hwnd;
+        self.sample=crate::net_stats::sample(true);
+        let state=self.st.clone();
+        spawn(hwnd,move||{
+            let ip=crate::net_stats::local_ip();
+            state.lock().unwrap_or_else(|e|e.into_inner()).local_ip=ip;
+        });
         self.scanned = std::time::Instant::now();
         self.run(|st| reload(st, true));
     }
@@ -338,6 +349,7 @@ impl Content for WifiFly {
     }
 
     fn tick(&mut self) {
+        self.sample=crate::net_stats::sample(true);
         if self.scanned.elapsed().as_secs() >= RESCAN_S {
             self.rescan();
         }
@@ -350,6 +362,20 @@ impl Content for WifiFly {
 
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
         match id {
+            ID_PUBLIC => {
+                let state=self.st.clone();
+                let mut locked=state.lock().unwrap_or_else(|e|e.into_inner());
+                if locked.looking_up {return Cmd::None;}
+                locked.looking_up=true;
+                drop(locked);
+                spawn(self.hwnd,move||{
+                    let ip=crate::net_stats::public_ip().unwrap_or_else(||t("Unavailable").to_owned());
+                    let mut s=state.lock().unwrap_or_else(|e|e.into_inner());
+                    s.public_ip=Some(ip);
+                    s.looking_up=false;
+                });
+                return Cmd::None;
+            }
             ID_SWITCH => {
                 let s = self.st.lock().unwrap();
                 let Some(current) = s.on else { return Cmd::None };
@@ -508,6 +534,19 @@ impl Content for WifiFly {
                 ui.fill(w - 3.0, ty, 2.0, th, 1.0, white(0x40));
             }
         }
+        let [rx,tx]=crate::net_stats::rates(self.sample);
+        y+=8.;
+        ui.fill(2.,y,w-4.,110.,13.,white(17));
+        for (i,label) in [rx,tx].iter().enumerate(){
+            ui.text_mid(12.+i as f32*w*0.5,y+16.,label,12.5,600,(157,213,255,255),w*0.5-15.);
+        }
+        let total=self.sample.bytes.map(|[r,t]|crate::net_stats::bytes(r.saturating_add(t))).unwrap_or_else(||"—".into());
+        ui.text_mid(12.,y+41.,&format!("{}  {}",t("Adapter total since reset"),total),11.5,400,white(198),w-22.);
+        ui.text_mid(12.,y+64.,&format!("{}  {}",t("Local IP"),st.local_ip.as_deref().unwrap_or("—")),11.5,400,white(224),w-22.);
+        let msg=if st.looking_up {t("Looking up…")} else {st.public_ip.as_deref().unwrap_or(t("Query via ipify.org"))};
+        ui.row(ID_PUBLIC,6.,y+76.,w-12.,30.);
+        ui.text_mid(12.,y+91.,&format!("{}  {}",t("Public IP"),msg),11.5,500,(150,202,255,255),w-22.);
+        y+=110.;
         // settings
         y += 8.0;
         ui.fill(8.0, y, w - 16.0, 1.0, 0.0, white(0x1A));

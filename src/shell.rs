@@ -529,7 +529,44 @@ fn has_handler(path: &str) -> bool {
     }
 }
 
+/// WindowPlacement may lose the restore flag on Chromium's custom minimize
+/// button. Remember only verified maximized windows, bounded by HWND + PID and
+/// their original normal rect. Any subsequent ordinary presentation clears it.
+type ZoomMap = HashMap<isize, (u32, windows::Win32::Foundation::RECT)>;
+static ZOOMED: std::sync::LazyLock<std::sync::Mutex<ZoomMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn placement(h: HWND) -> Option<WINDOWPLACEMENT> {
+    let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    unsafe { GetWindowPlacement(h, &mut wp) }.ok()?;
+    Some(wp)
+}
+
+pub fn observe_placement(h: HWND) {
+    unsafe {
+        if h.0.is_null() || IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() { return; }
+        let key = h.0 as isize;
+        let mut history = ZOOMED.lock().unwrap_or_else(|e|e.into_inner());
+        if !IsZoomed(h).as_bool() || GetWindowLongW(h,GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0 {
+            history.remove(&key);
+            return;
+        }
+        if let Some(wp) = placement(h) {
+            if history.len() >= 128 { history.retain(|&h,(pid,_)| window_pid(HWND(h as *mut _)) == *pid); }
+            if history.len() < 128 { history.insert(key, (window_pid(h), wp.rcNormalPosition)); }
+        }
+    }
+}
+
+fn maximized_on_restore(h: HWND) -> bool {
+    let Some(wp) = placement(h) else {return false};
+    let previous = ZOOMED.lock().unwrap_or_else(|e|e.into_inner()).remove(&(h.0 as isize));
+    wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 ||
+        previous.is_some_and(|(pid, r)| pid != 0 && pid == window_pid(h) && r == wp.rcNormalPosition)
+}
+
 pub fn minimize(h: HWND) {
+    observe_placement(h);
     unsafe {
         let _ = PostMessageW(h, WM_SYSCOMMAND, windows::Win32::Foundation::WPARAM(SC_MINIMIZE as usize), LPARAM(0));
     }
@@ -557,8 +594,10 @@ pub fn restore(h: HWND) {
         }
         #[cfg(test)]
         RESTORE_COUNTS.update(|(calls, commands)| (calls, commands + 1));
-        if !ShowWindowAsync(h, SW_RESTORE).as_bool() {
-            let _ = PostMessageW(h, WM_SYSCOMMAND, windows::Win32::Foundation::WPARAM(SC_RESTORE as usize), LPARAM(0));
+        let zoomed = maximized_on_restore(h);
+        let (show, command) = if zoomed { (SW_SHOWMAXIMIZED, SC_MAXIMIZE) } else { (SW_RESTORE, SC_RESTORE) };
+        if !ShowWindowAsync(h, show).as_bool() {
+            let _ = PostMessageW(h, WM_SYSCOMMAND, windows::Win32::Foundation::WPARAM(command as usize), LPARAM(0));
         }
     }
 }
@@ -889,14 +928,6 @@ pub fn show_in_explorer(path: &str) {
     }
 }
 
-/// Run a program with arguments, no window (shutdown /r and the like).
-pub fn run_hidden(exe: &str, args: &str) {
-    unsafe {
-        let (open, e, a) = (wide("open"), wide(exe), wide(args));
-        ShellExecuteW(HWND::default(), PCWSTR(open.as_ptr()), PCWSTR(e.as_ptr()), PCWSTR(a.as_ptr()), PCWSTR::null(), SW_HIDE);
-    }
-}
-
 /// File name of a process's exe ("SnippingTool.exe"), uncached.
 pub fn exe_name(pid: u32) -> Option<String> {
     unsafe {
@@ -905,8 +936,9 @@ pub fn exe_name(pid: u32) -> Option<String> {
         let mut n = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
         let _ = CloseHandle(h);
+        if !ok || n as usize>buf.len(){return None;}
         let path = from_wide(&buf[..n as usize]);
-        ok.then(|| path.rsplit('\\').next().unwrap_or(&path).to_string())
+        Some(path.rsplit('\\').next().unwrap_or(&path).to_string())
     }
 }
 
@@ -926,17 +958,26 @@ pub fn window_pid(h: HWND) -> u32 {
 
 /// "Change Icon…": an Open dialog for an image (PNG, ICO, JPG) or an exe / dll / shortcut to take the icon from.
 pub fn pick_icon_file(owner: HWND) -> Option<String> {
+    pick_file(owner, false)
+}
+
+pub fn pick_application(owner: HWND) -> Option<String> {
+    pick_file(owner, true).filter(|s| std::path::Path::new(s).is_file() &&
+        matches!(s.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(), "exe" | "lnk"))
+}
+
+fn pick_file(owner: HWND, app: bool) -> Option<String> {
     use windows::core::w;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let images = wide(crate::i18n::t("Icons and images"));
+        let images = wide(crate::i18n::t(if app {"Apps"} else {"Icons and images"}));
         let all = wide(crate::i18n::t("All files"));
-        let title = wide(crate::i18n::t("Choose an icon"));
+        let title = wide(crate::i18n::t(if app {"Add portable app…"} else {"Choose an icon"}));
         let types = [
-            COMDLG_FILTERSPEC { pszName: PCWSTR(images.as_ptr()), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.exe;*.dll;*.lnk") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(images.as_ptr()), pszSpec: if app {w!("*.exe;*.lnk")} else {w!("*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.exe;*.dll;*.lnk")} },
             COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: w!("*.*") },
         ];
         d.SetFileTypes(&types).ok()?;

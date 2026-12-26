@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Posted to the dock window: wParam 0 = a captured window drew a new frame, 1 = windows moved, opened or closed,
@@ -275,7 +275,7 @@ thread_local! {
 }
 
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj != 0 || h.0.is_null() || LAYOUT_PENDING.get() || GetAncestor(h, GA_ROOT) != h {
+    if NOTIFY.get()==0 || obj != 0 || h.0.is_null() || LAYOUT_PENDING.get() || GetAncestor(h, GA_ROOT) != h {
         return;
     }
     LAYOUT_PENDING.set(true);
@@ -575,6 +575,7 @@ impl Captures {
 /// The dock's side. Nothing here waits on the worker: jobs go out on a channel, strips come back through
 /// `Shared::out` (WM_BACKDROP 2 says when).
 pub struct Backdrop {
+    hooks: Vec<HWINEVENTHOOK>,
     panel: bool,
     notify: isize,
     pending: Arc<AtomicBool>,
@@ -583,6 +584,16 @@ pub struct Backdrop {
     restarts: u32,
     strips: Vec<Strip>,
     region: RECT,
+}
+
+impl Drop for Backdrop {
+    fn drop(&mut self) {
+        for hook in self.hooks.drain(..) {unsafe {let _=UnhookWinEvent(hook);}}
+        if NOTIFY.get()==self.notify {
+            NOTIFY.set(0);
+            LAYOUT_PENDING.set(false);
+        }
+    }
 }
 
 pub static PANEL_LIVE: AtomicBool = AtomicBool::new(true);
@@ -596,14 +607,19 @@ pub struct PanelFeed {
 
 impl PanelFeed {
     pub fn arm(hwnd: HWND) {
-        if PANEL_LIVE.load(Ordering::Relaxed) {
+        if PANEL_LIVE.load(Ordering::Relaxed) && !NO_BORDERLESS.load(Ordering::Relaxed) {
             unsafe { SetTimer(hwnd, PANEL_TIMER, 155, None); }
         }
     }
 
     // Coalesce frame notifications. A static scene only needs a layout check.
     pub fn frame(&mut self, hwnd: HWND, (x,y):(i32,i32), w:u32, h:u32, seed:Option<&Pixmap>) -> Option<Pixmap> {
-        if !PANEL_LIVE.load(Ordering::Relaxed) || unsafe { IsIconic(hwnd).as_bool() } {
+        if !PANEL_LIVE.load(Ordering::Relaxed) || NO_BORDERLESS.load(Ordering::Relaxed) {
+            unsafe {let _=KillTimer(hwnd,PANEL_TIMER);}
+            self.source=None;
+            return None;
+        }
+        if unsafe { IsIconic(hwnd).as_bool() } {
             self.source = None;
             return None;
         }
@@ -640,22 +656,24 @@ impl Backdrop {
 
     fn create(notify: HWND, primary: bool, panel: bool) -> Option<Backdrop> {
         unsafe {
-            if !GraphicsCaptureSession::IsSupported().ok()? {
+            if !crate::platform::features().live_glass || NO_BORDERLESS.load(Ordering::Relaxed) || !GraphicsCaptureSession::IsSupported().ok()? {
                 return None;
             }
             let notify = notify.0 as isize;
             let pending = Arc::new(AtomicBool::new(false));
             let shared = Arc::new(Shared::default());
             let jobs = Some(spawn_worker(panel, notify, pending.clone(), shared.clone())?);
+            let mut hooks = Vec::new();
             // The primary window broadcasts layout changes; capture frame notifications stay per dock.
             if primary {
                 NOTIFY.set(notify);
                 // window opened, closed, moved, raised, minimized or restored
                 for (a, b) in [(0x0003u32, 0x0003u32), (0x000B,0x000B), (0x0016, 0x0017), (0x8001, 0x8003), (0x800B, 0x800B), (0x8017,0x8018)] {
-                    SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                    let hook=SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                    if !hook.is_invalid() {hooks.push(hook);}
                 }
             }
-            Some(Backdrop { panel, notify, pending, shared, jobs, restarts: 0, strips: Vec::new(), region: RECT::default() })
+            Some(Backdrop { hooks, panel, notify, pending, shared, jobs, restarts: 0, strips: Vec::new(), region: RECT::default() })
         }
     }
 
@@ -671,6 +689,7 @@ impl Backdrop {
     /// Stop every capture (dock hidden, or no glass wanted).
     pub fn clear(&mut self) {
         self.strips.clear();
+        self.pending.store(false,Ordering::Release);
         self.region = RECT::default(); // start again on the next render
         self.send(Job::Clear);
     }

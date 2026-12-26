@@ -76,7 +76,9 @@ pub struct Gpu {
     blend: ID3D11BlendState,
     size: (u32, u32),
     msaa: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
-    tex: Vec<(usize, ID3D11ShaderResourceView)>, // keyed by the snapshot's address, newest last
+    // A weak key keeps only the Arc allocation header alive, so a reused
+    // allocator address cannot display another window's old texture.
+    tex: Vec<(std::sync::Weak<Pixmap>, ID3D11ShaderResourceView)> ,
 }
 
 #[cfg(not(genie_embedded))]
@@ -221,8 +223,8 @@ impl Gpu {
     /// Upload the snapshot unless it is the one already on the GPU. Mipmapped, so the shrink into the icon
     /// stays smooth instead of shimmering.
     fn texture(&mut self, img: &Arc<Pixmap>) -> windows::core::Result<ID3D11ShaderResourceView> {
-        let key = Arc::as_ptr(img) as usize;
-        if let Some((_, srv)) = self.tex.iter().find(|(k, _)| *k == key) {
+        let key=Arc::as_ptr(img);
+        if let Some((_, srv)) = self.tex.iter().find(|(k, _)| k.as_ptr()==key) {
             return Ok(srv.clone());
         }
         unsafe {
@@ -243,7 +245,8 @@ impl Gpu {
             self.dev.CreateShaderResourceView(&t, None, Some(&mut srv))?;
             let srv = srv.unwrap();
             self.ctx.GenerateMips(&srv);
-            self.tex.push((key, srv.clone()));
+            self.tex.retain(|(k,_)|k.strong_count()>0);
+            self.tex.push((Arc::downgrade(img), srv.clone()));
             if self.tex.len() > 8 {
                 self.tex.remove(0);
             }
@@ -262,6 +265,9 @@ impl Gpu {
     /// (left, right, y) in screen pixels around the window grown by `look.margin`; `origin` is the overlay's
     /// top-left. `alpha` fades them all.
     pub fn draw_many(&mut self, meshes: &[(&Arc<Pixmap>, &[(f64, f64, f64)], Look)], origin: (f64, f64), alpha: f32, vertical: bool) -> windows::core::Result<()> {
+        if meshes.iter().any(|(_,rows,_)|!(2..=crate::genie::ROWS+1).contains(&rows.len())){
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        }
         let Some((msaa, rtv)) = self.msaa.clone() else { return Ok(()) };
         // upload first: a new snapshot's mip generation runs on the same context
         let mut single = None;
@@ -293,6 +299,8 @@ impl Gpu {
             self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             for (&(_, rows, k), srv) in meshes.iter().zip(srvs) {
                 let n = rows.len() - 1;
+                // The left Dock enumerates X right-to-left. UVs remain left-to-right.
+                let reverse=vertical && rows[0].2>rows[n].2;
                 self.ctx.Map(&self.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
                 *(m.pData as *mut [f32; 12]) = [
                     self.size.0 as f32, self.size.1 as f32, alpha.clamp(0.0, 1.0), k.radius,
@@ -307,7 +315,8 @@ impl Gpu {
                     if vertical {
                         // (top, bottom, x): the strip stands on the screen's X and the texture's
                         // horizontal runs along it, so the shader's uv stays (across, down) the window
-                        let tu = -mu + (1.0 + 2.0 * mu) * i as f32 / n as f32;
+                        let col=if reverse {n-i}else{i};
+                        let tu = -mu + (1.0 + 2.0 * mu) * col as f32 / n as f32;
                         let x = (c - origin.0) as f32;
                         v[i * 2] = [x, (a - origin.1) as f32, tu, -mv];
                         v[i * 2 + 1] = [x, (b - origin.1) as f32, tu, 1.0 + mv];
@@ -330,6 +339,7 @@ impl Gpu {
 
     /// Drop the snapshot texture (it can be large) once an animation is over.
     pub fn release_texture(&mut self) {
+        if !self.tex.is_empty(){unsafe{self.ctx.PSSetShaderResources(0,Some(&[None]));}}
         self.tex.clear();
     }
 
@@ -354,5 +364,72 @@ impl Drop for Gpu {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::genie::{Pour,R,shape_toward};
+    /// Resolve a hidden swap chain into a staging texture. Never capture the user's desktop.
+    unsafe fn pixels(g:&Gpu)->Vec<[u8;4]>{
+        let desc=D3D11_TEXTURE2D_DESC{Width:g.size.0,Height:g.size.1,MipLevels:1,ArraySize:1,Format:FMT,
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Usage:D3D11_USAGE_DEFAULT,..Default::default()};
+        let mut t=None;g.dev.CreateTexture2D(&desc,None,Some(&mut t)).unwrap();
+        let t=t.unwrap();
+        g.ctx.ResolveSubresource(&t,0,&g.msaa.as_ref().unwrap().0,0,FMT);
+        let mut out=None;
+        let cpu=D3D11_TEXTURE2D_DESC{Usage:D3D11_USAGE_STAGING,CPUAccessFlags:D3D11_CPU_ACCESS_READ.0 as u32,..desc};
+        g.dev.CreateTexture2D(&cpu,None,Some(&mut out)).unwrap();
+        let out=out.unwrap();
+        g.ctx.CopyResource(&out,&t);
+        let mut m=D3D11_MAPPED_SUBRESOURCE::default();
+        g.ctx.Map(&out,0,D3D11_MAP_READ,0,Some(&mut m)).unwrap();
+        let mut data=Vec::with_capacity((g.size.0*g.size.1) as usize);
+        for j in 0..g.size.1{
+            let p=(m.pData as *const u8).add((m.RowPitch*j) as usize);
+            data.extend_from_slice(std::slice::from_raw_parts(p as *const [u8;4],g.size.0 as usize));
+        }
+        g.ctx.Unmap(&out,0);
+        data
+    }
+
+    #[test]
+    #[ignore="requires Direct3D 11 and a compositor"]
+    fn hidden_d3d_mesh_is_upright_and_reaches_icon_centres(){
+        let mut g=Gpu::new().unwrap();
+        g.set_area(0,0,360,220).unwrap();
+        assert!(!unsafe{IsWindowVisible(g.hwnd)}.as_bool());
+        let mut image=Pixmap::new(176,96).unwrap();
+        for (i,pixel) in image.data_mut().chunks_exact_mut(4).enumerate(){
+            pixel.copy_from_slice(&[if i%176<88{42}else{223},if i/176<48{32}else{204},90,255]);
+        }
+        let img=Arc::new(image);
+        let win=R{x:81.,y:39.,w:176.,h:96.};
+        let look=Look::flat(win.w,win.h);
+        for (pour,x,y) in [(Pour::Left,4.,80.),(Pour::Right,300.,80.),(Pour::Down,154.,164.)]{
+            let icon=R{x,y,w:40.,h:40.};
+            for p in [0.,0.83,1.] {
+                let rows=shape_toward(win,icon,p,pour);
+                g.draw_many(&[(&img,&rows,look)],(0.,0.),1.,pour!=Pour::Down).unwrap();
+                let pixels=unsafe{pixels(&g)};
+                if p==0. {
+                    for (x,y,blue,green) in [(109,62,42,32),(219,62,223,32),(109,111,42,204),(219,111,223,204)]{
+                        let actual=pixels[y*360+x];
+                        assert!(actual[0].abs_diff(blue)<=1 && actual[1].abs_diff(green)<=1 && actual[3]==255,"{pour:?} at ({x},{y}) got {actual:?}");
+                    }
+                }else if p==1.{
+                    assert!(pixels.iter().all(|p|p[3]==0),"{pour:?} left a visible surface");
+                }else{
+                    let distance=pixels.iter().enumerate().filter(|(_,c)|c[3]>64)
+                        .map(|(i,_)|((i%360) as f64+0.5-x-20.).hypot((i/360) as f64+0.5-y-20.))
+                        .fold(f64::INFINITY,f64::min);
+                    println!("{pour:?} nearest visible pixel {distance:.3} px");
+                    assert!(distance<1.5,"{pour:?} gap: {distance}");
+                }
+            }
+        }
+        g.release_texture();g.release_buffers();
+        assert!(g.tex.is_empty() && g.msaa.is_none());
     }
 }

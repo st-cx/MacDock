@@ -1,7 +1,7 @@
 // Windows only treats us as a modern app (Windows 10+, comctl32 v6, per-monitor DPI v2) with a manifest.
 // Without one, the shell hands back a generic icon for packaged apps (Outlook, Terminal, Settings…).
 //
-// On the GNU target (what releases use) we write the resource object ourselves, so the exe also carries a
+// On both x64 MSVC and GNU targets we write the resource object ourselves, so the exe also carries a
 // VERSIONINFO block (name, publisher, version, copyright) without needing windres or rc.exe. An exe with no
 // identity at all is one of the things antivirus heuristics weigh against it (issue #8: Defender's
 // Trojan:Win32/Bearfoos.A!ml false positive).
@@ -9,8 +9,8 @@ use embed_manifest::manifest::DpiAwareness;
 use embed_manifest::{embed_manifest, new_manifest};
 use std::{env, fs, path::PathBuf};
 
-const PRODUCT: &str = "Dock";
-const DESCRIPTION: &str = "Dock and desktop controls";
+const PRODUCT: &str = "MacDock";
+const DESCRIPTION: &str = "MacDock · Dock and desktop controls";
 
 const COPYRIGHT: &str = "Copyright (c) 2026 Jayson Christopher Lim. MIT License.";
 
@@ -45,10 +45,14 @@ fn main() {
         .heap_type(embed_manifest::manifest::HeapType::SegmentHeap)
         .dpi_awareness(DpiAwareness::PerMonitorV2);
     let target = env::var("TARGET").unwrap_or_default();
-    if !target.starts_with("x86_64-pc-windows-gnu") {
-        // MSVC (or anything else): let the crate hand the manifest to the linker as before.
+    if !target.starts_with("x86_64-pc-windows-") {
+        // The generated resource object below is x64. Use the default manifest elsewhere.
         embed_manifest(manifest).expect("unable to embed manifest");
         return;
+    }
+    if target.ends_with("-msvc") {
+        // Our COFF section already includes the per-monitor v2 manifest.
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
     }
     let version = env::var("CARGO_PKG_VERSION").unwrap();
     let obj = rsrc_object(&version_info(&version), manifest.to_string().as_bytes());

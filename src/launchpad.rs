@@ -91,11 +91,12 @@ pub(crate) static CATALOG: Mutex<Vec<App>> = Mutex::new(Vec::new());
 struct Requests {
     active:bool,
     running:bool,
+    rescan:bool,
     todo:std::collections::VecDeque<String>,
     seen:std::collections::HashSet<String>,
 }
 static REQUESTS:std::sync::LazyLock<Mutex<Requests>>=std::sync::LazyLock::new(||Mutex::new(Requests{
-    active:false,running:false,todo:Default::default(),seen:Default::default()
+    active:false,running:false,rescan:false,todo:Default::default(),seen:Default::default()
 }));
 static WAKE:std::sync::Condvar=std::sync::Condvar::new();
 
@@ -237,12 +238,45 @@ unsafe fn shell_name(it: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) ->
     s.filter(|s| !s.trim().is_empty())
 }
 
+fn paths(file:&str) -> std::path::PathBuf {
+    std::path::PathBuf::from(crate::config::dir()).join(file)
+}
+
+pub(crate) fn list(file:&str)->Vec<String> {
+    std::fs::read(paths(file)).ok().and_then(|data|serde_json::from_slice(&data).ok()).unwrap_or_default()
+}
+
+pub(crate) const PORTABLE:&str="portable-apps.json";
+pub(crate) const FAVORITES:&str="favorite-apps.json";
+
+pub(crate) fn set_member(file:&str, spec:&str, keep:bool) -> bool {
+    let mut names=list(file);
+    names.retain(|s|!crate::shell::eq_ic(s,spec));
+    if keep { names.push(spec.into()); }
+    serde_json::to_vec_pretty(&names).ok().is_some_and(|bytes|crate::config::write_file(&paths(file),&bytes).is_ok())
+}
+
+pub(crate) fn add_portable(owner:HWND)->Option<bool>{
+    let path=crate::shell::pick_application(owner)?;
+    Some(set_member(PORTABLE,&path,true) && set_member(FAVORITES,&path,true))
+}
+
+fn portable() -> Vec<(String,String)> {
+    list(PORTABLE).into_iter().filter_map(|spec|{
+        let path=std::path::Path::new(&spec);
+        if !path.is_absolute() || !path.is_file() || !matches!(path.extension()?.to_str()?.to_ascii_lowercase().as_str(),"exe"|"lnk"){return None;}
+        let name=path.file_stem()?.to_string_lossy().to_string();
+        Some((name,spec))
+    }).collect()
+}
+
 fn enumerate() -> Vec<(String, String)> {
     let mut out = Vec::new();
     out.push(("Dock Settings".to_string(), "macdock:settings".to_string()));
+    let custom=portable();
     unsafe {
-        let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(w!("shell:AppsFolder"), None) else { return out };
-        let Ok(en) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
+        let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(w!("shell:AppsFolder"), None) else { out.extend(custom); return out };
+        let Ok(en) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { out.extend(custom); return out };
         loop {
             let mut one = [None];
             let mut n = 0u32;
@@ -262,6 +296,8 @@ fn enumerate() -> Vec<(String, String)> {
     let titles: std::collections::HashSet<_> = out.iter().map(|a| a.0.to_lowercase()).collect();
     out.retain(|(name, _)| !name.strip_suffix("(1)").is_some_and(|s| titles.contains(&s.trim().to_lowercase())));
     out.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    // Preserve portable installations that share a title with a Store app.
+    out.extend(custom);
     out
 }
 
@@ -284,11 +320,17 @@ pub(crate) fn refresh() {
     {
         let mut q=REQUESTS.lock().unwrap();
         q.active=true;
-        if q.running {return;}
+        if q.running {
+            q.rescan=true;
+            WAKE.notify_one();
+            return;
+        }
         q.running=true;
+        q.rescan=false;
     }
     let ok = std::thread::Builder::new().name("launchpad".into()).spawn(|| {
         let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        'scan: loop {
         let list = enumerate();
         {
             let mut cat = CATALOG.lock().unwrap();
@@ -300,21 +342,31 @@ pub(crate) fn refresh() {
         loop {
             let spec={
                 let mut q=REQUESTS.lock().unwrap();
-                while q.active && q.todo.is_empty() {
+                while q.active && q.todo.is_empty() && !q.rescan {
                     q=WAKE.wait(q).unwrap();
                 }
-                if !q.active {q.running=false;break;}
+                if !q.active {q.running=false;break 'scan;}
+                if std::mem::take(&mut q.rescan) {
+                    q.seen.clear();
+                    q.todo.clear();
+                    continue 'scan;
+                }
                 q.todo.pop_front().unwrap()
             };
             let pm=if spec=="macdock:settings" {
                 std::env::current_exe().ok().and_then(|e|crate::shell::icon(&e.to_string_lossy(),ICON_PX))
             }else{crate::shell::icon(&spec,ICON_PX)};
+            let pm=pm.map(|p|crate::tile::native(p,ICON_PX)).or_else(||{
+                let name=CATALOG.lock().ok()?.iter().find(|a|a.spec==spec)?.name.clone();
+                crate::gfx::monogram(&name,ICON_PX)
+            });
             if let Some(pm)=pm {
-                let pm=Arc::new(crate::tile::native(pm, ICON_PX));
+                let pm=Arc::new(pm);
                 if let Some(a)=CATALOG.lock().unwrap().iter_mut().find(|a|a.spec==spec){a.icon=Some(pm);}
             }
             batch+=1;
             if batch>=10 || REQUESTS.lock().unwrap().todo.is_empty(){notify();batch=0;}
+        }
         }
         if initialized {unsafe{windows::Win32::System::Com::CoUninitialize()};}
     });
@@ -473,7 +525,7 @@ impl Launchpad {
             sw.vel += (step / dt - sw.vel) * alpha;
         }
         // one page per swipe, as on macOS: the fingers can pull up to the neighbour and no further
-        let lo = (sw.start as f32 - 1.0).max(0.0);
+        let lo = (sw.start as f32 - 1.0).clamp(0.0,last);
         let hi = (sw.start as f32 + 1.0).min(last);
         sw.raw = (sw.raw + step).clamp(lo - 0.5, hi + 0.5);
         // past the first or last page it gives a little, like a rubber band
@@ -585,7 +637,7 @@ impl Launchpad {
             let a = &self.apps[ai];
             if a.icon.is_none(){want_icon(&a.spec);}
             match &a.icon {
-                Some(img) => ui.image(img, ix, iy, icon, icon),
+                Some(img) => ui.app_image(img, ix, iy, icon, icon),
                 None => ui.fill(ix + icon * 0.08, iy + icon * 0.08, icon * 0.84, icon * 0.84, icon * 0.22, white(0x1F)),
             }
             if live && ui.pressed == Some(id) {

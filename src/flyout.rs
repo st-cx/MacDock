@@ -226,39 +226,104 @@ pub enum Cmd {
     Settings,
 }
 
-thread_local! {
-    /// Images already scaled to a size, keyed by the source's address, a sample of its pixels and the size:
-    /// a full-screen Launchpad draws 35 icons a frame and scaling them each time was most of a frame.
-    static SCALED: std::cell::RefCell<std::collections::HashMap<(usize, u64, u32, u32), std::rc::Rc<Pixmap>>> = Default::default();
+// Shell icon buffers are quickly recycled. A 96x96 image sampled at
+// 32 uniform offsets may only sample its transparent leftmost column.
+// Hold a weak identity for immutable catalog icons. For borrowed, mutable
+// images compare all source bytes before reusing a rendered surface.
+enum ScaleSource {
+    App(std::sync::Weak<Pixmap>),
+    Pixels(Box<[u8]>),
 }
 
-fn scaled(img: &Pixmap, dw: u32, dh: u32) -> Option<std::rc::Rc<Pixmap>> {
-    let d = img.data();
-    // the address alone could be reused by another image after this one is dropped
-    let mut sample = (img.width() as u64) << 32 | img.height() as u64;
-    let step = (d.len() / 4 / 32).max(1) * 4;
-    for i in (0..d.len().saturating_sub(3)).step_by(step) {
-        sample = sample.rotate_left(7) ^ u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as u64;
+struct ScaleEntry {
+    source: ScaleSource,
+    scaled: std::rc::Rc<Pixmap>,
+}
+
+impl ScaleEntry {
+    fn bytes(&self) -> usize {
+        self.scaled.data().len() + match &self.source {
+            ScaleSource::App(_) => 0,
+            ScaleSource::Pixels(bytes) => bytes.len(),
+        }
     }
-    let key = (d.as_ptr() as usize, sample, dw, dh);
-    if let Some(p) = SCALED.with(|m| m.borrow().get(&key).cloned()) {
-        return Some(p);
+    fn matches(&self, img: &Pixmap, app: Option<&std::sync::Arc<Pixmap>>) -> bool {
+        match &self.source {
+            ScaleSource::App(weak) => app.is_some_and(|arc| weak.as_ptr() == std::sync::Arc::as_ptr(arc)),
+            ScaleSource::Pixels(bytes) => &**bytes == img.data(),
+        }
     }
+}
+
+type ScaleKey = (usize, u32, u32, u32, u32);
+thread_local! {
+    static SCALED: std::cell::RefCell<std::collections::HashMap<ScaleKey,ScaleEntry>> = Default::default();
+}
+
+fn scaled(img: &Pixmap, app: Option<&std::sync::Arc<Pixmap>>, dw: u32, dh: u32) -> Option<std::rc::Rc<Pixmap>> {
+    let key = (img.data().as_ptr() as usize, img.width(), img.height(), dw, dh);
+    let hit = SCALED.with(|m| {
+        m.borrow().get(&key).filter(|entry|entry.matches(img,app)).map(|entry|entry.scaled.clone())
+    });
+    if hit.is_some() {return hit;}
     let mut small = Pixmap::new(dw, dh)?;
     let tf = Transform::from_scale(dw as f32 / img.width() as f32, dh as f32 / img.height() as f32);
     let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
     small.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
     let small = std::rc::Rc::new(small);
-    SCALED.with(|m| {
-        let mut m = m.borrow_mut();
-        let bytes=small.data().len();
-        if bytes>512*1024 {return;}
-        if m.len()>=200 || bytes+m.values().map(|p|p.data().len()).sum::<usize>()>3*1024*1024 {
-            m.clear();
-        }
-        m.insert(key, small.clone());
-    });
+    let bytes = small.data().len() + if app.is_some() {0} else {img.data().len()};
+    if bytes <= 512*1024 {
+        let source = match app {
+            Some(shared) => ScaleSource::App(std::sync::Arc::downgrade(shared)),
+            None => ScaleSource::Pixels(img.data().into()),
+        };
+        SCALED.with(|m| {
+            let mut m = m.borrow_mut();
+            m.remove(&key);
+            if m.len()>=200 || bytes + m.values().map(ScaleEntry::bytes).sum::<usize>()>3*1024*1024 {
+                // A dead weak identity can never become valid again.
+                m.retain(|_,v|matches!(&v.source,ScaleSource::App(weak) if weak.strong_count()!=0));
+                if m.len()>=200 || bytes+m.values().map(ScaleEntry::bytes).sum::<usize>()>3*1024*1024 {
+                    m.clear();
+                }
+            }
+            m.insert(key, ScaleEntry{source,scaled:small.clone()});
+        });
+    }
     Some(small)
+}
+
+#[test]
+fn identical_transparent_borders_never_share_stale_art() {
+    let mut img = Pixmap::new(96,96).unwrap();
+    let stamp = |pm:&mut Pixmap, bgra:[u8;4]| {
+        for y in 12..84 {
+            for x in 12..84 {
+                let at=(y*96+x)*4;
+                pm.data_mut()[at..at+4].copy_from_slice(&bgra);
+            }
+        }
+    };
+    stamp(&mut img,[240,0,0,255]);
+    let a=scaled(&img,None,40,40).unwrap();
+    assert!(std::rc::Rc::ptr_eq(&a,&scaled(&img,None,40,40).unwrap()));
+    stamp(&mut img,[0,0,240,255]);
+    let b=scaled(&img,None,40,40).unwrap();
+    assert_ne!(a.data(),b.data());
+    let at=(20*40+20)*4;
+    assert_eq!(&b.data()[at..at+4],&[0,0,240,255]);
+}
+
+#[test]
+fn catalog_scaling_cache_does_not_keep_apps_alive() {
+    let icon=std::sync::Arc::new(Pixmap::new(96,96).unwrap());
+    let weak=std::sync::Arc::downgrade(&icon);
+    let a=scaled(&icon,Some(&icon),39,39).unwrap();
+    let b=scaled(&icon,Some(&icon),39,39).unwrap();
+    assert!(std::rc::Rc::ptr_eq(&a,&b));
+    assert_eq!(std::sync::Arc::strong_count(&icon),1);
+    drop(icon);
+    assert!(weak.upgrade().is_none());
 }
 
 /// Drawing context, in DIPs relative to the panel's content box.
@@ -287,6 +352,14 @@ pub struct Spot {
 }
 
 impl Ui<'_> {
+    /// Use the same type and colour pipeline for non-layered native controls.
+    pub(crate) fn canvas(pm:&mut Pixmap,s:f32,draw:impl FnOnce(&mut Ui)) {
+        let w=pm.width() as f32/s;
+        let mut spots=Vec::new();
+        let mut ui=Ui{pm,s,ox:0.,oy:0.,mouse:None,pressed:None,spots:&mut spots,w,fs:s,still:true};
+        draw(&mut ui);
+    }
+
     // One pointer in content coordinates lights adjacent surfaces, including across gaps.
     pub fn light(&mut self, rect:(f32,f32,f32,f32), r:f32, center:(f32,f32),
                  radius:f32, color:(u8,u8,u8,u8), rim:u8) {
@@ -466,7 +539,7 @@ impl Ui<'_> {
     }
 
     fn font(&self, size: f32, weight: i32, icons: bool) -> Font {
-        Font { face: if icons { gfx::ICONS } else { gfx::ui_face() }, px: (size * self.fs).round() as i32, weight }
+        Font { face: if icons { gfx::icon_face() } else { gfx::ui_face() }, px: (size * self.fs).round() as i32, weight }
     }
 
     pub fn text_w(&self, s: &str, size: f32, weight: i32) -> f32 {
@@ -567,9 +640,17 @@ impl Ui<'_> {
 
     /// An image (premultiplied BGRA) scaled into the box.
     pub fn image(&mut self, img: &Pixmap, x: f32, y: f32, w: f32, h: f32) {
+        self.image_inner(img,None,x,y,w,h);
+    }
+
+    pub fn app_image(&mut self, img: &std::sync::Arc<Pixmap>, x: f32, y: f32, w: f32, h: f32) {
+        self.image_inner(img,Some(img),x,y,w,h);
+    }
+
+    fn image_inner(&mut self,img:&Pixmap,app:Option<&std::sync::Arc<Pixmap>>,x:f32,y:f32,w:f32,h:f32) {
         let (dw, dh) = ((w * self.s).round() as u32, (h * self.s).round() as u32);
         if self.still && dw > 0 && dh > 0 && dw <= 512 && dh <= 512 {
-            if let Some(small) = scaled(img, dw, dh) {
+            if let Some(small) = scaled(img, app, dw, dh) {
                 let px = ((self.ox + x) * self.s).round() as i32;
                 let py = ((self.oy + y) * self.s).round() as i32;
                 self.pm.draw_pixmap(px, py, (*small).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
@@ -682,6 +763,7 @@ impl Ui<'_> {
 pub trait Content {
     /// A fixed-height panel can skip the full scratch surface and measure pass.
     fn fixed_height(&self)->Option<f32>{None}
+    fn frost_radius(&self) -> Option<f32> { None }
     fn panel_fill(&self)->(u8,u8,u8,u8){PANEL_FILL}
     fn sync_settings(&mut self,_:&crate::config::Config){}
     /// Window width in DIPs, the 13 px shadow margin on both sides included (as Flyout.cs).
@@ -941,6 +1023,25 @@ pub struct Flyout {
     overflow: f32,
 }
 
+/// A settings window must remain reachable even on a portrait display
+/// whose logical width is narrower than the normal two-column layout.
+fn settings_scale(dpi:f32, width:f32, screen:i32)->f32 {
+    dpi.min(screen.max(1) as f32 / (width+16.).max(1.)).max(0.25)
+}
+
+fn full_panel_scale(dpi:f32, w:f32, h:f32, sw:i32,sh:i32) -> f32 {
+    (dpi*1.6).min(sw as f32*0.94/w.max(1.)).min(sh as f32*0.94/h.max(1.)).max(0.25)
+}
+
+#[test]
+fn settings_controls_stay_inside_small_and_rotated_displays() {
+    for (sw,sh,dpi) in [(768,1366,1.75),(1920,1080,1.5),(1080,1920,2.5),(3840,2160,2.),(1280,720,2.)] {
+        let s=settings_scale(dpi,768.,sw);
+        assert!((768.+16.)*s<=sw as f32+0.1 && s<=dpi);
+        let sf=full_panel_scale(dpi,742.,670.,sw,sh);
+        assert!(sf*742.<=sw as f32 && sf*670.<=sh as f32);
+    }
+}
 impl Flyout {
     pub fn active_origin(&self)->Option<(HWND,u32)> {
         self.origin.filter(|_|unsafe{GetForegroundWindow()==self.hwnd})
@@ -1160,7 +1261,9 @@ impl Flyout {
             }
             FlyEv::Key(vk) => cmd = self.content.key(vk),
             FlyEv::Deactivated => {
-                if !self.stay_open && self.tray_menu.is_none() {
+                // A native file picker runs a nested message loop. Its stale
+                // deactivation arrives here after focus has already returned.
+                if !self.stay_open && self.tray_menu.is_none() && unsafe {GetForegroundWindow()}!=self.hwnd {
                     cmd = Cmd::Close;
                 }
             }
@@ -1223,7 +1326,7 @@ impl Flyout {
     /// second on a 60 Hz screen and is under half the frames at 144 Hz.
     fn pointer_light(&self)->bool {
         use crate::menubar::Extra;
-        matches!(self.kind,Extra::ControlCenter|Extra::Battery|Extra::Wifi|Extra::Calendar|Extra::Ai|Extra::Tray)
+        matches!(self.kind,Extra::ControlCenter|Extra::Sound|Extra::Battery|Extra::Wifi|Extra::Calendar|Extra::Ai|Extra::Tray)
     }
 
     fn keep_ticking(&mut self) {
@@ -1403,7 +1506,9 @@ impl Flyout {
         }
         let w = self.content.width() - 2.0 * MARGIN; // the width includes the shadow margin, as in Flyout.cs
         let (padx, pady) = self.content.padding();
-        let s = self.dpi;
+        let s = if self.window {
+            settings_scale(self.dpi, self.content.width(), self.screen_w_px)
+        } else { self.dpi };
         // measure pass: draw into a scratch pixmap sized for the tallest panel, keep the height
         let cw = w - 2.0 * padx;
         let max_h = 1000.0; // the tallest a panel measures; a shorter screen cuts it further below
@@ -1413,10 +1518,12 @@ impl Flyout {
         self.opening_layer=None;
         use crate::menubar::Extra;
         let control=!self.kind.centred();
+        let frost=self.content.frost_radius();
+        let use_glass=control || frost.is_some();
         // Start at the visible height. A longer device list or session history
         // falls back to the original bound, with fresh hit regions.
         let hint=match self.kind {
-            Extra::Calendar=>420.,Extra::ControlCenter=>490.,Extra::Ai=>624.,_=>max_h+2.*MARGIN,
+            Extra::Calendar=>420.,Extra::ControlCenter|Extra::Sound=>490.,Extra::Ai=>624.,_=>max_h+2.*MARGIN,
         };
         let mut rows=self.surface.as_ref().filter(|_|control).map_or((hint*s).ceil() as u32,|sf|sf.h).min(ph_max);
         let (foreground,ch,mut spots)=if let Some(h)=self.content.fixed_height(){
@@ -1454,8 +1561,8 @@ impl Flyout {
         let (x, y) = self.moved.unwrap_or((x, y));
         // Capture once before showing the panel. Reuse this strip on subpages
         // so resizing never feeds a copy of the visible panel into its own lens.
-        if control && self.under.is_none() && self.surface.is_none() {
-            let max_px = ((room.max(160.).min(if matches!(self.kind,Extra::Ai|Extra::Wifi|Extra::Notifications) {1000.} else {680.})+2.*MARGIN)*s).ceil() as u32;
+        if use_glass && self.under.is_none() && self.surface.is_none() {
+            let max_px = ((room.max(160.).min(if frost.is_some() || matches!(self.kind,Extra::Ai|Extra::Wifi|Extra::Notifications) {1000.} else {680.})+2.*MARGIN)*s).ceil() as u32;
             let seed_h=match self.kind {
                 Extra::Calendar=>total_h,
                 Extra::Tray=>total_h.max(max_px.min((340.*s).ceil() as u32)),
@@ -1465,13 +1572,13 @@ impl Flyout {
             // must pass through exactly one blur of the same size.
             self.under=Self::raw_under(x,y,pw,seed_h);
         }
-        if control && (self.glass.is_none() || self.glass_h != panel_h) {
+        if use_glass && (self.glass.as_ref().is_none_or(|p|p.width()!=pw || p.height()!=total_h) || self.glass_h != panel_h) {
             self.glass=None;
             self.glass=self.under.as_ref().and_then(|bg|{
                 let mut pm=Pixmap::new(pw,total_h)?;
                 pm.fill(Color::from_rgba8(48,48,52,255));
                 gfx::blit_over(&mut pm.as_mut(),bg,0,0);
-                gfx::blur(&mut pm,17.*s);
+                gfx::blur(&mut pm,frost.unwrap_or(17.)*s);
                 Self::glass_body(&pm,pw,total_h,w,panel_h,s)
             });
             if self.kind==Extra::Calendar && !crate::backdrop::PANEL_LIVE.load(std::sync::atomic::Ordering::Relaxed) && self.glass.is_some() {self.under=None;}
@@ -1498,7 +1605,7 @@ impl Flyout {
             }
         }
         let Some(mut pm)=Pixmap::new(pw,total_h) else {return};
-        if let Some(lens) = self.glass.as_ref().filter(|_|control) {
+        if let Some(lens) = self.glass.as_ref().filter(|lens|use_glass && lens.data().len()==pm.data().len()) {
             pm.data_mut().copy_from_slice(lens.data());
         } else {
             // shadow + panel
@@ -1523,7 +1630,7 @@ impl Flyout {
             }
         }
         if self.full {
-            return self.render_full(w, panel_h, padx, pady);
+            return self.render_full(w, ch + 2.0 * pady, padx, pady);
         }
         let oy = oy - self.scroll;
         let foreground=foreground.filter(|_|self.overflow==0.);
@@ -1583,9 +1690,7 @@ impl Flyout {
         let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let Some(mut pm) = Pixmap::new(sw as u32, sh as u32) else { return };
         pm.fill(Color::from_rgba8(0x1C, 0x1C, 0x1E, 0xFF));
-        let s0 = self.dpi;
-        let z = ((sh as f32 * 0.9) / (panel_h * s0)).min((sw as f32 * 0.9) / (w * s0)).clamp(1.0, 1.6);
-        let s = s0 * z;
+        let s = full_panel_scale(self.dpi,w,panel_h,sw,sh);
         let ox = (sw as f32 / s - w) / 2.0 + padx;
         let oy = (sh as f32 / s - panel_h) / 2.0 + pady;
         let mut spots = Vec::new();
@@ -1621,16 +1726,20 @@ pub fn snapshot_stage(content: &mut dyn Content, w: f32, h: f32, s: f32) -> (u32
     (pw, ph, pm.data().to_vec())
 }
 
-/// Test aid: a glass window the way `render_glass` paints it, over what is on screen in the middle right now.
+/// Test aid: render against a deterministic synthetic background. Never sample the user desktop.
 #[cfg(test)]
 pub fn snapshot_glass(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
     let w = content.width() - 2.0 * MARGIN;
     let (padx, pady) = content.padding();
     let panel_h = content.glass().unwrap() + 2.0 * pady;
     let (pw, ph) = (((w + 2.0 * MARGIN) * s).ceil() as u32, ((panel_h + 2.0 * MARGIN) * s).ceil() as u32);
-    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let (x, y) = ((sw - pw as i32) / 2, (sh - ph as i32) / 2);
-    let mut pm = Flyout::build_glass(x, y, pw, ph, w, panel_h, s).unwrap();
+    let mut bg=Pixmap::new(pw,ph).unwrap();
+    for (i,p) in bg.data_mut().chunks_exact_mut(4).enumerate(){
+        let u=i as u32%pw;
+        let v=i as u32/pw;
+        p.copy_from_slice(&[(92+114*u/pw) as u8,(78+75*v/ph) as u8,(78+55*u/pw) as u8,255]);
+    }
+    let mut pm = Flyout::glass_body(&bg,pw,ph,w,panel_h,s).unwrap();
     let mut spots = Vec::new();
     let mut ui = Ui { pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
     content.draw(&mut ui);

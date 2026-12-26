@@ -147,6 +147,10 @@ fn read_media(st:&Mutex<State>){
 }
 
 impl ControlCenter {
+    pub fn sound() -> ControlCenter {
+        Self { page:Page::Sound, ..Self::new() }
+    }
+
     pub fn new() -> ControlCenter {
         // only cheap reads here: the panel opens at once and the worker fills in the rest
         let st = State { wifi_on: None, wifi_sub: LAST_WIFI.lock().unwrap().clone(), bt: None, ..Default::default() };
@@ -316,6 +320,11 @@ impl Content for ControlCenter {
     }
     fn opened(&mut self, hwnd: isize) {
         self.hwnd = hwnd;
+        if self.page == Page::Sound {
+            self.open_page(Page::Sound);
+            self.sample_level(true);
+            return;
+        }
         self.refresh();
         self.work(|st| {
             let on = fly_wifi::is_on();
@@ -353,12 +362,13 @@ impl Content for ControlCenter {
                 let devs = sysctl::bt_paired();
                 st.lock().unwrap().bt_devs = Some(devs);
             }),
+            Page::Sound => self.sample_level(true),
             _ => self.refresh(),
         }
     }
     fn escape(&mut self)->Cmd {
         if self.page==Page::Main {return Cmd::Close;}
-        self.page=Page::Main;
+        self.click(ID_BACK,0.);
         self.hover(None);
         Cmd::None
     }
@@ -473,7 +483,12 @@ impl Content for ControlCenter {
             ID_STAGE => return Cmd::Stage,
             ID_MIXER => return Cmd::Launch("ms-settings:apps-volume".into()),
             ID_NOTIFICATIONS => return Cmd::Launch("ms-settings:notifications".into()),
-            ID_BACK => self.page = Page::Main,
+            ID_BACK => {
+                if self.page==Page::Sound && !self.st.lock().unwrap().bt_looked {
+                    self.page=Page::Main;
+                    self.opened(self.hwnd);
+                } else { self.page = Page::Main; }
+            }
             ID_FOOTER => {
                 return Cmd::Launch(
                     match self.page {

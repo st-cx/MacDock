@@ -142,6 +142,63 @@ pub fn preserve_positions(cfg: &mut WidgetCfg) {
     });
 }
 
+thread_local! {
+    static FROST: std::cell::Cell<u8> = const {std::cell::Cell::new(65)};
+}
+
+pub fn set_frost(value:f64) {
+    let next=value.round().clamp(0.,100.) as u8;
+    if FROST.replace(next) == next {return;}
+    each(|w| {
+        if w.cfg.glass!="frosted" {return;}
+        w.stop_light();
+        w.glass=None;
+        w.shown.clear();
+        if !w.paused && !w.dragging {w.render();}
+    });
+}
+
+pub fn frost_radius() -> f32 {
+    7. + FROST.get() as f32 * 0.29
+}
+
+// Higher opacity keeps the unblurred desktop beneath the layered window
+// from showing through the blurred image, especially on dark wallpapers.
+fn glass_opacity(luma:u32, frost:Option<u8>)->u32 {
+    if let Some(strength)=frost {
+        let floor=158+strength.min(100) as u32*70/100;
+        floor+(luma.saturating_sub(46)*2).min(249-floor)
+    } else {
+        112+(luma.saturating_sub(46)*2).min(92)
+    }
+}
+
+#[test]
+fn frosted_strength_reduces_texture_without_blackening_the_card(){
+    let before=FROST.get();
+    let mut energy=Vec::new();
+    let mut prev=0;
+    for value in [0, 65, 100] {
+        FROST.set(value);
+        let opacity=glass_opacity(45,Some(value));
+        assert!(opacity>prev && opacity>glass_opacity(45,None));
+        prev=opacity;
+        let mut tile=Pixmap::new(360,144).unwrap();
+        for (i,p) in tile.data_mut().chunks_exact_mut(4).enumerate(){
+            let v=if (i%360)/24%2==0 {42} else {221};
+            p.copy_from_slice(&[v,v,v,255]);
+        }
+        gfx::blur(&mut tile, frost_radius());
+        let scan=&tile.data()[4*(72*360+60)..4*(72*360+300)];
+        let low=scan.chunks_exact(4).map(|p|p[0]).min().unwrap();
+        let high=scan.chunks_exact(4).map(|p|p[0]).max().unwrap();
+        energy.push(high-low);
+        assert!((116..=139).contains(&(scan.chunks_exact(4).map(|p|p[0] as i32).sum::<i32>()/240)));
+    }
+    FROST.set(before);
+    assert!(energy[1]<energy[0] && energy[2]<energy[1],"{energy:?}");
+}
+
 pub fn reload() {
     if !STARTED.with(|s| s.get()) { return; }
     let cfg = WidgetCfg::load();
@@ -419,13 +476,13 @@ impl Light {
             for j in (cy-radius).max(y).floor().max(0.) as usize..((cy+radius).min(y+h).ceil() as usize).min(rows) {
                 let py=j as f32+0.5;
                 let dy=py-cy;
-                let qy=py-py.clamp(y+r,y+h-r);
+                let qy=py-py.clamp(y+r,(y+h-r).max(y+r));
                 for i in start..end {
                     let px=i as f32+0.5;
                     let dx=px-cx;
                     let fall=1.-(dx*dx+dy*dy)*inv;
                     if fall<=0. {continue;}
-                    let qx=px-px.clamp(x+r,x+w-r);
+                    let qx=px-px.clamp(x+r,(x+w-r).max(x+r));
                     let len=(qx*qx+qy*qy).sqrt();
                     if len>r {continue;}
                     let offset=(j*stride+i)*4;
@@ -1064,9 +1121,15 @@ impl Widgets {
         // Tint the transmitted light before refraction. Applying the veil
         // after the lens also darkens the specular reflection.
         let frost = style == "frosted";
-        gfx::blur(&mut under, match style { "clear"=>4., "frosted"=>8., _=>17. } * u);
+        let frost_level=frost.then(||FROST.get());
+        gfx::blur(&mut under, match style { "clear"=>4., "frosted"=>frost_radius(), _=>17. } * u);
         if frost || style == "clear" {
             for p in under.data_mut().chunks_exact_mut(4) {
+                // Re-normalize transparent samples at the blur boundary.
+                if frost && p[3]!=255 {
+                    let a=p[3].max(1) as u32;
+                    for ch in &mut p[..3] { *ch=(*ch as u32*255/a).min(255) as u8; }
+                }
                 let rgb = transmitted([p[0],p[1],p[2]],frost);
                 p.copy_from_slice(&[rgb[0],rgb[1],rgb[2],255]);
             }
@@ -1106,8 +1169,8 @@ impl Widgets {
                         let b=if a<span {a} else {gw-1-(a-span)};
                         let px=gx as f32+b as f32+0.5;
                         let py=gy as f32+j as f32+0.5;
-                        let dx=px-px.clamp(x+r,x+w-r);
-                        let dy=py-py.clamp(y+r,y+h-r);
+                        let dx=px-px.clamp(x+r,(x+w-r).max(x+r));
+                        let dy=py-py.clamp(y+r,(y+h-r).max(y+r));
                         let len=(dx*dx+dy*dy).sqrt();
                         let depth=r-len;
                         if depth<0. || depth>band || len<=0. {continue;}
@@ -1146,7 +1209,7 @@ impl Widgets {
                 }
                 for p in g.data_mut().chunks_exact_mut(4) {
                     let l=(p[0] as u32+6*p[1] as u32+3*p[2] as u32)/10;
-                    let opacity=(if frost {162} else {112}) + (l.saturating_sub(46)*2).min(if frost {74} else {92});
+                    let opacity=glass_opacity(l,frost_level);
                     for v in p { *v=((*v as u32*opacity+127)/255) as u8; }
                 }
             }
@@ -1301,7 +1364,7 @@ impl Widgets {
     }
 
     fn glyph(&self, pm: &mut Pixmap, g: char, dip: f32, c: Rgb, a: u8, cx: f32, cy: f32) {
-        let f = Font { face: gfx::ICONS, px: (dip * self.u()).round() as i32, weight: 400 };
+        let f = Font { face: gfx::icon_face(), px: (dip * self.u()).round() as i32, weight: 400 };
         let Some(t) = gfx::text_ex(&g.to_string(), f, c) else { return };
         let p = PixmapPaint { opacity: a as f32 / 255.0, ..Default::default() };
         let (x, y) = (cx - t.width() as f32 / 2.0, cy - t.height() as f32 / 2.0);
@@ -2555,8 +2618,8 @@ impl Widgets {
             "system" => crate::shell::launch("taskmgr.exe"),
             "storage" => crate::shell::launch("shell:MyComputerFolder"),
             "traffic" => crate::shell::launch("ms-settings:network-status"),
-            "notes" => widget_data::edit_file(&widget_data::notes_path(), ""),
-            "tasks" => widget_data::edit_file(&widget_data::tasks_path(), widget_data::tasks_header()),
+            "notes" => crate::note_editor::open(crate::note_editor::Kind::Notes),
+            "tasks" => crate::note_editor::open(crate::note_editor::Kind::Tasks),
             "weather" if !tile.text.trim().is_empty() => crate::shell::launch("bingweather:"),
             "weather" | "countdown" => crate::push(crate::Ev::Settings(crate::fly_settings::Change::EditWidgets(self.index))),
             _ => {}

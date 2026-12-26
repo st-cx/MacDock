@@ -127,6 +127,10 @@ impl Content for BatteryFly {
         }
     }
 
+    fn click(&mut self, id:u32, _fx:f32)->crate::flyout::Cmd{
+        if id==31 {crate::flyout::Cmd::Launch("ms-settings:bluetooth".into())} else {crate::flyout::Cmd::None}
+    }
+
     fn draw(&mut self, ui: &mut Ui) -> f32 {
         let w = ui.w;
         let s = self.sample;
@@ -135,7 +139,7 @@ impl Content for BatteryFly {
         // header + status chip
         let (status, tint) = match r {
             None => ("", GREY),
-            Some(r) if !r.present => ("No battery", (255, 255, 255)),
+            Some(r) if !r.present => ("Desktop power", (255, 255, 255)),
             Some(r) if r.charging => ("Charging", GREEN),
             Some(r) if r.on_ac => ("Plugged in", GREEN),
             Some(r) if r.percent <= 20 => ("Low", AMBER),
@@ -151,6 +155,7 @@ impl Content for BatteryFly {
         }
         let mut y = 20.0 + 10.0;
 
+        if r.is_none_or(|r|r.present) {
         // hero: glyph, big percentage, time line
         let big_h = ui.line_h(34.0, 600);
         let time_h = ui.line_h(12.0, 400);
@@ -167,7 +172,32 @@ impl Content for BatteryFly {
             ui.text(tx, y + big_h - 3.0, &time_line(s), 12.0, 400, white(0x99), 0.0);
         }
         y += hero_h + 14.0;
+        }
 
+        ui.divider(y);
+        y+=15.;
+        let devices=crate::wireless::devices().0;
+        ui.text_mid(2.,y,crate::i18n::t("Wireless devices"),12.5,600,white(229),w*0.54);
+        let link=crate::i18n::t("Bluetooth Settings…");
+        let tw=ui.text_w(link,11.5,500);
+        ui.row(31,w-tw-14.,y-12.,tw+14.,24.);
+        ui.text_mid(w-tw-7.,y,link,11.5,500,(147,205,255,255),tw+4.);
+        y+=19.;
+        if devices.is_empty() {
+            ui.text_mid(2.,y+8.,crate::i18n::t("No battery readings"),11.5,400,white(154),w);
+            y+=24.;
+        }
+        for d in devices {
+            let status=d.status();
+            let tw=ui.text_w(&status,11.5,500);
+            ui.glyph(12.,y+13.,d.kind.glyph(),15.,white(222));
+            ui.text_mid(29.,y+13.,&d.name,12.,500,white(228),(w-42.-tw).max(1.));
+            let colour=if !d.known || d.asleep {white(154)} else if d.level<=20 {(255,174,88,255)} else {(113,236,167,255)};
+            ui.text_mid(w-tw-3.,y+13.,&status,11.5,500,colour,tw+3.);
+            y+=27.;
+        }
+        y+=6.;
+        if r.is_some_and(|r|!r.present) {return y;}
         // power flow tiles
         let tile_w = (w - 12.0) / 3.0;
         let (lab_h, val_h, sub_h) = (ui.line_h(11.0, 500), ui.line_h(19.0, 600), ui.line_h(10.5, 400));

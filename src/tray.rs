@@ -17,6 +17,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[derive(Clone)]
 pub struct Icon {
     pub hwnd: u32,
     pub uid: u32,
@@ -64,6 +65,41 @@ struct Host {
 
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+    static INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECENT: RefCell<Vec<Shortcut>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Shortcuts only. A permanent replacement Shell_TrayWnd breaks some WinUI
+/// applications. Remember the last visible icons while Explorer owns the tray.
+#[derive(Clone)]
+pub struct Shortcut {
+    pub window: HWND,
+    pub pid: u32,
+    pub image: std::rc::Rc<Pixmap>,
+    pub icon: Option<std::rc::Rc<Icon>>,
+}
+impl Shortcut {
+    pub fn valid(&self) -> bool {
+        self.pid!=0 && crate::shell::window_pid(self.window)==self.pid
+    }
+    pub fn invoke(&self, right: bool) {
+        if !self.valid() {return;}
+        if let Some(ic)=&self.icon {crate::fly_tray::invoke_icon(ic,right);}
+        else if !right {crate::shell::activate(self.window);}
+    }
+}
+
+pub fn inline(on:bool){
+    INLINE.set(on);
+    if !on { RECENT.with(|r| r.borrow_mut().clear()); }
+}
+
+pub fn shortcuts()->Vec<Shortcut> {
+    RECENT.with(|r| {
+        let mut icons=r.borrow_mut();
+        icons.retain(Shortcut::valid);
+        icons.clone()
+    })
 }
 
 const TIMER_TOP: usize = 1;
@@ -146,6 +182,15 @@ pub fn start(notify: isize) -> bool {
 pub fn stop() {
     let host = HOST.with(|h| h.borrow_mut().take());
     if let Some(h) = host {
+        if INLINE.get() {
+            let cached=h.icons.into_iter().filter(|i|i.active() && i.callback!=0).filter_map(|mut ic|{
+                let window=HWND(ic.hwnd as usize as *mut _);
+                let pid=crate::shell::window_pid(window);
+                let image=std::rc::Rc::new(ic.image.take()?);
+                Some(Shortcut{window,pid,image,icon:Some(std::rc::Rc::new(ic))})
+            }).filter(Shortcut::valid).take(4).collect();
+            RECENT.with(|r| *r.borrow_mut()=cached);
+        }
         unsafe {
             let _ = DestroyWindow(h.hwnd);
         }
@@ -300,7 +345,9 @@ fn on_identify(host: &Host, b: &[u8]) -> isize {
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => {
+            if lp.0 == 0 {return LRESULT(0);}
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
+            if cds.cbData > 1024*1024 {return LRESULT(0);}
             let bytes = if cds.lpData.is_null() { &[][..] } else { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
             let r = HOST.with(|host| {
                 let Ok(mut g) = host.try_borrow_mut() else { return None };
