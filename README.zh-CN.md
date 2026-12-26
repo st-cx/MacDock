@@ -1,12 +1,12 @@
-[English](README.md) · 简体中文 · [Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Windows-x64.zip) · [发布说明](docs/release-v50.0.2.md)
+[English](README.md) · 简体中文 · [Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Windows-x64.zip) · [发布说明](docs/release-v50.1.0.md)
 
-# MacDock for Windows · v50.0.2
+# MacDock for Windows · v50.1.0
 
 让程序坞在桌面上随时可用，在电影、演示和游戏全屏时让出空间。使用 Rust、Win32、tiny-skia 与 Direct3D 11，保留玻璃、图标放大、音乐控制、雨雪、小组件与多屏布局。
 
 ![窗口悬停时的 Dock、音乐控制和可隐藏的快捷按钮](docs/preview/dock.png)
 
-**[下载 Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Windows-x64.zip)**　[SHA-256 校验文件](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Windows-x64.zip.sha256)　[快速上手](docs/quick-start.zh-CN.txt)　[验证记录和已知限制](docs/QA.zh-CN.md)
+**[下载 Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Windows-x64.zip)**　[SHA-256 校验文件](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Windows-x64.zip.sha256)　[快速上手](docs/quick-start.zh-CN.txt)　[验证记录和已知限制](docs/QA.zh-CN.md)
 
 先退出旧版，完整解压 ZIP，保留 `fonts` 文件夹，再双击 `macdock.exe`。请使用普通用户权限。首次启动默认会隐藏 Windows 任务栏，想保留它可到「设置 → 菜单栏」关闭「隐藏 Windows 任务栏」。左上角菜单和程序坞空隙的右键菜单都能退出。
 
@@ -21,18 +21,32 @@
 | 只在全屏隐藏 | 默认已启用。将「非全屏时也自动隐藏」「全屏时移到屏幕边缘唤出程序坞」都保持关闭。最大化桌面窗口保留 Dock。 |
 | 精简两侧 | 「程序坞 → 显示右侧快捷按钮」独立控制右侧操作，左侧媒体控制保留。右键可选仅显示此屏的运行窗口。 |
 | 恢复熟悉的应用顺序 | 打开「应用与固定项 → 导入任务栏固定项…」，全选或逐个勾选，追加或确认替换。保持设置窗口打开即可撤销。只读取 Windows 固定项。 |
-| 看网络与电量 | 开启菜单栏实时网速、音量或后台应用图标。点击网络查看上下行、物理网卡累计流量和地址。电脑和可报告电量的蓝牙设备在同一个面板。 |
+| 看网络与电量 | 在「时钟与输入法」开启网速、音量或电量百分比。后台应用图标在「菜单栏」页设置。点击网络查看上下行、物理网卡累计流量和地址。电脑和可报告电量的蓝牙设备在同一个面板。 |
+| 让菜单栏按需出现 | 「菜单栏 → 自动隐藏菜单栏」。将鼠标停在主屏幕顶边，菜单栏会覆盖在窗口上方。离开后收起，菜单打开期间保持显示。独占全屏时停用。 |
+| 自定义时钟和输入法 | 「时钟与输入法」选择 12 或 24 小时制、秒数、日期或自定义格式。输入法名称和中英文状态可独立开启，Windows 未提供模式时只显示可确认的名称或语言。 |
+| 调整动画速度 | 「动效」分别设置最小化、恢复动画时长，范围 0.15–1.50 秒。没有单独设置过恢复时长时沿用原来的收起时长。「减弱动态效果」优先。 |
+| 换材质或加倒影 | 在「材质」选玻璃、磨砂或纯色，拖动背景不透明度。到「外观」打开图标倒影。 |
+| 隐藏回收站 | 右键回收站，选「从程序坞移除」。这只会隐藏图标。在「应用与固定项」可找回它，也能设置关闭窗口或退出应用前是否确认。 |
+| 查找便携应用 | 菜单栏后台应用列表底部有「Windows 通知区域」。MacDock 隐藏任务栏时会临时显示约 20 秒。系统未自动展开时，将鼠标移到屏幕底边，点任务栏右侧上箭头。 |
 | 让浅色小组件更清晰 | 「桌面 → 磨砂强度」可从 0 调至 100，编辑小组件窗口也会应用。便签和任务用内置编辑器，Ctrl+S 保存。 |
 
 | 外观与实时预览 | Windows 任务栏固定项 |
 |:--:|:--:|
 | ![外观设置](docs/preview/appearance.png) | ![勾选固定项](docs/preview/pins.png) |
 
+| 两个方向的动画时长 | 自定义时钟示例 |
+|:--:|:--:|
+| ![动效](docs/preview/motion.png) | ![时间格式预览](docs/preview/clock.png) |
+
+自定义时钟可用 `yyyy MM dd ddd HH hh mm ss tt`，其中 `ddd` 表示星期，`tt` 表示上午或下午。例如输入 `MM月dd日 ddd HH:mm:ss`，下方会显示预览。按 Enter 保存，Esc 取消。启动台、聚焦搜索和此输入框都会把当前光标位置提供给 Windows 输入法。
+
+收到新的闪烁请求、未读数增加或更新的系统通知时，程序坞可以再次弹跳。开启「通知角标」后，无具体数字的请求用红点表示。开启「动效 → 持续弹跳提醒，直到打开应用」可以延长提醒。应用没有上报新事件时，程序坞无法推断聊天软件里是否收到消息。
+
 ## 窗口切换与动画
 
 收回窗口时，只有靠近图标的区域逐渐变柔、变淡。渐变跟着图标移动，支持底部、左侧和右侧 Dock。点按还原或中途反向点击，清晰度随动画恢复。无需另外打开开关。
 
-[观看 7 秒对比](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Genie.mp4) · [放大图](docs/preview/genie.png)　示例窗口使用实际渲染代码，含正常速度与四分之一速回放。
+[观看 7 秒对比](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Genie.mp4) · [放大图](docs/preview/genie.png)　示例窗口使用实际渲染代码，含正常速度与四分之一速回放。
 
 ![带独立关闭按钮的窗口切换器](docs/preview/switcher.png)
 
@@ -56,9 +70,9 @@
 
 单击窗口外露出的空白壁纸收起当前组，再点一次恢复。请避开图标和小组件。把鼠标移到屏幕最左边缘中段，稍等片刻，滚轮浏览并单击缩略图切换。按住 Shift 点击另一组，或将缩略图向右拖出侧栏，可与当前组合并。右键点多窗口组的缩略图可拆出一个窗口。
 
-[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Guide-zh-CN.html)，在浏览器里打开后选择「练习台前调度」。可以直接在示例桌面上练习收起、恢复和分组，不影响正在使用的窗口。
+[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Guide-zh-CN.html)，在浏览器里打开后选择「练习台前调度」。可以直接在示例桌面上练习收起、恢复和分组，不影响正在使用的窗口。
 
-[![点击示意图下载交互练习，图中右侧的白点是窗口外可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.0.2/MacDock-V50.0.2-Guide-zh-CN.html)
+[![点击示意图下载交互练习，图中右侧的白点是窗口外可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.1.0/MacDock-V50.1.0-Guide-zh-CN.html)
 
 ![台前调度兼容模式与磨砂设置](docs/preview/stage.png)
 

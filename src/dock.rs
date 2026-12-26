@@ -34,6 +34,7 @@ use crate::{push, taskbar, tile, Ev};
 
 // Bottom plate at 38 DIP: 47 pitch, 61 high, 12 DIP end caps before
 // the transparent pixels of each icon. Leave space below for running dots.
+mod material;
 const PAD: f64 = 9.0;
 const RADIUS: f64 = 26.0;
 const PAD_X: f64 = 12.0;
@@ -497,6 +498,8 @@ struct Item {
     attention_started: Instant,
     /// the last flash of this app's request; a flash soon after its bounces ended is the same request
     attention_last: Option<Instant>,
+    attention_pending: bool,
+    last_badge: Option<(u32,i64)> ,
     dot: f64,
     /// how many running dots are drawn, eased towards the window count (1.0 ..= MAX_DOTS)
     dots: f64,
@@ -507,6 +510,21 @@ struct Item {
 }
 
 impl Item {
+    fn alert(&mut self,now:Instant,new_message:bool,reduce:bool)->bool{
+        if !new_message && (self.attention || self.attention_last.is_some_and(|t|
+            now.saturating_duration_since(t)<Duration::from_secs_f64(ATTENTION_CYCLE*5.))) {return false;}
+        self.attention_last=Some(now);
+        self.attention_pending=true;
+        self.attention_started=now;
+        self.attention = !reduce;
+        true
+    }
+    fn acknowledge(&mut self){
+        self.attention=false;
+        self.attention_pending=false;
+        self.attention_last=None;
+    }
+
     fn bounce_offset(&self, base: f64) -> f64 {
         if self.attention_bounce {
             let cur = self.bounce_t % ATTENTION_CYCLE;
@@ -521,7 +539,7 @@ impl Item {
             key, name, launch: None, aumid: None, profile_directory: None, exe: None, trash: false, stack: false, batteries: false, folder: false, wide: 1.0, sep_before: false, icon, sample:None, wins: Vec::new(), ring: Vec::new(),
             scale: 1.0, scale_velocity: 0., presence_velocity: 0., shift_velocity: 0., displaced: false, slot_x: 0., presence, leaving: false, x: 0.0, size: 0.0, bounce_t: 0.0,
             launching: false, launch_started: Instant::now(), wins_at_launch: 0,
-            attention: false, attention_bounce: false, attention_started: Instant::now(), attention_last: None,
+            attention: false, attention_bounce: false, attention_started: Instant::now(), attention_last: None, attention_pending:false, last_badge:None,
             dot: 0.0, dots: 1.0, dot_dark: false, badge: 0, badge_text: None,
         }
     }
@@ -1327,7 +1345,7 @@ impl Dock {
     pub fn new(hwnd: HWND, cfg: Config, display: Display) -> Dock {
         if display.primary { PRIMARY_HWND.set(hwnd.0 as isize); }
         let (screen_w, screen_h, dpi) = display.dimensions();
-        let backdrop=if cfg.live_glass {crate::backdrop::Backdrop::new(hwnd,display.primary)} else {None};
+        let backdrop=if material::capture(&cfg) {crate::backdrop::Backdrop::new(hwnd,display.primary)} else {None};
         let now = Instant::now();
         Dock {
             hwnd, cfg, display, profile:Profile::load(display),size_wheel:0, library_launch:None, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
@@ -1505,12 +1523,22 @@ impl Dock {
             }
             self.wake();
         }
-        if old.live_glass != self.cfg.live_glass {
+        if material::capture(old) != material::capture(&self.cfg) {
             // Drop both the worker and its window hooks when live glass is off.
-            self.backdrop=if self.cfg.live_glass {crate::backdrop::Backdrop::new(self.hwnd,self.main_dock())} else {None};
+            self.backdrop=if material::capture(&self.cfg) {crate::backdrop::Backdrop::new(self.hwnd,self.main_dock())} else {None};
             self.bd_due=(false,false);
             self.behind = None;
             self.backdrop_gen += 1;
+            self.drawn.clear();
+            self.wake();
+        }
+        if old.dock_material!=self.cfg.dock_material || old.dock_opacity!=self.cfg.dock_opacity || old.reflections!=self.cfg.reflections {
+            if old.dock_material!=self.cfg.dock_material || self.cfg.dock_opacity<=0. {
+                self.behind=None;
+                self.glass_layer=None;
+                self.wall_strip=None;
+                self.backdrop_gen+=1;
+            }
             self.drawn.clear();
             self.wake();
         }
@@ -1552,12 +1580,14 @@ impl Dock {
                     for it in &mut self.items {
                         it.badge = 0;
                         it.badge_text = None;
+                        it.last_badge=None;
+                        it.attention_pending=false;
                     }
                 }
             }
             self.update_badges();
         }
-        if old.show_recents != self.cfg.show_recents || old.downloads_stack != self.cfg.downloads_stack || old.dock_batteries != self.cfg.dock_batteries {
+        if old.show_trash != self.cfg.show_trash || old.show_recents != self.cfg.show_recents || old.downloads_stack != self.cfg.downloads_stack || old.dock_batteries != self.cfg.dock_batteries {
             self.refresh(false);
         }
         if old.dock_position != self.cfg.dock_position {
@@ -2121,15 +2151,6 @@ impl Dock {
             self.trash_icon = t.trash_icon.map(Rc::new);
             self.wake();
         }
-        let mut trash = old.remove("trash").unwrap_or_else(|| {
-            let mut t = Item::new("trash".into(), "Recycle Bin".into(), self.trash_icon.clone(), 1.0);
-            t.trash = true;
-            t.launch = Some(TRASH.into());
-            t
-        });
-        if tiles_new && self.trash_icon.is_some() {
-            trash.icon = self.trash_icon.clone();
-        }
         self.refreshes += 1;
         // wireless batteries: a tile before Downloads while a device is there to show
         crate::wireless::want(self.cfg.dock_batteries || self.cfg.menu_bar);
@@ -2170,13 +2191,24 @@ impl Dock {
         }
         // A single divider separates apps from Downloads, batteries and Trash.
         let tail = next.len();
-        next.push(trash);
+        if self.cfg.show_trash {
+            let mut trash = old.remove("trash").unwrap_or_else(|| {
+                let mut t = Item::new("trash".into(), "Recycle Bin".into(), self.trash_icon.clone(), 1.0);
+                t.trash = true;
+                t.launch = Some(TRASH.into());
+                t
+            });
+            if tiles_new && self.trash_icon.is_some() {
+                trash.icon = self.trash_icon.clone();
+            }
+            next.push(trash);
+        }
         for it in &mut next {
             it.sep_before = false;
         }
 
         let first_tail = next[..tail].iter().position(|i| i.batteries || i.stack).unwrap_or(tail);
-        next[first_tail].sep_before = first_tail>0;
+        if let Some(first)=next.get_mut(first_tail){first.sep_before=first_tail>0;}
 
         for it in &mut next {
             it.leaving = false;
@@ -2206,10 +2238,16 @@ impl Dock {
             if let Some(mut gone) = old.remove(key) {
                 gone.leaving = true;
                 gone.wins.clear();
-                let at = i.min(next.len() - 1);
+                let at=i.min(next.len().saturating_sub(usize::from(self.cfg.show_trash)));
                 next.insert(at, gone);
             }
         }
+        // A menu action can change the item count before the next frame.
+        // Do not transfer a hover, tooltip or drop to the neighbouring tile.
+        self.hovered=self.hovered.and_then(|i|{
+            let key=old_order.get(i)?;
+            next.iter().position(|it| !it.leaving && &it.key==key)
+        });
         self.items = next;
         if self.icons.len() > self.items.len() + 16 {
             self.icons.retain(|key, _| self.items.iter().any(|it| &it.key == key));
@@ -2320,30 +2358,45 @@ impl Dock {
         let Some(seen) = self.seen.as_mut() else { return };
         let fg = unsafe { GetForegroundWindow() };
         let mut changed = false;
+        let mut notify=false;
+        let root=unsafe{GetAncestor(fg,GA_ROOTOWNER)};
         for it in &mut self.items {
             if it.trash || it.stack || it.batteries {
                 continue;
             }
             let mut n = it.wins.iter().map(|w| badges::from_title(&w.title)).max().unwrap_or(0);
+            let front=it.wins.iter().any(|w|w.hwnd==fg || w.hwnd==root);
+            let mut latest=0;
             if let Some(a) = &it.aumid {
-                // the app is in front: whatever it showed has been seen
-                let front = it.wins.iter().any(|w| w.hwnd == fg);
+                // While in front, the app owns its own unread state.
                 let at = seen.at(a);
-                let mut fresh = self.toasts.iter().filter(|t| t.1 > at && eq_ic(&t.0, a)).count() as u32;
+                let mut fresh=0u32;
+                for toast in self.toasts.iter().filter(|t|t.1>at && eq_ic(&t.0,a)){
+                    latest=latest.max(toast.1);
+                    fresh+=1;
+                }
                 if front && fresh > 0 {
                     seen.mark(a);
                     fresh = 0;
                 }
                 n = n.max(fresh);
             }
+            // Do not replay existing notifications at startup. A newer
+            // timestamp counts even when a toast replaced an older one.
+            let rising=it.last_badge.replace((n,latest)).is_some_and(|(count,at)|
+                n>count || (at>0 && latest>at));
+            if front || it.wins.is_empty() {
+                if it.attention_pending{it.acknowledge();changed=true;}
+            } else if rising && !it.leaving {
+                notify|=it.alert(Instant::now(),true,self.cfg.reduce_motion);
+            }
             if n != it.badge {
                 it.badge = n;
                 changed = true;
             }
         }
-        if changed {
-            self.wake();
-        }
+        if notify {self.peek(ATTENTION_CYCLE*5.);}
+        if changed || notify {self.wake();}
     }
 
     // -------------------------------------------------------------- attention
@@ -2353,15 +2406,8 @@ impl Dock {
             return;
         }
         let Some(it) = self.items.iter_mut().find(|i| !i.leaving && i.wins.iter().any(|w| w.hwnd == h)) else { return };
-        // FlashWindowEx with a timer flashes the button about once a second until the app is opened: bounce a
-        // few times for that request, not again after every flash
-        let same = it.attention_last.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-        it.attention_last = Some(Instant::now());
-        if it.attention || same {
-            return;
-        }
-        it.attention = true;
-        it.attention_started = Instant::now();
+        // Periodic flash messages must not keep moving the debounce deadline.
+        if !it.alert(Instant::now(),false,self.cfg.reduce_motion){return;}
         self.peek(ATTENTION_CYCLE * 5.0);
         self.wake();
     }
@@ -2796,6 +2842,7 @@ impl Dock {
             CloseCurrent(HWND,u32),
             CloseTab(HWND, u32),
             HideStack,
+            HideTrash,
             FolderStack,
             ForgetRecent,
             ToggleRecents,
@@ -2838,6 +2885,8 @@ impl Dock {
                     add(Entry::item("Remove from Dock"), Some(Do::HideBatteries));
                 } else if it.trash {
                     add(Entry::item("Open"), Some(Do::OpenTrash));
+                    add(Entry::item("Remove from Dock"), Some(Do::HideTrash));
+                    add(Entry::Sep,None);
                     add(Entry::item("Empty Recycle Bin"), Some(Do::EmptyTrash));
                 } else if it.launch.as_deref() == Some(APPS_ITEM) {
                     add(Entry::item("Open"), Some(Do::Launch));
@@ -2915,6 +2964,11 @@ impl Dock {
             Do::Settings => return Some(Act::OpenSettings),
             Do::Launchpad => return Some(Act::OpenLaunchpad),
             Do::OpenTrash => shell::launch(TRASH),
+            Do::HideTrash=>{
+                self.cfg.show_trash=false;
+                self.persist();
+                self.refresh(false);
+            }
             Do::EmptyTrash => {
                 unsafe {
                     let _ = SHEmptyRecycleBinW(HWND::default(), PCWSTR::null(), 0);
@@ -2979,7 +3033,7 @@ impl Dock {
             Do::CloseCurrent(h,pid) => {
                 if let Some(w) = self.items[i].wins.iter().find(|w| w.hwnd==h && w.pid==pid) {
                     let question = shell::wide(&crate::i18n::fill("Close the window “{}”?",&w.title.chars().take(70).collect::<String>()));
-                    if unsafe { MessageBoxW(self.hwnd, PCWSTR(question.as_ptr()), w!("Dock"),
+                    if !self.cfg.confirm_close || unsafe { MessageBoxW(self.hwnd, PCWSTR(question.as_ptr()), w!("Dock"),
                         MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2)==IDOK } {
                         request_close(self.hwnd, std::slice::from_ref(w));
                     }
@@ -2987,7 +3041,7 @@ impl Dock {
             }
             Do::QuitApp => {
                 let it = &self.items[i];
-                if confirm_close_all(self.hwnd, &it.name, it.wins.len()) {
+                if !self.cfg.confirm_close || confirm_close_all(self.hwnd, &it.name, it.wins.len()) {
                     request_close(self.hwnd, &it.wins);
                 }
             }
@@ -3383,14 +3437,14 @@ impl Dock {
             it.scale=scale.clamp(1.,mag.max(1.));
             it.presence = glide(it.presence, if it.leaving {0.} else {1.},
                 &mut it.presence_velocity, presence_step).clamp(0.,1.);
-            if it.attention {
+            if it.attention || it.attention_pending {
                 // stop once the user goes to the app (or its windows are gone), or after a few bounces like macOS
                 // does for a request, unless set to keep going until the app is opened (#32)
                 let timed_out = !self.cfg.attention_repeat && it.attention_started.elapsed().as_secs_f64() > ATTENTION_CYCLE * 5.0;
                 // a dialog of the app in front counts as the app (it is left out of `wins`)
-                if it.wins.is_empty() || it.wins.iter().any(|w| w.hwnd == fg || w.hwnd == fg_root) || timed_out {
-                    it.attention = false;
-                }
+                if it.wins.is_empty() || it.wins.iter().any(|w|w.hwnd==fg || w.hwnd==fg_root) {
+                    it.acknowledge();
+                } else if timed_out || self.cfg.reduce_motion { it.attention=false; }
             }
             if it.scale != target || (it.presence != if it.leaving {0.} else {1.}) || (it.launching && self.cfg.launch_bounce) || it.attention || it.bounce_t > 0.0 {
                 settled = false;
@@ -3583,7 +3637,7 @@ impl Dock {
     /// bring its front window up (out of the icon if minimized), so they can be dropped into it. Raised, not
     /// activated: the drag's source keeps the focus until the drop. Once per stay on the icon.
     fn spring_tick(&mut self) {
-        let cand = self.hovered.filter(|&i| !self.items[i].leaving && !self.items[i].wins.is_empty());
+        let cand = self.hovered.filter(|&i|self.items.get(i).is_some_and(|v|!v.leaving && !v.wins.is_empty()));
         let Some(i) = cand else {
             self.spring = None;
             return;
@@ -3612,7 +3666,7 @@ impl Dock {
         let cand = self
             .hovered
             .filter(|_| self.cfg.window_fan && !self.menu_up && !self.dragging && self.pressed.is_none() && self.hide < 0.05)
-            .filter(|&i| !self.items[i].leaving && self.items[i].wins.len() >= 2);
+            .filter(|&i|self.items.get(i).is_some_and(|v|!v.leaving && v.wins.len()>=2));
         let Some(i) = cand else {
             self.fan_hover = None;
             return;
@@ -3691,7 +3745,7 @@ impl Dock {
             let pressed = self.pressed.as_deref() == Some(it.key.as_str());
             k.extend([
                 f(it.x), f(it.size), f(it.presence), f(it.dot), f(it.dots), f(it.bounce_t),
-                it.attention_bounce as u64 | (pressed as u64) << 1 | (it.badge as u64) << 2,
+                it.attention_bounce as u64 | (pressed as u64) << 1 | (it.badge as u64) << 2 | ((it.attention_pending && self.cfg.badges) as u64)<<40,
                 it.icon.as_ref().map_or(0, |i| Rc::as_ptr(i) as u64),
                 it.badge_text.as_ref().map_or(0, |t| t.1.data().as_ptr() as u64),
             ]);
@@ -3729,8 +3783,7 @@ impl Dock {
         let (pw, ph) = ((self.win_w * dpi).round() as u32, (self.win_h * dpi).round() as u32);
         // Allocate the staging surface only if a changed frame needs painting.
         // Cache the filtered label while the same icon is hovered.
-        if let Some(i) = self.hovered.filter(|_|self.label_hold==0.) {
-            let item = &self.items[i];
+        if let Some(item)=self.hovered.filter(|_|self.label_hold==0.).and_then(|i|self.items.get(i)) {
             let name = if item.key == "trash" || item.key == "downloads" || item.launch.as_deref() == Some(APPS_ITEM) {
                 crate::i18n::t(&item.name)
             } else {
@@ -3832,6 +3885,11 @@ impl Dock {
                     pm.fill_path(&p, &paint, FillRule::EvenOdd, base, None);
                 }
             }
+            if self.cfg.dock_material=="solid" || self.cfg.dock_opacity==0. {
+                let mut paint=Paint{anti_alias:true,..Default::default()};
+                paint.set_color(if self.system_dark {Color::from_rgba8(53,47,43,255)}else{Color::from_rgba8(246,244,242,255)});
+                pm.fill_path(plate,&paint,FillRule::Winding,base,None);
+            } else {
             // what is behind the plate, in screen px: the wallpaper, then every app window there, live
             let (rl, rt, rr, rb) = match edge {
                 DockEdge::Bottom => (win_x, win_y + if self.panels.lift()>0. {0.}else{ply}, win_x + self.win_w, win_y + ply + plh),
@@ -3873,7 +3931,14 @@ impl Dock {
                     }
                 }
                 // Use one stable low-pass filter across wallpaper and window layers.
-                gfx::blur(&mut comp,(5.0*dpi as f32).clamp(4.,10.));
+                if self.cfg.dock_material=="frost" {
+                    gfx::blur(&mut comp,(29.*dpi as f32).clamp(18.,58.));
+                    let veil=if self.system_dark{[48,41,40]}else{[251,248,246]};
+                    for p in comp.data_mut().as_chunks_mut::<4>().0 {
+                        for c in 0..3{p[c]=((u16::from(p[c])*5+veil[c]*3+4)/8) as u8;}
+                        p[3]=255;
+                    }
+                }else{gfx::blur(&mut comp,(5.0*dpi as f32).clamp(4.,10.));}
                 Some(comp)
             }) };
             if let Some(c) = fresh {
@@ -3913,6 +3978,7 @@ impl Dock {
                 );
                 pm.fill_path(plate, &paint, FillRule::Winding, base, None);
             }
+            }
             // the tint the user picked (Settings → Dock → Glass tint); none by default: clear glass as in 0.7.0
             if let Some((r, g, b, a)) = self.cfg.dock_tint_rgba(self.system_dark) {
                 let mut paint = Paint::default();
@@ -3922,7 +3988,7 @@ impl Dock {
             }
         }
         // The cached lens already contains its sky reflection. Only frost needs this pass.
-        if let Some(shape)=plate.as_ref().filter(|_| self.glass_layer.is_none()) {
+        if let Some(shape)=plate.as_ref().filter(|_| self.glass_layer.is_none() && self.cfg.dock_material!="solid") {
             if let Some(shader)=tiny_skia::LinearGradient::new(
                 tiny_skia::Point::from_xy(pl,pt),tiny_skia::Point::from_xy(pl,pt+phgt),
                 vec![tiny_skia::GradientStop::new(0.,Color::from_rgba8(255,255,255,51)),
@@ -3934,7 +4000,7 @@ impl Dock {
             }
         }
         // Avoid a second reflection over the refracted bottom lens.
-        if !self.cfg.reduce_motion && (vertical || self.glass_layer.is_none()) {
+        if !self.cfg.reduce_motion && self.cfg.dock_material!="solid" && (vertical || self.glass_layer.is_none()) {
             let mut weight = 0.;
             let mut center = 0.;
             for item in &self.items {
@@ -4011,6 +4077,7 @@ impl Dock {
                 }
             }
         }
+        material::opacity(&mut pm,self.cfg.dock_opacity);
         if let Some(layout)=controls {
             let scene=self.behind.as_ref().map(|c|(&c.3,(win_x*dpi).round() as f32-c.0.left as f32,
                 (win_y*dpi).round() as f32-c.0.top as f32));
@@ -4037,7 +4104,7 @@ impl Dock {
         let mut pm = over.as_mut();
 
         if plate.is_some() {
-            gfx::plate_edge(&mut pm,base,(pl,pt,pwid,phgt),radius,dpi as f32,if vertical{1.}else{0.42});
+            gfx::plate_edge(&mut pm,base,(pl,pt,pwid,phgt),radius,dpi as f32,self.cfg.dock_opacity as f32*if vertical{1.}else{0.42});
             if (self.cfg.snowing() || self.snow.melting) && !vertical {
                 // Christmas: snow lying along the top of the dock (the pointer brushes it off)
                 self.snow.draw(&mut pm, base, crate::dock_snow::Plate { left: pl, top: pt, width: pwid, radius }, !self.system_dark);
@@ -4105,6 +4172,11 @@ impl Dock {
                 let pp = PixmapPaint { opacity: opacity as f32, quality: FilterQuality::Bilinear, ..Default::default() };
                 let mut at=Point::from_xy(ix as f32,iy as f32);
                 base.map_point(&mut at);
+                if self.cfg.reflections && !self.dragging && it.wide==1. && dw==dh {
+                    let strength=opacity*(1.-(bounce/b*2.0).clamp(0.,1.));
+                    material::mirror(&mut pm,ic,edge,(at.x,at.y),(it.size*dpi) as f32,
+                        (icon_pad(edge)*dpi) as f32,strength as f32);
+                }
                 let sampled=it.wide==1. && dw==dh && opacity==1. && !self.dragging &&
                     IconSample::draw(&mut it.sample,&mut pm,ic,at.x,at.y,(it.size*dpi) as f32);
                 if !sampled {
@@ -4140,7 +4212,7 @@ impl Dock {
                     pm.fill_path(&c, &paint, FillRule::Winding, base, None);
                 }
             }
-            if it.badge > 0 {
+            if it.badge > 0 || (it.attention_pending && self.cfg.badges) {
                 badges_to_draw.push((idx, ix, iy, opacity));
             }
         }
@@ -4148,6 +4220,18 @@ impl Dock {
         // badges over every icon (a neighbour's corner overlaps them), under the label
         for (idx, ix, iy, op) in badges_to_draw {
             let it = &self.items[idx];
+            if it.badge==0 {
+                let radius=(it.size as f32*0.11).clamp(3.,7.);
+                let (cx,cy)=((ix+it.size*0.89) as f32,(iy+it.size*0.115) as f32);
+                for (r,c) in [(radius+1.0,(255,255,255,219)),(radius,(53,56,246,255))]{
+                    if let Some(path)=PathBuilder::from_circle(cx,cy,r){
+                        let mut paint=Paint{anti_alias:true,..Default::default()};
+                        paint.set_color(Color::from_rgba8(c.0,c.1,c.2,(c.3 as f64*op) as u8));
+                        pm.fill_path(&path,&paint,FillRule::Winding,base,None);
+                    }
+                }
+                continue;
+            }
             let Some((_, txt)) = &it.badge_text else { continue };
             let s = it.size / b; // scaled with the icon
             let h = badge_h * s;
@@ -4176,8 +4260,7 @@ impl Dock {
         }
 
         // tooltip label above the hovered icon; fades out where it was
-        if let (Some(i), Some((_, txt))) = (self.hovered.filter(|_|self.label_hold==0.), &self.label) {
-            let it = &self.items[i];
+        if let (Some(it), Some((_, txt))) = (self.hovered.filter(|_|self.label_hold==0.).and_then(|i|self.items.get(i)), &self.label) {
             let (lw, lh) = (txt.width() as f64 / dpi + 22.0, txt.height() as f64 / dpi + 10.0);
             let (ix, iy) = icon_at(it.x, it.size, it.bounce_offset(b));
             self.label_at = match edge {
@@ -4879,3 +4962,19 @@ mod apps_icon_tests {
 #[cfg(test)]
 #[path = "dock_tests.rs"]
 mod render_regression;
+
+#[test]
+fn attention_deadline_is_not_postponed_by_flashing(){
+    let mut item=Item::new("sample".into(),"Sample".into(),None,1.);
+    let t=Instant::now();
+    assert!(item.alert(t,false,false));
+    for i in 1..=5{assert!(!item.alert(t+Duration::from_secs(i),false,false));}
+    item.attention=false;
+    assert!(item.attention_pending);
+    assert!(item.alert(t+Duration::from_millis(5600),false,false));
+    assert!(item.alert(t+Duration::from_millis(5700),true,false));
+    item.acknowledge();
+    assert!(!item.attention && !item.attention_pending);
+    assert!(item.alert(t+Duration::from_secs(6),false,true));
+    assert!(!item.attention && item.attention_pending);
+}

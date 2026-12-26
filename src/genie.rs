@@ -19,6 +19,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod contact;
+mod group;
 pub(crate) use contact::Contact;
 use crate::genie_gpu::{Gpu, Look};
 use crate::gfx::Surface;
@@ -985,7 +986,9 @@ fn periodic_image(key: isize, rect: RECT, limit: i32, window_only: bool) -> Opti
 #[derive(Clone, Copy)]
 enum Picture {
     Background(i32),
+    #[cfg(test)]
     Animation(i32),
+    Rear(usize,Instant),
     Preview(u32),
 }
 
@@ -1003,7 +1006,12 @@ fn picture_size(outer: RECT, crop: RECT, kind: Picture) -> Option<(i32, i32)> {
     let pixels = ow as i64 * oh as i64;
     let scale = match kind {
         Picture::Background(w) if w > 0 && pixels <= 4_300_000 => w as f64 / width as f64,
+        #[cfg(test)]
         Picture::Animation(w) if width <= w && pixels <= 9_000_000 => 1.,
+        Picture::Rear(count,_) if width<=SNAP_W && pixels<=9_000_000=>{
+            let (w,h)=crate::gfx::fit_pixels(width as u32,height as u32,group::pixels(count));
+            return Some((w as i32,h as i32))
+        }
         // Keep support for a maximized window spanning two 4K displays.
         Picture::Preview(edge) if edge > 0 && pixels <= 18_000_000 =>
             edge.min(1536) as f64 / width.max(height) as f64,
@@ -1037,6 +1045,7 @@ fn nine_window_preview_buffers() {
     let mut frames = Vec::new();
     let mut full_bytes = 0usize;
     let mut card_bytes = 0usize;
+    let mut rear_bytes=0usize;
     unsafe {
         unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if matches!(msg, WM_PRINT | WM_PRINTCLIENT | WM_PAINT) {
@@ -1073,6 +1082,18 @@ fn nine_window_preview_buffers() {
             assert_eq!((full.width(),full.height()),(1920,1080));
             full_bytes+=full.data().len();
             drop(full);
+            if i<4 {
+                let rear=picture_from(h,r,Picture::Rear(4,Instant::now()+Duration::from_millis(500)),fixture).unwrap();
+                rear_bytes+=rear.data().len();
+                assert!(rear.data()[4*50]>240 && rear.data()[4*(rear.width() as usize-50)]<16);
+                if i==0{
+                    let file=format!("{}/target/group-frame.png",env!("CARGO_MANIFEST_DIR"));
+                    assert!(crate::gfx::save_png(&file,rear.width(),rear.height(),rear.data()));
+                    let smaller=crate::gfx::bounded_image_file(&file,4096,group::pixels(7)).unwrap();
+                    assert!(smaller.data().len()<=group::pixels(7)*4);
+                    assert_eq!(crate::gfx::image_file(&file,4096).unwrap().data(),rear.data());
+                }
+            }
             let p = picture_from(h,r,Picture::Preview(580),fixture).unwrap();
             assert_eq!((p.width(),p.height()),(580,326));
             assert!(p.data()[4*50]>240 && p.data()[4*515]<16);
@@ -1085,6 +1106,8 @@ fn nine_window_preview_buffers() {
     }
     println!("9 1080p previews, 125% scale: {full_bytes} source bytes, {card_bytes} queued bytes");
     assert!(card_bytes*10 < full_bytes);
+    println!("4 rear windows at 1920 x 1080, {} original bytes, {rear_bytes} output bytes",4*full_bytes/9);
+    assert!(rear_bytes<=16<<20 && rear_bytes>15<<20);
 }
 
 fn print_scaled(h: HWND, r: RECT, limit: i32) -> Option<Pixmap> {
@@ -1103,6 +1126,7 @@ fn picture_from(h: HWND, r: RECT, kind: Picture, paint: impl FnOnce(HDC) -> bool
         let (dw,dh) = picture_size(outer,r,kind)?;
         let (ow,oh) = (outer.right-outer.left, outer.bottom-outer.top);
         let (x,y,w,height) = (r.left-outer.left,r.top-outer.top,r.right-r.left,r.bottom-r.top);
+        let _permit=if let Picture::Rear(_,until)=kind{Some(group::claim(ow,oh,until)?)}else{None};
         let mut src = Surface::new(ow as u32,oh as u32)?;
         if !paint(src.dc()) { return None; }
         if w == dw && height == dh {
@@ -1141,6 +1165,7 @@ fn picture_from(h: HWND, r: RECT, kind: Picture, paint: impl FnOnce(HDC) -> bool
 /// PW_RENDERFULLCONTENT), cropped to its visible frame `r`. The screen grab only sees what is in front, so
 /// this is what lets several windows animate at once. None if it fails, the window is wider than `max_w`, or
 /// it comes back black (some GPU-drawn windows do), so the caller can fall back to the screen.
+#[cfg(test)]
 fn grab_window(h: HWND, r: RECT, max_w: i32) -> Option<Pixmap> {
     print_picture(h,r,Picture::Animation(max_w))
 }
@@ -1182,7 +1207,9 @@ fn grab_windows(hs: &[isize]) -> Vec<(isize, Pixmap, R)> {
     const GRAB_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
     let (tx, rx) = std::sync::mpsc::channel();
     let mut n = 0;
-    for &k in hs.iter().take(4) {
+    let end=Instant::now()+GRAB_WAIT;
+    let count=hs.len().min(4);
+    for &k in hs.iter().take(count) {
         if unsafe { IsHungAppWindow(hwnd_of(k)) }.as_bool() {
             continue;
         }
@@ -1192,14 +1219,13 @@ fn grab_windows(hs: &[isize]) -> Vec<(isize, Pixmap, R)> {
         if std::thread::Builder::new().name("window-grab".into()).spawn(move || {
             let _permit = permit;
             let got = window_rect(hwnd_of(k)).and_then(|r| {
-                let img = grab_window(hwnd_of(k), r, SNAP_W)?;
+                let img=print_picture(hwnd_of(k),r,Picture::Rear(count,end))?;
                 Some((k, img, R { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 }))
             });
             let _ = tx.send(got);
         }).is_ok() { n += 1; }
     }
     drop(tx);
-    let end = std::time::Instant::now() + GRAB_WAIT;
     let mut out = Vec::new();
     for _ in 0..n {
         match rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
@@ -1996,7 +2022,7 @@ impl Genie {
     }
 
     /// Snapshot of a minimized window from disk (the hwnd may have been reused: the pid must still match).
-    fn load_persisted(&self, h: HWND) -> Option<Snap> {
+    fn load_persisted(&self, h: HWND, limit:usize) -> Option<Snap> {
         let hv = h.0 as isize;
         for f in snap_files(hv) {
             let name = f.file_stem()?.to_string_lossy().into_owned();
@@ -2008,7 +2034,9 @@ impl Genie {
             if n.len() != 4 || p[1].parse::<u32>().ok() != Some(shell::window_pid(h)) {
                 continue;
             }
-            let img = crate::gfx::image_file(&f.to_string_lossy(), 4096)?;
+            if !n.iter().all(|v|v.is_finite()) || n[0].abs()>1_000_000. || n[1].abs()>1_000_000. ||
+                !(1.0..=32768.).contains(&n[2]) || !(1.0..=32768.).contains(&n[3]){continue}
+            let img = crate::gfx::bounded_image_file(&f.to_string_lossy(),4096,limit)?;
             return Some(Snap { cold:false, img: Arc::new(img), rect: R { x: n[0], y: n[1], w: n[2], h: n[3] }, at: Instant::now() });
         }
         None
@@ -2826,15 +2854,17 @@ impl Genie {
         self.stack_batch.clear();
         let front = *order.last().unwrap();
         let then = Then::Restore(front, order.iter().rev().copied().collect());
+        let rear_limit=group::pixels(order.len().saturating_sub(1));
         let mut items = Vec::new();
         for w in order {
             let key = w.0 as isize;
+            let limit=if w==front {usize::MAX}else{rear_limit};
             let snap = match self.snaps.remove(&key) {
                 Some(s) if is_contour(&s.img) => None,
                 Some(s) if s.cold =>
-                    self.load_persisted(w).or(Some(s)),
+                    self.load_persisted(w,limit).or(Some(s)),
                 Some(s) => Some(s),
-                None => self.load_persisted(w),
+                None => self.load_persisted(w,limit),
             };
             forget(key);
             match snap {

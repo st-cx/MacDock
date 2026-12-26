@@ -55,7 +55,7 @@ fn is_bar(h: HWND) -> bool {
 /// Explorer shows the taskbar again on its own (leaving a fullscreen app, minimizing one, display changes):
 /// hide it the moment that happens instead of waiting for the next refresh tick, so it never flashes.
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj == 0 && !h.0.is_null() && hidden() && is_bar(h) {
+    if obj == 0 && !h.0.is_null() && hidden() && !notification_area::active() && is_bar(h) {
         let _ = ShowWindowAsync(h, SW_HIDE);
     }
 }
@@ -158,6 +158,7 @@ fn data(h: HWND, state: isize) -> APPBARDATA {
 }
 
 pub fn hide() {
+    notification_area::clear();
     let Some((main, _)) = main_bar() else { return };
     unsafe {
         let mut d = data(main, 0);
@@ -183,13 +184,14 @@ pub fn hide() {
 
 /// Explorer re-shows the taskbar after restarts or display changes.
 pub fn keep_hidden() {
-    if hidden() && bars().into_iter().any(|b| unsafe { IsWindowVisible(b) }.as_bool()) {
+    if hidden() && !notification_area::active() && bars().into_iter().any(|b| unsafe { IsWindowVisible(b) }.as_bool()) {
         hide();
     }
 }
 
 /// `force` (the --restore escape hatch) puts the taskbar back even if this process never hid it.
 pub fn restore(force: bool) {
+    notification_area::clear();
     let original=ORIGINAL.swap(-1,Ordering::AcqRel);
     if original<0 && !force {
         return;
@@ -208,4 +210,104 @@ pub fn restore(force: bool) {
 /// Run after acquiring the singleton, only when the user wants the Windows taskbar.
 pub fn recover_if_needed(){
     if saved().is_some(){restore(true);}
+}
+
+// Open Explorer's real area on an explicit user request. Some portable
+// applications only register once and never answer TaskbarCreated. Giving
+// Explorer a turn also preserves their context menus and elevation boundary.
+mod notification_area {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use windows::core::VARIANT;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    use windows::Win32::UI::Accessibility::*;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
+
+    static UNTIL:AtomicU64=AtomicU64::new(0);
+    static FINDING:AtomicBool=AtomicBool::new(false);
+    static GENERATION:AtomicU64=AtomicU64::new(0);
+    const DURATION:u64=20_000;
+    fn now()->u64{unsafe{GetTickCount64()}}
+    pub(super) fn active()->bool{UNTIL.load(Ordering::Acquire)>now()}
+    pub(super) fn clear(){
+        GENERATION.fetch_add(1,Ordering::AcqRel);
+        UNTIL.store(0,Ordering::Release);
+    }
+    fn fresh(requested:u64,token:u64)->bool{
+        token==GENERATION.load(Ordering::Acquire) && now().saturating_sub(requested)<1200
+    }
+
+    fn valid(receiver:u32,provider:i32,control:&str)->bool{
+        receiver!=0 && provider as u32==receiver && control=="SystemTray.ChevronIcon"
+    }
+
+    pub(super) fn show() {
+        let Some((bar,pid))=main_bar() else{return};
+        let requested=now();
+        if hidden(){
+            UNTIL.store(requested.saturating_add(DURATION),Ordering::Release);
+            // Do not alter the user's preference or clear the recovery journal.
+            unsafe{let _=ShowWindowAsync(bar,SW_SHOWNOACTIVATE);}
+        }
+        // No guessed command IDs, mouse motion, synthetic keystrokes or
+        // reading Explorer memory. If the button is unavailable just leave
+        // the taskbar accessible so the user can select an icon directly.
+        if FINDING.swap(true,Ordering::AcqRel){return}
+        let token=GENERATION.load(Ordering::Acquire);
+        let handle=bar.0 as usize;
+        if std::thread::Builder::new().name("tray-overflow".into()).spawn(move||{
+            struct Done;
+            impl Drop for Done{fn drop(&mut self){FINDING.store(false,Ordering::Release);}}
+            let _done=Done;
+            std::thread::sleep(std::time::Duration::from_millis(220));
+            if !fresh(requested,token){return}
+            let bar=HWND(handle as _);
+            unsafe{
+                if CoInitializeEx(None,COINIT_MULTITHREADED).is_err(){return}
+                let _=expand(bar,pid,requested,token);
+                CoUninitialize();
+            }
+        }).is_err(){FINDING.store(false,Ordering::Release)}
+    }
+
+    unsafe fn expand(bar:HWND,pid:u32,requested:u64,token:u64)->windows::core::Result<()>{
+        if main_bar()!=Some((bar,pid)) || !IsWindowVisible(bar).as_bool(){return Ok(())}
+        let ui:IUIAutomation2=CoCreateInstance(&CUIAutomation8,None,CLSCTX_INPROC_SERVER)?;
+        ui.SetConnectionTimeout(250)?;
+        ui.SetTransactionTimeout(350)?;
+        let root=ui.ElementFromHandle(bar)?;
+        let cond=ui.CreatePropertyCondition(UIA_ClassNamePropertyId,&VARIANT::from("SystemTray.ChevronIcon"))?;
+        let button=root.FindFirst(TreeScope_Descendants,&cond)?;
+        if !valid(pid,button.CurrentProcessId()?,&button.CurrentClassName()?.to_string()) ||
+            !button.CurrentIsEnabled()?.as_bool(){return Ok(())}
+        let invoke:IUIAutomationInvokePattern=button.GetCurrentPatternAs(UIA_InvokePatternId)?;
+        if fresh(requested,token) && main_bar()==Some((bar,pid))
+            && (!hidden() || active()) && IsWindowVisible(bar).as_bool() {
+            invoke.Invoke()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_tray_rejects_delayed_or_cancelled_requests(){
+        let requested=now();
+        let token=GENERATION.load(Ordering::Acquire);
+        assert!(fresh(requested,token));
+        assert!(!fresh(requested,token.wrapping_add(1)));
+        if requested>1200{assert!(!fresh(requested-1200,token));}
+    }
+    #[test]
+    fn native_tray_only_accepts_the_shell_chevron(){
+        assert!(valid(123,123,"SystemTray.ChevronIcon"));
+        assert!(!valid(0,0,"SystemTray.ChevronIcon"));
+        assert!(!valid(123,124,"SystemTray.ChevronIcon"));
+        assert!(!valid(123,123,"SystemTray.NotifyIconView"));
+    }
+}
+pub fn open_native_tray(){notification_area::show()}
+pub fn end_native_tray(){
+    let active=notification_area::active();
+    notification_area::clear(); // also cancel pending work when the system bar was already visible
+    if active{keep_hidden();}
 }

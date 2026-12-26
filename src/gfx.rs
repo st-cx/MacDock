@@ -1335,12 +1335,28 @@ impl Drop for ImagingApartment {
 
 /// Decode an image file (PNG etc.) with WIC into premultiplied BGRA, shrunk to fit `max_px` if larger.
 pub fn image_file(path: &str, max_px: u32) -> Option<Pixmap> {
+    bounded_image_file(path,max_px,usize::MAX)
+}
+
+// Round down only if an explicit area limit is active. Account for very long
+// thin sources too, where forcing the short dimension to one can exceed it.
+pub(crate) fn fit_pixels(w:u32,h:u32,limit:usize)->(u32,u32) {
+    let limit=limit.max(1);
+    let area=w as u64*h as u64;
+    if area<=limit as u64 {return (w,h)}
+    let factor=(limit as f64/area as f64).sqrt();
+    let dw=((w as f64*factor) as usize).clamp(1,limit);
+    let dh=((h as f64*factor) as usize).clamp(1,limit/dw);
+    (dw as u32,dh as u32)
+}
+
+pub fn bounded_image_file(path:&str,max_px:u32,limit:usize)->Option<Pixmap>{
     let _com=ImagingApartment::enter();
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wp = wide(path);
         let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-        decode(&f, &dec, max_px)
+        decode(&f, &dec, max_px,limit)
     }
 }
 
@@ -1352,11 +1368,11 @@ pub fn image_bytes(bytes: &[u8], max_px: u32) -> Option<Pixmap> {
         let st = f.CreateStream().ok()?;
         st.InitializeFromMemory(bytes).ok()?;
         let dec = f.CreateDecoderFromStream(&st, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-        decode(&f, &dec, max_px)
+        decode(&f, &dec, max_px,usize::MAX)
     }
 }
 
-unsafe fn decode(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, max_px: u32) -> Option<Pixmap> {
+unsafe fn decode(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, max_px: u32,limit:usize) -> Option<Pixmap> {
     {
         let mut frame = dec.GetFrame(0).ok()?;
         if dec.GetContainerFormat().ok() == Some(GUID_ContainerFormatIco) {
@@ -1381,6 +1397,7 @@ unsafe fn decode(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, max_px: u32) -
         }
         let s = (max_px as f64 / w.max(h) as f64).min(1.0);
         let (dw, dh) = (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1));
+        let (dw,dh)=fit_pixels(dw,dh,limit);
         let sc = f.CreateBitmapScaler().ok()?;
         sc.Initialize(&frame, dw, dh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
         let cv = f.CreateFormatConverter().ok()?;

@@ -636,11 +636,13 @@ impl Apps {
             // a category picked shows its name; the placeholder dims a little once it has the typing
             let a = if self.cat.is_some() { 0xF2 } else { (0xF2 as f32 - 0x40 as f32 * ease_out(self.focus_t)) as u8 };
             ui.smooth_label_mid(tx, my, self.title(), 17.0, self.ink(a), Some(max));
+            ui.search_caret(tx - 1.5,my-9.0,18.0);
             if caret_on {
                 ui.fill(tx - 1.5, my - 9.0, 1.5, 18.0, 0.0, caret);
             }
         } else {
             let end = ui.smooth_label_mid(tx, my, &self.query, 17.0, self.ink(0xF5), Some(max));
+            ui.search_caret(tx + end.min(max) + 1.0,my-9.0,18.0);
             if caret_on {
                 ui.fill(tx + end.min(max) + 1.0, my - 9.0, 1.5, 18.0, 0.0, caret);
             }

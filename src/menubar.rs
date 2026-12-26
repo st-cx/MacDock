@@ -3,6 +3,10 @@
 //! Center) and the clock. One layered window across the top of the primary screen with an acrylic accent
 //! behind it, reserved as an AppBar so maximized windows stop under it. Drawn only when something changes.
 
+pub(crate) mod clock;
+mod input;
+mod slide;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -14,7 +18,6 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SetSuspendState, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Shutdown::LockWorkStation;
-use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, TrackMouseEvent, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -123,10 +126,13 @@ enum Item {
     Apps,
     Search,
     Cc,
+    Input,
     Clock,
 }
 
 const TIMER_LIGHT:usize=5;
+const TIMER_EDGE:usize=6;
+const TIMER_INPUT:usize=7;
 #[derive(Default)]
 struct BarLight {
     base:Option<Pixmap>,
@@ -267,20 +273,6 @@ fn net_now() -> Option<Net> {
         7 => Some(Net::WiredLimited),
         _ => None,
     }
-}
-
-fn clock_text() -> String {
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let t = unsafe { GetLocalTime() };
-    if crate::i18n::lang() == crate::i18n::Lang::ZhCn {
-        let day = ["日", "一", "二", "三", "四", "五", "六"][t.wDayOfWeek as usize % 7];
-        return format!("{}月{}日 周{day}   {}", t.wMonth, t.wDay, crate::i18n::hm(t.wHour, t.wMinute));
-    }
-    format!(
-        "{} {} {}   {}",
-        DAYS[t.wDayOfWeek as usize % 7], t.wDay, MONTHS[(t.wMonth as usize + 11) % 12], crate::i18n::hm(t.wHour, t.wMinute)
-    )
 }
 
 // ------------------------------------------------------------------ input and system helpers
@@ -646,7 +638,15 @@ pub struct MenuBar {
     screen_w: f64,
     screen_h: f64,
     appbar: bool,
-    hidden: bool,
+    hidden: bool, // suppressed by fullscreen policy
+    started: bool,
+    slide: slide::Slide,
+    period: u32,
+    clock_format: String,
+    clock_pattern: String,
+    show_input: bool,
+    input: Option<input::Monitor>,
+    input_text: String,
     /// up over a full-screen app: drawn on a dark strip of its own (see set_over_app)
     over_app: bool,
     tray: bool,
@@ -669,6 +669,7 @@ pub struct MenuBar {
     target_pid: u32,
     names: HashMap<u32, String>,
     clock: String,
+    clock_raw:String,
 
     battery: Option<(u8, bool, bool)>,
     net: Net,
@@ -701,7 +702,9 @@ impl MenuBar {
             hwnd, shell: Shell::default(), dpi, screen_w: sw, screen_h: sh, appbar: false, hidden: false, over_app: false, tray, battery_pct,
             ai, ai_gen: u64::MAX, ai_pct: None, ai_available: false, ai_active: false,
             surface: None, dark_text: false, slots: Vec::new(), light:BarLight::default(), hover: None, open: None, target: HWND::default(),
-            profile: AppMenu::Generic, target_pid:0, app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), battery: b, net: n,
+            profile: AppMenu::Generic, target_pid:0, app_name: "File Explorer".into(), names: HashMap::new(), clock: String::new(), clock_raw:String::new(),
+            started: false, slide:slide::Slide::new(false), period:0,
+            clock_format:"auto".into(),clock_pattern:String::new(),show_input:false,input:None,input_text:String::new(), battery: b, net: n,
             logo: "windows".into(), custom_logo: None,
             show_volume: false, net_speed: false, inline_tray: false,
             rates: Default::default(), apps: Vec::new(), peripheral: false,
@@ -711,6 +714,18 @@ impl MenuBar {
     }
 
     pub fn configure_status(&mut self, cfg:&crate::config::Config) {
+        self.clock_format.clone_from(&cfg.clock_format);
+        self.clock_pattern.clone_from(&cfg.clock_pattern);
+        self.refresh_clock();
+        self.show_input=cfg.show_input;
+        if self.slide.enabled!=cfg.menu_auto_hide {
+            self.slide=slide::Slide::new(cfg.menu_auto_hide);
+            if self.started {
+                if self.slide.enabled { self.unreserve(); } else { self.reserve(); }
+                self.sync_visibility();
+            }
+        }
+        self.configure_input();
         self.show_volume = cfg.show_volume;
         self.net_speed = cfg.net_speed;
         if self.net_speed { self.rates = crate::net_stats::rates(crate::net_stats::sample(true)); }
@@ -738,18 +753,93 @@ impl MenuBar {
         self.end_light();
     }
 
+    fn refresh_clock(&mut self) {
+        let c=clock::now(&self.clock_format,&self.clock_pattern);
+        if self.clock_raw!=c { self.clock_raw=c; self.dirty=true; }
+    }
+
+    fn configure_input(&mut self) {
+        if self.started && self.show_input && !self.hidden && self.slide.visible() {
+            if self.input.is_none() {
+                self.input=input::Monitor::start();
+                if self.input.is_some(){unsafe{SetTimer(self.hwnd,TIMER_INPUT,300,None);}}
+            }
+        }else{
+            if self.input.take().is_some(){unsafe{let _=KillTimer(self.hwnd,TIMER_INPUT);}}
+            self.input_text.clear();
+        }
+    }
+
+    fn arm_edge(&mut self) {
+        let period=if self.slide.enabled && !self.hidden {self.slide.period()}else{0};
+        if period==self.period{return}
+        unsafe{
+            if period>0 { SetTimer(self.hwnd,TIMER_EDGE,period,None); }
+            else { let _=KillTimer(self.hwnd,TIMER_EDGE); }
+        }
+        self.period=period;
+    }
+
+    fn sync_visibility(&mut self) {
+        self.arm_edge();
+        self.configure_input();
+        self.dirty=true;
+        if self.hidden || !self.slide.visible() {
+            self.end_light();
+            self.tracking=false;
+            self.hover=None;
+            self.open=None;
+            self.surface=None;
+            unsafe{
+                let _=KillTimer(self.hwnd,TIMER_TICK);
+                let _=ShowWindow(self.hwnd,SW_HIDE);
+            }
+        }else{
+            self.tick();
+            self.render();
+            unsafe{
+                SetTimer(self.hwnd,TIMER_TICK,1000,None);
+                let _=SetWindowPos(self.hwnd,HWND_TOPMOST,0,0,0,0,
+                    SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+            }
+        }
+    }
+
+    fn edge(&mut self,dock:&crate::dock::Dock) {
+        if !self.slide.enabled || self.hidden {return}
+        let mut pt=POINT::default();
+        let on_display=unsafe{GetCursorPos(&mut pt)}.is_ok() && pt.x>=0 && pt.x<self.px(self.screen_w) && pt.y>=0;
+        let edge=on_display && pt.y<self.px(2.).max(1);
+        let inside=on_display && pt.y<self.px(H+3.);
+        let visible=self.slide.visible();
+        if !self.slide.step(std::time::Instant::now(),edge,inside,
+            visible && self.open.is_some(),self.reduce_motion){
+            self.arm_edge();
+            return
+        }
+        if visible!=self.slide.visible() {
+            if !visible{self.sync_apps(dock);}
+            self.sync_visibility();
+            return
+        }
+        self.arm_edge();
+        if self.surface.is_none(){self.dirty=true;}
+        if !self.dirty {
+            if let Some(sf)=self.surface.as_ref(){self.slide.present(sf,self.hwnd);}
+        }
+    }
+
     pub fn start(&mut self) {
         self.load_frost();
-        unsafe {
-            SetTimer(self.hwnd, TIMER_TICK, 1000, None);
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-        }
+        self.started=true;
         self.place();
         self.on_foreground(unsafe { GetForegroundWindow() });
-        self.render();
+        self.sync_visibility();
     }
 
     pub fn shutdown(&mut self) {
+        self.started=false;
+        self.input=None;
         self.unreserve();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -785,6 +875,7 @@ impl MenuBar {
     }
 
     fn reserve(&mut self) {
+        if self.slide.enabled{return}
         let mut d = self.appbar_data();
         unsafe {
             if !self.appbar {
@@ -840,18 +931,8 @@ impl MenuBar {
             return;
         }
         self.hidden = on;
-        unsafe {
-            if on {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-                let _ = KillTimer(self.hwnd, TIMER_TICK);
-            } else {
-                SetTimer(self.hwnd, TIMER_TICK, 1000, None);
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                self.tick();
-                self.dirty = true;
-                self.render();
-            }
-        }
+        self.slide=slide::Slide::new(self.slide.enabled);
+        self.sync_visibility();
     }
 
     pub fn on_foreground(&mut self, h: HWND) {
@@ -861,6 +942,10 @@ impl MenuBar {
         let pid = shell::window_pid(h);
         if pid == std::process::id() {
             return;
+        }
+        if let Some(input)=self.input.as_ref(){
+            let text=input.sample().unwrap_or_default();
+            if self.input_text!=text{self.input_text=text;self.dirty=true;}
         }
         self.target = h;
         self.target_pid=pid;
@@ -896,7 +981,7 @@ impl MenuBar {
                 name
             }
         };
-        if name != self.app_name || self.profile!=profile {
+        if name != self.app_name || self.profile!=profile || self.dirty {
             self.profile=profile;
             self.app_name = name;
             self.dirty = true;
@@ -907,7 +992,7 @@ impl MenuBar {
     /// Clock every second; battery too; the network every 5 s.
     fn tick(&mut self) {
         // The compositor owns the last presented frame. Recreate staging on demand.
-        if !self.tracking && self.open.is_none() && !self.light.ticking && !self.dirty {
+        if !self.slide.moving() && !self.tracking && self.open.is_none() && !self.light.ticking && !self.dirty {
             self.surface=None;
         }
         if self.net_speed {
@@ -922,12 +1007,7 @@ impl MenuBar {
             self.peripheral = peripheral;
             self.dirty = true;
         }
-        let c = clock_text();
-        if c != self.clock {
-            self.clock = c;
-            self.dirty = true;
-        }
-
+        self.refresh_clock();
         let b = power();
         if b != self.battery {
             self.battery = b;
@@ -1022,7 +1102,13 @@ impl MenuBar {
                     _ => {}
                 }
             }
-            BarEv::Timer(TIMER_TICK) => {
+            BarEv::Timer(TIMER_EDGE) => self.edge(dock),
+            BarEv::Timer(TIMER_INPUT) => {
+                if let Some(s)=self.input.as_ref().and_then(input::Monitor::sample) {
+                    if self.input_text!=s {self.input_text=s; self.dirty=true;}
+                }
+            }
+            BarEv::Timer(TIMER_TICK) if !self.hidden && self.slide.visible() => {
                 self.sync_apps(dock);
                 self.tick();
             }
@@ -1120,6 +1206,7 @@ impl MenuBar {
 
     /// Draw again from scratch (the interface language changed).
     pub fn redraw(&mut self) {
+        self.refresh_clock();
         self.dirty = true;
         self.render();
     }
@@ -1178,6 +1265,7 @@ impl MenuBar {
     }
 
     pub fn bottom_px(&self) -> i32 {
+        if self.hidden || !self.slide.visible(){return 0}
         self.px(H)
     }
 
@@ -1200,6 +1288,7 @@ impl MenuBar {
             Item::Cc => return Some(BarAct::Flyout(Extra::ControlCenter, r)),
             Item::Search => return Some(BarAct::Flyout(Extra::Spotlight, r)),
             Item::Apps => return Some(BarAct::Flyout(Extra::Launchpad, r)),
+            Item::Input => { shell::launch("ms-settings:typing"); None },
             Item::Clock => return Some(BarAct::Flyout(Extra::Calendar, r)),
         }
     }
@@ -1537,6 +1626,7 @@ impl MenuBar {
             Item::Search => self.text_w("\u{E721}", self.glyph_font(GLYPH_PX)),
             Item::Apps => 16.,
             Item::Cc => 19.0,
+            Item::Input => self.text_w(&self.input_text, self.font(500)),
             Item::Clock => self.text_w(&self.clock, self.font(500)),
         }
     }
@@ -1563,7 +1653,9 @@ impl MenuBar {
         if self.battery.is_some() || self.peripheral {
             right.push(Item::Battery);
         }
-        right.extend([Item::Net, Item::Apps, Item::Search, Item::Cc, Item::Clock]);
+        right.extend([Item::Net, Item::Apps, Item::Search, Item::Cc]);
+        if !self.input_text.is_empty(){right.push(Item::Input);}
+        right.push(Item::Clock);
         let mut x = self.screen_w - SIDE;
         for it in right.into_iter().rev() {
             let w = self.content_w(it) + PAD_X * 2.0;
@@ -1631,14 +1723,24 @@ impl MenuBar {
             gfx::glass_light(&mut pm,tf,rect,13.,self.light.pointer,58.,
                 (220,237,255,if self.light.down{82}else{44}),168);
         }
-        sf.present(self.hwnd,0,0);
+        self.slide.present(sf,self.hwnd);
     }
 
     pub fn render(&mut self) {
-        if !self.dirty || self.hidden {
+        if !self.dirty || self.hidden || !self.slide.visible() {
             return;
         }
         self.dirty = false;
+        self.clock.clone_from(&self.clock_raw);
+        // Keep even a very long custom pattern inside a narrow primary monitor.
+        if self.clock_format=="custom" && self.clock.chars().count()>=6 {
+            let budget=(self.screen_w*0.42).clamp(70.,440.);
+            if self.text_w(&self.clock,self.font(500))>budget {
+                let mut s=self.clock.clone();
+                while s.pop().is_some() && self.text_w(&s,self.font(500))>budget-20. {}
+                self.clock=s+"…";
+            }
+        }
         self.layout();
         let (w, h) = (self.px(self.screen_w).max(1) as u32, self.px(H).max(1) as u32);
         if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
@@ -1754,6 +1856,7 @@ impl MenuBar {
                     }
                 }
                 Item::Cc => draw_cc(&mut content, cx, mid, dpi),
+                Item::Input => self.draw_text(&mut content, &self.input_text, self.font(500), cx, mid),
                 Item::Clock => self.draw_text(&mut content, &self.clock, self.font(500), cx, mid),
             }
         }
@@ -1795,7 +1898,7 @@ impl MenuBar {
             // replace, not blend: the surface still holds the last frame
             let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
             sf.pixmap().draw_pixmap(0, 0, pm.as_ref(), &copy, Transform::identity(), None);
-            sf.present(self.hwnd, 0, 0);
+            self.slide.present(sf,self.hwnd);
         }
     }
 
@@ -2287,4 +2390,59 @@ mod net_icon_tests {
         let path = format!(r"{}/target/net_icons.png", env!("CARGO_MANIFEST_DIR"));
         assert!(crate::gfx::save_png(&path, w, h, pm.data()));
     }
+}
+
+#[test]
+#[ignore="real auto-hide layered window on a private non-input desktop"]
+fn auto_hide_overlay_does_not_reserve_or_displace(){
+    use std::time::Instant;
+    let _desktop=crate::desktop_tests::Desktop::isolated();
+    let hwnd=create_window();
+    let mut b=MenuBar::new(hwnd,false,false,false);
+    let mut cfg=crate::config::Config::default();
+    cfg.menu_bar=true;
+    cfg.menu_auto_hide=true;
+    cfg.show_input=false;
+    cfg.clock_format="custom".into();
+    cfg.clock_pattern="年".repeat(36);
+    b.configure_status(&cfg);
+    b.started=true;
+    b.place();
+    b.set_over_app(true);
+    b.sync_visibility();
+    b.shell_restarted();
+    b.ensure_reservation();
+    assert_eq!(b.bottom_px(),0);
+    assert!(!b.appbar && !unsafe{IsWindowVisible(hwnd).as_bool()});
+    for scale in [1.,1.25,1.5,2.,3.] {
+        b.dpi=scale;
+        b.screen_w=740.;
+        let base=Instant::now();
+        let mut last=0;
+        for i in 0..19{
+            let was=b.slide.visible();
+            b.slide.step(base+Duration::from_millis(16*i),true,true,false,false);
+            if !b.slide.visible(){continue}
+            if !was{b.sync_visibility();}
+            else if let Some(sf)=b.surface.as_ref(){b.slide.present(sf,hwnd);}
+            let mut r=RECT::default();
+            unsafe{GetWindowRect(hwnd,&mut r).unwrap();}
+            assert_eq!(r.top,0);
+            assert!(r.bottom>=last && r.bottom<=b.px(H));
+            last=r.bottom;
+        }
+        assert_eq!(last,b.px(H));
+        assert!(!b.appbar && unsafe{IsWindowVisible(hwnd).as_bool()});
+        assert!(b.slots.iter().any(|s|s.item==Item::Clock));
+        for (i,a) in b.slots.iter().enumerate(){
+            assert!(a.x>=0. && a.x+a.w<=b.screen_w);
+            for z in &b.slots[i+1..]{assert!(a.x+a.w<=z.x || z.x+z.w<=a.x);}
+        }
+        b.set_hidden(true);
+        assert!(b.surface.is_none() && b.period==0 && !b.appbar);
+        b.set_hidden(false);
+        assert_eq!(b.bottom_px(),0);
+        assert!(!unsafe{IsWindowVisible(hwnd).as_bool()});
+    }
+    b.shutdown();
 }

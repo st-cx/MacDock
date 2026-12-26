@@ -91,7 +91,12 @@ fn compare(d: &mut Dock, hwnd: HWND) -> f64 {
     let delta = (x + 0.5 * (left + right + 1) as f64 - t.x - t.w / 2.)
         .hypot(y + 0.5 * (top + bottom + 1) as f64 - t.y - t.h / 2.);
     if delta > 1.0 {
-        let _ = crate::gfx::save_png("target/dock-error.png", surface.w, surface.h, surface.bytes());
+        let _ = crate::gfx::save_png(
+            "target/dock-error.png",
+            surface.w,
+            surface.h,
+            surface.bytes(),
+        );
         println!(
             "marker pixels=({left},{top})..({right},{bottom}) expected origin=({},{}), width={}px",
             t.x - x,
@@ -154,7 +159,9 @@ fn rendered_icon_and_genie_target_match() {
             }
         }
     }
-    println!("Real rendered icon probes={samples}, largest center error {worst:.3} physical pixels.");
+    println!(
+        "Real rendered icon probes={samples}, largest center error {worst:.3} physical pixels."
+    );
     unsafe {
         let _ = DestroyWindow(hwnd);
         if com {
@@ -205,7 +212,12 @@ fn dock_demo() {
         draw(&mut d, p);
     }
     let sf = d.surface.as_mut().unwrap();
-    assert!(crate::gfx::save_png("target/dock-demo.png", sf.w, sf.h, sf.bytes()));
+    assert!(crate::gfx::save_png(
+        "target/dock-demo.png",
+        sf.w,
+        sf.h,
+        sf.bytes()
+    ));
     unsafe {
         let _ = DestroyWindow(hwnd);
         if com {
@@ -213,4 +225,83 @@ fn dock_demo() {
         }
     }
     POINTER.set(None);
+}
+
+#[test]
+#[ignore = "removal, reflection and material changes on a private non-input desktop"]
+fn empty_dock_and_materials() {
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    let hwnd = super::create_window();
+    for edge in ["bottom", "left", "right"] {
+        for scale in [1., 1.25, 2.] {
+            let mut d = setup(hwnd, edge, scale, 38.);
+            d.cfg.quick_actions = false;
+            d.cfg.show_trash = false;
+            d.cfg.downloads_stack = false;
+            d.cfg.reflections = true;
+            d.cfg.reduce_motion = true;
+            let mut trash = Item::new(
+                "trash".into(),
+                "Trash".into(),
+                crate::gfx::monogram("T", 48).map(Rc::new),
+                1.,
+            );
+            trash.trash = true;
+            d.items.push(trash);
+            d.fit_icons();
+            d.fit_window();
+            draw(&mut d, (-120., -120.));
+            d.hovered = Some(0);
+            d.items[0].leaving = true;
+            d.items[0].presence = 0.;
+            draw(&mut d, (-120., -120.));
+            assert!(d.items.is_empty() && d.hovered.is_none());
+            assert_eq!(d.width(|_| 1.), 0.);
+            d.fit_icons();
+            d.fit_window();
+            draw(&mut d, (-120., -120.));
+            let mut marker = Pixmap::new(96, 96).unwrap();
+            marker.fill(tiny_skia::Color::from_rgba8(255, 0, 255, 255));
+            let mut sample = Item::new("pin:test".into(), "Test".into(), Some(Rc::new(marker)), 1.);
+            sample.wins.push(marker_window(hwnd));
+            d.items.push(sample);
+            d.fit_icons();
+            d.fit_window();
+            draw(&mut d, (-120., -120.));
+            let it = &d.items[0];
+            let (x, y) = d.icon_xy(it.x, it.size, 0.);
+            let over = (x + it.size / 2., y + it.size / 2.);
+            for mode in crate::config::MATERIALS {
+                for opacity in [0., 0.43, 1.] {
+                    d.cfg.dock_material = mode.into();
+                    d.cfg.dock_opacity = opacity;
+                    d.drawn.clear();
+                    d.glass_layer = None;
+                    // An idle Dock intentionally releases its staging buffer.
+                    // Hold the test pointer over the tile to inspect its active frame.
+                    draw(&mut d, over);
+                    let sf = d.surface.as_mut().expect("hover keeps staging available");
+                    let count = sf
+                        .bytes()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| p[0] > 247 && p[1] < 8 && p[2] > 247 && p[3] > 247)
+                        .count();
+                    assert!(
+                        count > 100,
+                        "icon should remain visible {edge} {scale} {mode} {opacity}"
+                    );
+                }
+            }
+        }
+    }
+    POINTER.set(None);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com {
+            CoUninitialize();
+        }
+    }
 }

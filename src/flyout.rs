@@ -205,6 +205,7 @@ pub enum FlyEv {
 /// What a panel asks for after an input.
 pub enum Cmd {
     TrayMenu(u32),
+    NativeTray,
     None,
     Close,
     /// close and open this target (ms-settings: page, app)
@@ -328,6 +329,7 @@ fn catalog_scaling_cache_does_not_keep_apps_alive() {
 
 /// Drawing context, in DIPs relative to the panel's content box.
 pub struct Ui<'a> {
+    ime: Option<crate::ime::Caret>,
     pm: &'a mut Pixmap,
     s: f32,
     ox: f32,
@@ -352,11 +354,16 @@ pub struct Spot {
 }
 
 impl Ui<'_> {
+    /// Save this frame's cursor in physical client pixels, even on the off blink.
+    pub fn search_caret(&mut self,x:f32,y:f32,h:f32){
+        self.ime=crate::ime::Caret::at(self.ox+x,self.oy+y,h,self.s);
+    }
+
     /// Use the same type and colour pipeline for non-layered native controls.
     pub(crate) fn canvas(pm:&mut Pixmap,s:f32,draw:impl FnOnce(&mut Ui)) {
         let w=pm.width() as f32/s;
         let mut spots=Vec::new();
-        let mut ui=Ui{pm,s,ox:0.,oy:0.,mouse:None,pressed:None,spots:&mut spots,w,fs:s,still:true};
+        let mut ui=Ui{ ime: None,pm,s,ox:0.,oy:0.,mouse:None,pressed:None,spots:&mut spots,w,fs:s,still:true};
         draw(&mut ui);
     }
 
@@ -424,11 +431,12 @@ impl Ui<'_> {
         let n0 = self.spots.len();
         let inside = |p: &(f32, f32)| p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h;
         {
-            let mut ui = Ui {
+            let mut ui = Ui { ime: None,
                 pm: &mut pm, s, ox: self.ox - dx0 / s, oy: self.oy - dy0 / s, mouse: self.mouse.filter(inside),
                 pressed: self.pressed, spots: &mut *self.spots, w: self.w, fs: self.fs, still: self.still,
             };
             f(&mut ui);
+            if let Some(c)=ui.ime{self.ime=Some(c.moved(dx0 as i32,dy0 as i32));}
         }
         let added: Vec<Spot> = self.spots.drain(n0..).collect();
         for sp in added {
@@ -853,6 +861,7 @@ pub trait Content {
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::ime::event(h,msg,wp,lp.0);
     let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
         WM_MOUSEMOVE => push(Ev::Fly(h.0 as isize, FlyEv::Move(x, y))),
@@ -872,11 +881,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(1); // handled, so the driver doesn't fall back to other messages
         }
         WM_CHAR => {
-            if let Some(c) = char::from_u32(wp.0 as u32) {
+            if let Some(c) = crate::ime::character(h,wp.0) {
                 push(Ev::Fly(h.0 as isize, FlyEv::Char(c)));
             }
             return LRESULT(0);
         }
+        WM_KEYDOWN if crate::ime::composing(h)=>return DefWindowProcW(h,msg,wp,lp),
         WM_KEYDOWN => push(Ev::Fly(h.0 as isize, FlyEv::Key(wp.0 as u32))),
         WM_ACTIVATE if (wp.0 & 0xFFFF) == 0 => push(Ev::Fly(h.0 as isize, FlyEv::Deactivated)),
         WM_TIMER if wp.0==TIMER_EXIT => {fade_tick(h);return LRESULT(0);}
@@ -1380,9 +1390,11 @@ impl Flyout {
         let z = 1.0 + 0.08 * (1.0 - e);
         let (ox, oy) = (sw as f32 / 2.0 * (1.0 - z) / (s * z), sh as f32 / 2.0 * (1.0 - z) / (s * z));
         let mut spots = Vec::new();
+        let caret;
         {
-            let mut ui = Ui { pm: frame, s: s * z, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: sw as f32 / s, fs: s, still: e >= 1.0 };
+            let mut ui = Ui { ime: None, pm: frame, s: s * z, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: sw as f32 / s, fs: s, still: e >= 1.0 };
             self.content.draw(&mut ui);
+            caret=ui.ime;
         }
         self.spots = spots;
         self.view = (s, 0.0, 0.0);
@@ -1393,6 +1405,7 @@ impl Flyout {
         let Some(sf) = self.surface.as_mut() else { return };
         sf.bytes().copy_from_slice(frame.data());
         sf.present_alpha(self.hwnd, 0, 0, (e * 255.0).round().clamp(1.0, 255.0) as u8);
+        crate::ime::place(self.hwnd,caret);
     }
 
     /// The glass window: what is on screen behind it, blurred and bent at the rim like a lens, with a dark tint
@@ -1473,9 +1486,11 @@ impl Flyout {
         let mut spots = Vec::new();
         let t = if motion() && self.content.motion() { self.born.elapsed().as_secs_f32() } else { 1.0 };
         let opening = t * 1000.0 < GLASS_IN_MS;
+        let mut caret;
         {
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
+            let mut ui = Ui { ime: None, pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
             self.content.draw(&mut ui);
+            caret=ui.ime;
         }
         self.spots = spots;
         self.view = (s, ox, oy);
@@ -1486,6 +1501,7 @@ impl Flyout {
             let a = crate::gfx::reveal(t / 0.16);
             if let Some(mut out) = Pixmap::new(pw, ph) {
                 let (ax, ay) = (pw as f32 / 2.0, (MARGIN + panel_h / 2.0) * s);
+                caret=caret.map(|c|c.zoom(ax,ay,z));
                 let paint = PixmapPaint { opacity: a, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
                 out.draw_pixmap(0, 0, pm.as_ref(), &paint, Transform::from_row(z, 0.0, 0.0, z, ax - ax * z, ay - ay * z), None);
                 pm = out;
@@ -1497,6 +1513,7 @@ impl Flyout {
         if let Some(sf) = self.surface.as_mut() {
             sf.bytes().copy_from_slice(pm.data());
             sf.present(self.hwnd, x, y);
+            crate::ime::place(self.hwnd,caret);
         }
     }
 
@@ -1531,7 +1548,7 @@ impl Flyout {
         }else{loop {
             let Some(mut scratch)=Pixmap::new(pw,rows) else {return};
             let mut hits=Vec::new();
-            let mut ui=Ui{pm:&mut scratch,s,ox,oy,mouse:self.mouse,pressed:self.press,spots:&mut hits,w:cw,fs:s,still:true};
+            let mut ui=Ui{ ime: None,pm:&mut scratch,s,ox,oy,mouse:self.mouse,pressed:self.press,spots:&mut hits,w:cw,fs:s,still:true};
             let ch=self.content.draw(&mut ui);
             if self.pointer_light() {ui.panel_light(padx,pady,ch);}
             if rows<ph_max && ((ch+2.*oy)*s).ceil() as u32>rows {
@@ -1634,9 +1651,10 @@ impl Flyout {
         }
         let oy = oy - self.scroll;
         let foreground=foreground.filter(|_|self.overflow==0.);
+        let mut caret=None;
         if foreground.is_none() {
             spots.clear();
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
+            let mut ui = Ui { ime: None, pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
             if self.overflow > 0.0 {
                 // clipped to the panel, its edges fading where more is to scroll to
                 let (sc, ov) = (self.scroll, self.overflow);
@@ -1648,6 +1666,7 @@ impl Flyout {
             } else {
                 self.content.draw(&mut ui);
             }
+            caret=ui.ime;
         }
         self.spots = spots;
         self.view = (s, ox, oy);
@@ -1682,6 +1701,7 @@ impl Flyout {
             let src = &pm.data()[..(pw * total_h * 4) as usize];
             sf.bytes().copy_from_slice(src);
             sf.present(self.hwnd, x, y);
+            crate::ime::place(self.hwnd,caret);
         }
     }
 
@@ -1694,10 +1714,12 @@ impl Flyout {
         let ox = (sw as f32 / s - w) / 2.0 + padx;
         let oy = (sh as f32 / s - panel_h) / 2.0 + pady;
         let mut spots = Vec::new();
+        let caret;
         {
             let cw = w - 2.0 * padx;
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
+            let mut ui = Ui { ime: None, pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
             self.content.draw(&mut ui);
+            caret=ui.ime;
         }
         self.spots = spots;
         self.view = (s, ox, oy);
@@ -1709,6 +1731,7 @@ impl Flyout {
         if let Some(sf) = self.surface.as_mut() {
             sf.bytes().copy_from_slice(pm.data());
             sf.present(self.hwnd, 0, 0);
+            crate::ime::place(self.hwnd,caret);
         }
     }
 }
@@ -1721,7 +1744,7 @@ pub fn snapshot_stage(content: &mut dyn Content, w: f32, h: f32, s: f32) -> (u32
     let back = stage_backdrop(pw, ph);
     let mut pm = (*back).clone();
     let mut spots = Vec::new();
-    let mut ui = Ui { pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w, fs: s, still: true };
+    let mut ui = Ui { ime: None, pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w, fs: s, still: true };
     content.draw(&mut ui);
     (pw, ph, pm.data().to_vec())
 }
@@ -1741,7 +1764,7 @@ pub fn snapshot_glass(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) 
     }
     let mut pm = Flyout::glass_body(&bg,pw,ph,w,panel_h,s).unwrap();
     let mut spots = Vec::new();
-    let mut ui = Ui { pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
+    let mut ui = Ui { ime: None, pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
     content.draw(&mut ui);
     // on a mid-grey so the shadow and the rim show
     let mut out = Pixmap::new(pw, ph).unwrap();
@@ -1762,7 +1785,7 @@ pub fn pointer_preview(content:&mut dyn Content,s:f32,mouse:Option<(f32,f32)>,pr
     let pw = (content.width()*s).ceil() as u32;
     let mut layer=Pixmap::new(pw,(800.*s) as u32).unwrap();
     let mut spots=Vec::new();
-    let mut ui=Ui{pm:&mut layer,s,ox:MARGIN+px,oy:MARGIN+py,
+    let mut ui=Ui{ ime: None,pm:&mut layer,s,ox:MARGIN+px,oy:MARGIN+py,
         mouse,pressed,spots:&mut spots,w:w-2.*px,fs:s,still:true};
     let ch=content.draw(&mut ui);
     ui.panel_light(px,py,ch);
@@ -1791,7 +1814,7 @@ pub fn snapshot(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
     let mut spots = Vec::new();
     let mut scratch = Pixmap::new(pw, (1200.0 * s) as u32).unwrap();
     let ch = {
-        let mut ui = Ui { pm: &mut scratch, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
+        let mut ui = Ui { ime: None, pm: &mut scratch, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
         content.draw(&mut ui)
     };
     let panel_h = ch + 2.0 * pady;
@@ -1804,7 +1827,7 @@ pub fn snapshot(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
         paint.anti_alias = true;
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
-    let mut ui = Ui { pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
+    let mut ui = Ui { ime: None, pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
     content.draw(&mut ui);
     (pw, ph, pm.data().to_vec())
 }
@@ -1816,7 +1839,7 @@ fn smooth_labels_measure_the_text_that_is_drawn() {
     for s in [1.0, 1.25, 1.5, 2.0] {
         let mut pm = Pixmap::new(500, 80).unwrap();
         let mut spots = Vec::new();
-        let mut ui = Ui { pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 200.0, fs: s, still: true };
+        let mut ui = Ui { ime: None, pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 200.0, fs: s, still: true };
         let chip = "开发工具";
         assert_eq!(ui.smooth_label_mid(8.0, 14.0, chip, 14.0, white(255), None), ui.smooth_label_width(chip, 14.0));
         let limit = ui.smooth_label_width("应用 A…", 17.0);

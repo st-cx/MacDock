@@ -89,12 +89,22 @@ pub enum Key {
     MenuBarFullscreen,
     /// Alt+` cycles through an app's windows while the switcher is on
     AltBacktick,
+    RestoreMs,
+    PlateOpacity,
+    DockMaterial,
+    Reflections,
+    ShowTrash,
+    ConfirmClose,
+    BarAutoHide,
+    InputState,
+    ClockFormat,
 }
 
 pub enum Change {
     /// a switch (value 0/1), a slider value or a choice; `done` is false while a slider is still being dragged
     Set(Key, f64, bool),
     Pins(Vec<String>),
+    ClockPattern(String),
     ResetAnimations,
     /// every setting in this window back to its default (pinned apps, icons and widget layout stay)
     ResetAll,
@@ -114,7 +124,9 @@ const PREVIEWS: [&str; 2] = ["fan", "picker"];
 const PREVIEW_NAMES: [&str; 2] = ["Fan", "Previews"];
 const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
-const CHOICES: [Key; 7] = [Key::Snow, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview, Key::MenuLogo];
+const MATERIAL_NAMES:[&str;3]=["Glass","Frosted","Solid"];
+const CLOCK_NAMES:[&str;6]=["Automatic","24-hour","With seconds","12-hour","Date and time","Custom format"];
+const CHOICES: [Key; 8] = [Key::Snow, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview, Key::MenuLogo, Key::DockMaterial];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
@@ -124,6 +136,7 @@ const CUSTOM_RGB: f64 = 1000.0;
 
 /// Write a change into a config. Returns false if nothing changed.
 pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
+    if !v.is_finite(){return false;}
     let on = v >= 0.5;
     let before = (c.icon_size, c.magnify, c.genie_ms, c.magnify_speed, c.hide_delay_ms, c.hide_speed, c.dock_gap);
     let flag = match k {
@@ -134,6 +147,25 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::Magnify => {
             c.magnify = ((v * 20.0).round() / 20.0).clamp(config::MAGNIFY.0, config::MAGNIFY.1);
             None
+        }
+        Key::BarAutoHide=>Some(&mut c.menu_auto_hide),
+        Key::InputState=>Some(&mut c.show_input),
+        Key::ShowTrash=>Some(&mut c.show_trash),
+        Key::ConfirmClose=>Some(&mut c.confirm_close),
+        Key::Reflections=>Some(&mut c.reflections),
+        Key::ClockFormat | Key::DockMaterial=>{
+            let (slot,opts)=if k==Key::ClockFormat{(&mut c.clock_format,config::CLOCKS.as_slice())}else{(&mut c.dock_material,config::MATERIALS.as_slice())};
+            let Some(next)=opts.get(v.round() as usize) else{return false;};
+            if slot==next{return false}
+            *slot=(*next).into();return true;
+        }
+        Key::PlateOpacity=>{
+            let next=(v.clamp(0.,1.)*100.).round()/100.;
+            return std::mem::replace(&mut c.dock_opacity,next)!=next;
+        }
+        Key::RestoreMs=>{
+            let next=((v / 10.0).round() * 10.0).clamp(config::GENIE_MS.0, config::GENIE_MS.1);
+            return std::mem::replace(&mut c.restore_ms,next)!=next;
         }
         Key::GenieMs => {
             c.genie_ms = ((v / 10.0).round() * 10.0).clamp(config::GENIE_MS.0, config::GENIE_MS.1);
@@ -291,6 +323,8 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
 pub fn reset_animations(c: &mut Config) {
     let d = Config::default();
     c.genie_ms = d.genie_ms;
+    c.restore_ms = d.restore_ms;
+    c.attention_repeat=d.attention_repeat;
     c.magnify_speed = d.magnify_speed;
     c.hide_delay_ms = d.hide_delay_ms;
     c.hide_speed = d.hide_speed;
@@ -348,6 +382,7 @@ enum Row {
     Choice(Key, &'static str, &'static [&'static str]),
     /// grey explanation under the rows above
     Note(&'static str),
+    Pattern,
     /// colour dots for a choice, the last one opening the colour picker
     Swatches(Key, &'static str),
 }
@@ -382,6 +417,9 @@ const ID_CHOICE: u32 = 200; // 200 + option index
 const ID_LANGUAGE: u32 = 113;
 const ID_FONT: u32 = 114;
 const ID_DOCK_POS: u32 = 115;
+const ID_CLOCK_FORMAT:u32=117;
+const ID_PATTERN:u32=118;
+const ID_PATTERN_SAVE:u32=119;
 
 const W: f32 = 768.0;
 const COL_GAP: f32 = 30.0;
@@ -394,8 +432,8 @@ const INSET: f32 = 16.0;
 const TITLE_H: f32 = 22.0;
 
 /// Navigation order and localized titles.
-const PANES: [&str; 7] = ["Dock", "Menu Bar", "Desktop", "General", "Appearance", "Apps & pins", "Motion"];
-const NAV: [usize; PANES.len()] = [0, 4, 6, 1, 5, 2, 3];
+const PANES: [&str; 9] = ["Dock", "Menu Bar", "Desktop", "General", "Appearance", "Apps & pins", "Motion", "Material", "Clock & input"];
+const NAV: [usize; PANES.len()] = [0, 4, 7, 6, 1, 8, 5, 2, 3];
 const ID_PANE: u32 = 120; // 120 + page
 const SIDE_W: f32 = 170.0;
 /// Reserve enough space for all twelve Dock switches at the same window height.
@@ -433,19 +471,19 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
         1 => {
             let mut bar=vec![S(MenuBar,"Menu bar")];
             if c.menu_bar {
-                bar.push(S(MenuBarFullscreen,"Keep menu bar over non-exclusive full screen"));
-                bar.push(S(BatteryPct,"Battery percentage"));
+                if !c.menu_auto_hide {bar.push(S(MenuBarFullscreen,"Keep menu bar over non-exclusive full screen"));}
+                bar.push(S(BarAutoHide,"Auto-hide the menu bar"));
                 bar.push(S(TrayIcons,"Background apps button"));
                 bar.push(S(InlineTray,"Show background app icons"));
-                bar.push(S(ShowVolume,"Volume control"));
-                bar.push(S(NetSpeed,"Show network speed"));
+                if c.menu_auto_hide {
+                    bar.push(Row::Note("Move to the top edge to reveal the menu bar without moving windows."));
+                }
             }
             v.push(("Status area",bar));
             if c.menu_bar {
-                v.push(("Menu appearance", vec![
-                    Row::Choice(MenuLogo, "Menu icon", &["Windows", "Apple", "Choose image…"]),
-                    S(MenuBarSolid, "Solid bar over maximized windows"),
-                ]));
+                let mut look=vec![Row::Choice(MenuLogo, "Menu icon", &["Windows", "Apple", "Choose image…"])];
+                if !c.menu_auto_hide {look.push(S(MenuBarSolid, "Solid bar over maximized windows"));}
+                v.push(("Menu appearance",look));
             }
             v.push(("Windows taskbar",vec![S(HideTaskbar,"Hide the Windows taskbar")]));
         }
@@ -469,13 +507,35 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 Row::Menu(DockPosition, "Position on screen", &POS_NAMES),
                 Row::Note("Hold Ctrl and scroll over the Dock to resize the icons."),
             ]));
-            let mut rows = vec![Row::Choice(DockTint, "Glass tint", &TINT_NAMES)];
+            v.push(("Icons",vec![S(Tiles,"Use rounded icon tiles"),S(Reflections,"Reflect icons on the Dock")]));
+        }
+        7 => {
+            let mut rows=vec![Row::Choice(DockMaterial,"Background",&MATERIAL_NAMES),
+                Row::Slider(PlateOpacity,"Background opacity",0.,1.),
+                Row::Choice(DockTint,"Glass tint",&TINT_NAMES)];
+
             if c.dock_tint == "color" { rows.push(Row::Swatches(DockTintColor, "Colour")); }
             if c.dock_tint != "none" { rows.push(Row::Slider(DockTintStrength, "Tint strength", 0., 1.)); }
-            rows.extend([S(LiveGlass, "Show live windows through glass"), S(Tiles, "Use rounded icon tiles")]);
+            if c.dock_material!="solid" {rows.push(S(LiveGlass, "Show live windows through glass"));}
+            rows.push(Row::Note("Opacity changes the background only. Icons and labels stay visible."));
             v.push(("Material", rows));
         }
+        8 => {
+            if c.menu_bar{
+                let mut clock=vec![Row::Menu(ClockFormat,"Clock format",&CLOCK_NAMES)];
+                if c.clock_format=="custom"{
+                    clock.push(Row::Pattern);
+                    clock.push(Row::Note("Use yyyy MM dd ddd HH hh mm ss tt. Enter saves, Esc cancels."));
+                }
+                v.push(("Menu bar clock",clock));
+                v.push(("Status area",vec![S(InputState,"Show input method and mode"),S(ShowVolume,"Volume control"),
+                    S(NetSpeed,"Show network speed"),S(BatteryPct,"Battery percentage")]));
+            }else{
+                v.push(("Status area",vec![Row::Note("Enable the menu bar to configure the clock and input method.")]));
+            }
+        }
         5 => {
+            v.push(("Dock items",vec![S(ShowTrash,"Show Recycle Bin"),S(ConfirmClose,"Confirm before closing or quitting apps")]));
             v.push(("Apps", vec![Row::Choice(LaunchpadStyle, "Launchpad", &STYLE_NAMES),
                 Row::Choice(WindowPreview, "Window previews", &PREVIEW_NAMES)]));
             if c.menu_bar {
@@ -491,6 +551,8 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             v.push(("Animation",vec![
                 S(Genie,"Animate minimize and restore"),
                 Row::Slider(GenieMs,"Minimize duration", config::GENIE_MS.0, config::GENIE_MS.1),
+                Row::Slider(RestoreMs,"Restore duration",config::GENIE_MS.0,config::GENIE_MS.1),
+                S(BounceUntilOpened,"Bounce until opened"),
                 Row::Slider(MagnifySpeed,"Magnification speed", config::SPEED.0, config::SPEED.1),
                 S(LaunchBounce,"Bounce icons while apps open"), S(ReduceMotion,"Reduce motion"),
             ]));
@@ -556,13 +618,24 @@ pub struct Settings {
     started: [bool; 3],
     /// "Reset to Defaults" was clicked once: the next click on it resets
     confirm_reset: bool,
+    editing_clock: Option<String>,
+    clock_selected: bool,
     /// the sidebar page shown
     pane: usize,
 }
 
 impl Settings {
+    fn save_clock(&mut self) {
+        let Some(text)=self.editing_clock.as_ref() else{return};
+        let Some(value)=config::clock_pattern(text) else{return};
+        self.editing_clock=None;
+        self.clock_selected=false;
+        self.cfg.clock_pattern=value.clone();
+        push(Ev::Settings(Change::ClockPattern(value)));
+    }
+
     pub fn new(cfg: &Config) -> Settings {
-        Settings { updates:false, pins:PinBrowser::default(), claude_login:claude_login_present(), cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
+        Settings { editing_clock:None, clock_selected:false, updates:false, pins:PinBrowser::default(), claude_login:claude_login_present(), cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
     }
 
     /// The restart-only settings this process is actually running with.
@@ -686,9 +759,9 @@ impl Settings {
                     format!("{v:.2}×")
                 }
             }
-            Key::GenieMs | Key::HideDelay => crate::i18n::fmt!("{:.2} s", "{:.2} 秒", v / 1000.0),
+            Key::GenieMs | Key::RestoreMs | Key::HideDelay => crate::i18n::fmt!("{:.2} s", "{:.2} 秒", v / 1000.0),
             Key::MagnifySpeed | Key::HideSpeed => format!("{v:.2}×"),
-            Key::DockTintStrength => format!("{:.0}%", v * 100.0),
+            Key::DockTintStrength | Key::PlateOpacity => format!("{:.0}%", v * 100.0),
             Key::WidgetFrost => format!("{v:.0}%"),
             _ => String::new(),
         }
@@ -702,8 +775,8 @@ impl Settings {
             Key::Magnify => config::MAGNIFY,
             Key::DockGap => config::DOCK_GAP,
             Key::WidgetFrost => (0., 100.),
-            Key::DockTintStrength => (0., 1.),
-            Key::GenieMs => config::GENIE_MS,
+            Key::DockTintStrength | Key::PlateOpacity => (0., 1.),
+            Key::GenieMs | Key::RestoreMs => config::GENIE_MS,
             Key::MagnifySpeed | Key::HideSpeed => config::SPEED,
             Key::HideDelay => config::HIDE_DELAY_MS,
             _ => return None,
@@ -744,7 +817,7 @@ impl Settings {
             .map(|r| match r {
                 Row::Switch(..) => SWITCH_H,
                 Row::Slider(..) => SLIDER_H,
-                Row::Dropdown(_) | Row::Menu(..) | Row::Choice(..) | Row::Swatches(..) => CHOICE_H,
+                Row::Pattern | Row::Dropdown(_) | Row::Menu(..) | Row::Choice(..) | Row::Swatches(..) => CHOICE_H,
                 Row::Note(s) => note_h(ui, t(s), w),
             })
             .sum();
@@ -788,6 +861,34 @@ impl Settings {
                     slider(ui, id_of(k), x + INSET, ry + 30.0, w - 2.0 * INSET, f);
                     ry += SLIDER_H;
                 }
+                Row::Pattern=>{
+                    let cy=ry+CHOICE_H/2.;
+                    let left=x+INSET;
+                    let field=w-2.*INSET-86.;
+                    let active=self.editing_clock.is_some();
+                    let hover=ui.hit(ID_PATTERN,left,cy-15.,field,30.);
+                    ui.fill(left,cy-15.,field,30.,8.,white(if active||hover{40}else{19}));
+                    if active {ui.outline(left,cy-15.,field,30.,8.,1.25,(82,157,255,232));}
+                    let value=self.editing_clock.as_ref().unwrap_or(&self.cfg.clock_pattern);
+                    let mut shown=value.as_str();
+                    if active && !self.clock_selected{
+                        while ui.text_w(shown,13.,500)>field-22. {
+                            let Some(ch)=shown.chars().next() else{break};
+                            shown=&shown[ch.len_utf8()..];
+                        }
+                    }
+                    if active && self.clock_selected {
+                        ui.fill(left+7.,cy-10.,(ui.text_w(shown,13.,500)+5.).min(field-14.),20.,3.,(30,118,242,197));
+                    }
+                    let width=ui.text_mid(left+9.,cy,shown,13.,500,white(245),field-22.);
+                    if active {
+                        let dx=left+11.+width.min(field-22.);
+                        ui.fill(dx,cy-8.,1.5,16.,0.,(111,181,255,255));
+                        ui.search_caret(dx,cy-8.,16.);
+                    }
+                    button(ui,ID_PATTERN_SAVE,left+field+8.,cy-15.,78.,t(if active{"Apply"}else{"Edit"}),active);
+                    ry+=CHOICE_H;
+                }
                 Row::Menu(key, caption, opts) => {
                     let selected = (self.value(key) as usize).min(opts.len() - 1);
                     let cy = ry + CHOICE_H / 2.0;
@@ -795,7 +896,7 @@ impl Settings {
                     let name = t(opts[selected]);
                     let width = 132.0;
                     let left = x + w - INSET - width;
-                    let hover = ui.hit(ID_DOCK_POS, left, cy - 13.0, width, 26.0);
+                    let hover = ui.hit(if key==Key::ClockFormat {ID_CLOCK_FORMAT}else{ID_DOCK_POS}, left, cy - 13.0, width, 26.0);
                     ui.fill(left, cy - 13.0, width, 26.0, 7.0, white(if hover { 0x42 } else { 0x28 }));
                     ui.text_mid(left + 10.0, cy, name, 12.0, 500, white(0xEB), width - 36.0);
                     ui.glyph(left + width - 14.0, cy, '\u{E70D}', 10.0, white(0xC0));
@@ -898,6 +999,15 @@ fn value_of(c: &Config, k: Key) -> f64 {
     match k {
         Key::IconSize => c.icon_size,
         Key::Magnify => c.magnify,
+        Key::BarAutoHide=>b(c.menu_auto_hide),
+        Key::InputState=>b(c.show_input),
+        Key::ShowTrash=>b(c.show_trash),
+        Key::ConfirmClose=>b(c.confirm_close),
+        Key::Reflections=>b(c.reflections),
+        Key::PlateOpacity=>c.dock_opacity,
+        Key::DockMaterial=>config::MATERIALS.iter().position(|v|*v==c.dock_material).unwrap_or(0) as f64,
+        Key::ClockFormat=>config::CLOCKS.iter().position(|v|*v==c.clock_format).unwrap_or(0) as f64,
+        Key::RestoreMs=>c.restore_ms,
         Key::GenieMs => c.genie_ms,
         Key::MagnifySpeed => c.magnify_speed,
         Key::HideDelay => c.hide_delay_ms,
@@ -965,7 +1075,9 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 60] = [
+const ALL: [Key; 69] = [
+    Key::BarAutoHide, Key::InputState, Key::ShowTrash, Key::ConfirmClose, Key::Reflections,
+    Key::PlateOpacity, Key::DockMaterial, Key::ClockFormat, Key::RestoreMs,
     Key::QuickActions, Key::WheelVolume, Key::MenuLogo, Key::ShowVolume, Key::NetSpeed, Key::InlineTray, Key::WidgetFrost,
     Key::StageSidebar,
     Key::StageIconsOnly,
@@ -1020,22 +1132,19 @@ pub(crate) fn button_red(ui: &mut Ui, id: u32, x: f32, y: f32, w: f32, text: &st
     ui.text_mid(x + (w - tw) / 2.0, y + 15.0, text, 13.0, 500, white(0xFF), 0.0);
 }
 
-/// Close, minimize, zoom: macOS window buttons at the left of the title row, their marks shown on hover.
+/// Keep the three window actions legible before the first hover.
 pub(crate) fn traffic_lights(ui: &mut Ui, cy: f32) {
     const R: f32 = 6.0;
     const STEP: f32 = 20.0;
     let x0 = 2.0 + R;
-    // one hover for the group, like macOS: all three marks show together
+    // Increase contrast on hover.
     let over: Vec<bool> = (0..3).map(|i| ui.hit(ID_CLOSE + i, x0 + i as f32 * STEP - R - 2.0, cy - R - 3.0, 2.0 * R + 4.0, 2.0 * R + 6.0)).collect();
     let hov = over.iter().any(|&h| h);
     let colors = [(0xFF, 0x5F, 0x57, 255), (0xFE, 0xBC, 0x2E, 255), (0x28, 0xC8, 0x40, 255)];
-    let mark = (0x4D, 0x00, 0x00, 0xCC);
+    let mark = (0x25, 0x12, 0x09, if hov {0xFF}else{0xC8});
     for (i, c) in colors.iter().enumerate() {
         let cx = x0 + i as f32 * STEP;
         ui.circle(cx, cy, R, *c);
-        if !hov {
-            continue;
-        }
         let d = 2.6;
         match i {
             0 => {
@@ -1159,6 +1268,7 @@ impl Content for Settings {
             self.pins.pending = None;
             self.pins.rows.clear();
         }
+        if !c.menu_bar || c.clock_format!="custom"{self.editing_clock=None;}
         self.cfg=c.clone();
     }
     fn width(&self) -> f32 {
@@ -1192,7 +1302,7 @@ impl Content for Settings {
         miniature(ui,(SIDE_W-139.)/2.,53.,&self.cfg,self.pane);
         let brand="MacDock";
         ui.text_mid((SIDE_W-ui.text_w(brand,18.,650))*0.5,160.,brand,18.,650,white(252),SIDE_W);
-        let mut sy=193.;
+        let mut sy=186.;
         for i in NAV {
             let name = PANES[i];
             let current=i==self.pane;
@@ -1222,12 +1332,14 @@ impl Content for Settings {
                 }
                 4=>ui.glyph(21.,cy,'\u{E790}',18.,col),
                 5=>ui.glyph(21.,cy,'\u{E71D}',17.,col),
+                7=>ui.glyph(21.,cy,'\u{E81E}',17.,col),
+                8=>ui.glyph(21.,cy,'\u{E917}',17.,col),
                 6=>ui.glyph(21.,cy,'\u{E916}',17.,col),
                 _=>ui.glyph(21.,cy,'\u{E713}',18.,col),
             }
             ui.text_mid(42.,cy,t(name),14.,if current{600}else{450},white(if current{255}else{225}),SIDE_W-48.);
             if i==3 && crate::update::available(){ui.circle(SIDE_W-15.,cy,4.,(255,168,86,255));}
-            sy+=41.;
+            sy+=39.;
         }
         if due {
             let msg = t("Restart Dock to apply the marked settings.");
@@ -1240,7 +1352,7 @@ impl Content for Settings {
         let x=SIDE_W+COL_GAP;
         let pw=cw-x;
         let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts",
-            "Preview size, magnification and glass", "Choose apps and window previews", "Tune animation and auto-hide timing"];
+            "Preview size, magnification and glass", "Choose apps and window previews", "Tune animation and auto-hide timing", "Glass, colour and transparency", "Time, language and status items"];
         if self.pane==3 && !self.updates {
             let label=if crate::update::available(){"Update available"}else{"Check for updates"};
             let width=(ui.text_w(t(label),13.,500)+72.).clamp(166.,pw*0.49);
@@ -1270,6 +1382,25 @@ impl Content for Settings {
         }
         let bw=(pw-12.)/2.;
         match self.pane{
+            8 if self.cfg.menu_bar=>{
+                let raw=self.editing_clock.as_deref().unwrap_or(&self.cfg.clock_pattern);
+                let pattern=config::clock_pattern(raw);
+                let is_valid=pattern.is_some()||self.cfg.clock_format!="custom";
+                let text=if is_valid{
+                    crate::menubar::clock::now(&self.cfg.clock_format,pattern.as_deref().unwrap_or(""))
+                }else{t("Enter a time format").to_owned()};
+                ui.text(x+6.,y,t("Preview"),12.5,600,(207,220,242,211),pw);
+                y+=22.;
+                if let Some(path)=crate::gfx::rrect(x,y,pw,56.,14.) {
+                    ui.gradient(&path,(x,y),(x+pw,y+45.),&[(0.,(68,107,183,108)),(1.,(75,63,120,103))]);
+                }
+                ui.outline(x,y,pw,56.,14.,0.8,white(31));
+                ui.glyph(x+26.,y+28.,'\u{E917}',20.,(160,201,255,255));
+                let mut size=19.;
+                while size>12. && ui.text_w(&text,size,540)>pw-69. { size-=1.; }
+                ui.text_mid(x+50.,y+28.,&text,size,540,if is_valid{white(252)}else{(252,173,150,255)},pw-66.);
+                y+=62.;
+            }
             5 => {
                 action(ui,ID_IMPORT,x,y,bw,'\u{E8B7}',"Import taskbar pins…",false);
                 action(ui,ID_ADD_EXE,x+bw+12.,y,bw,'\u{E710}',"Add portable app…",false);
@@ -1338,6 +1469,7 @@ impl Content for Settings {
                 return Cmd::None;
             }
             ID_LANGUAGE => (Key::Language, LANGUAGES.iter().map(|&(_, name)| t(name)).collect()),
+            ID_CLOCK_FORMAT => { self.editing_clock=None; (Key::ClockFormat,CLOCK_NAMES.iter().copied().map(t).collect()) },
             ID_DOCK_POS => (Key::DockPosition, POS_NAMES.iter().copied().map(t).collect()),
             ID_FONT => (Key::InterfaceFont, (0..crate::gfx::interface_fonts().len()).map(font_name).collect()),
             _ if id == ID_CHOICE + 10 * CHOICES.iter().position(|&k| k == Key::DockTintColor).unwrap() as u32 + TINT_CUSTOM as u32 => {
@@ -1388,7 +1520,45 @@ impl Content for Settings {
         Cmd::None
     }
 
+    fn key(&mut self,vk:u32)->Cmd{
+        if vk==0x2e && self.clock_selected {
+            if let Some(pattern)=self.editing_clock.as_mut(){pattern.clear();self.clock_selected=false;}
+        }
+        Cmd::None
+    }
+    fn char(&mut self,c:char)->Cmd{
+        if let Some(pattern)=self.editing_clock.as_mut(){
+            match c {
+                '\r'=>self.save_clock(),
+                '\u{1}'=>self.clock_selected=true,
+                '\u{8}'=>{
+                    if self.clock_selected{pattern.clear();self.clock_selected=false;}else{pattern.pop();}
+                }
+                c if !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')=>{
+                    if self.clock_selected{pattern.clear();self.clock_selected=false;}
+                    if pattern.chars().count()<36{pattern.push(c);}
+                }
+                _=>{}
+            }
+        }
+        Cmd::None
+    }
+    fn escape(&mut self)->Cmd{
+        if self.editing_clock.take().is_some(){Cmd::None}else{Cmd::Close}
+    }
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
+        if id==ID_PATTERN||id==ID_PATTERN_SAVE {
+            if self.pane==8 && self.cfg.menu_bar && self.cfg.clock_format=="custom" {
+                if id==ID_PATTERN_SAVE && self.editing_clock.is_some(){self.save_clock();}
+                else if self.editing_clock.is_none(){
+                    self.editing_clock=Some(self.cfg.clock_pattern.clone());
+                    self.clock_selected=true;
+                }else{self.clock_selected=false;}
+            }
+            return Cmd::None;
+        }
+        if (ID_PANE..ID_PANE+PANES.len() as u32).contains(&id) {self.editing_clock=None;}
+
         // a second click on Reset to Defaults confirms it; anything else in between cancels
         let confirming = std::mem::take(&mut self.confirm_reset);
         match id {
@@ -1414,6 +1584,8 @@ impl Content for Settings {
             }
             ID_RESET_ALL if !confirming => self.confirm_reset = true,
             ID_RESET_ALL => {
+                self.editing_clock=None;
+                self.cfg.clock_pattern=config::CLOCK_DEFAULT.into();
                 for (k, v) in defaults_differing(&self.cfg) {
                     apply(&mut self.cfg, k, v);
                 }
@@ -1545,6 +1717,30 @@ mod tests {
     }
 
     #[test]
+    fn custom_clock_edits_apply_only_when_confirmed(){
+        let mut c=Config::default();
+        c.menu_bar=true;
+        c.clock_format="custom".into();
+        let mut s=Settings::new(&c);
+        s.click(ID_PANE+8,0.);
+        s.click(ID_PATTERN,0.);
+        s.char('a');
+        assert_eq!(s.editing_clock.as_deref(),Some("a"));
+        assert!(matches!(s.escape(),Cmd::None));
+        assert_eq!(s.cfg.clock_pattern,config::CLOCK_DEFAULT);
+        s.click(ID_PATTERN_SAVE,0.);
+        s.char('\u{8}');
+        s.char('\r');
+        assert!(s.editing_clock.is_some());
+        for ch in "HH时mm分".chars(){s.char(ch);}
+        s.char('\r');
+        assert!(s.editing_clock.is_none());
+        assert_eq!(s.cfg.clock_pattern,"HH时mm分");
+        let last=crate::EVENTS.with(|q|q.borrow_mut().pop());
+        assert!(matches!(last,Some(Ev::Settings(Change::ClockPattern(p))) if p=="HH时mm分"));
+        assert!(matches!(s.escape(),Cmd::Close));
+    }
+    #[test]
     fn dock_gap_rounds_and_clamps() {
         let mut c = Config::default();
         assert_eq!(c.dock_gap, 5.0, "use the calibrated bottom inset");
@@ -1573,7 +1769,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,9,4,8,2,2,3].into_iter().enumerate(){
+        for (page,count) in [12,7,4,8,2,4,4,1,4].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1591,7 +1787,7 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),40);
+        assert_eq!(seen.len(),46);
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }
@@ -1701,6 +1897,38 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "offscreen layout and hit targets for expanded settings"]
+    fn expanded_settings(){
+        for lang in ["zh-CN","en","id"]{
+            crate::i18n::set(lang);
+            let mut c=Config::default();
+            c.menu_bar=true;c.menu_auto_hide=true;c.dock_tint="color".into();
+            c.clock_format="custom".into();c.clock_pattern="yyyy年MM月dd日 ddd HH:mm:ss".into();
+            c.ai_usage=true;c.claude_usage_oauth=true;c.app_switcher=true;
+            let mut s=Settings::new(&c);
+            s.claude_login=false;
+            for page in [1,5,7,8]{
+                s.click(ID_PANE+page,0.);
+                if page==8{s.click(ID_PATTERN,0.);}
+                for scale in [1.,1.25,1.5,1.75,2.]{
+                    let (_,spots)=crate::flyout::pointer_preview(&mut s,scale,None,None);
+                    for (i,a) in spots.iter().enumerate(){
+                        assert!(a.y+a.h<=TITLE_H+14.+PANE_H && a.x+a.w<=W+0.1,"{} on {page} offscreen",a.id);
+                        for b in &spots[i+1..]{
+                            assert!(a.x+a.w<=b.x+0.01 || b.x+b.w<=a.x+0.01 || a.y+a.h<=b.y+0.01 || b.y+b.h<=a.y+0.01,
+                                "overlapping controls {} and {}",a.id,b.id);
+                        }
+                    }
+                    if page==8{
+                        for id in [ID_CLOCK_FORMAT,ID_PATTERN,ID_PATTERN_SAVE]{assert!(spots.iter().any(|a|a.id==id));}
+                    }
+                }
+            }
+        }
+        crate::i18n::set("en");
+    }
+
+    #[test]
     #[ignore]
     fn snapshot() {
         use windows::Win32::System::Com::*;
@@ -1719,6 +1947,10 @@ mod tests {
                 assert!(crate::gfx::save_png(&format!("{path}.{pane}.png"),w,h,&px));
             }
             if lang=="zh-CN" || lang=="en" {
+                s.pane=8;
+                s.cfg.clock_format="custom".into();
+                let (w,h,px)=crate::flyout::snapshot(&mut s,1.25);
+                assert!(crate::gfx::save_png(&format!("{path}.clock.png"),w,h,&px));
                 s.pane=5;
                 s.pins.opened=true;
                 s.pins.rows=crate::apps::tests::demo_items(lang=="zh-CN").into_iter().enumerate().map(|(i,(name,spec))|{

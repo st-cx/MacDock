@@ -268,6 +268,7 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
                 ic.callback = 0;
                 ic.version = 0;
                 ic.tip.clear();
+                if ic.hwnd!=hwnd || ic.uid!=uid {ic.image=None;}
             }
             if msg == 0 {
                 ic.hwnd = hwnd;
@@ -279,7 +280,7 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             }
             if flags & 2 != 0 {
                 let hicon = u32_at(n, 20);
-                if hicon != ic.hicon || ic.image.is_none() {
+                if hicon != ic.hicon || ic.image.is_none() || msg==0 {
                     if let Some(image) = crate::gfx::icon_pixmap(HICON(hicon as usize as *mut _), 32) {
                         ic.hicon = hicon;
                         ic.image = Some(image);
@@ -294,6 +295,12 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
                 if mask & 1 != 0 {
                     ic.hidden = state & 1 != 0;
                 }
+            }
+            // Portable apps sometimes supply only a tooltip and callback
+            // until their next icon refresh. Keep a clickable fallback cell.
+            if ic.active() && ic.image.is_none() && ic.callback>=WM_USER && ic.hwnd!=0 {
+                let label=if ic.name.is_empty(){&ic.tip}else{&ic.name};
+                ic.image=crate::gfx::monogram(label,32);
             }
             ic.update_withdrawal(was_visible, now);
             true
@@ -537,6 +544,18 @@ mod tests {
         assert!(on_notify(&mut host, &packet));
         assert_eq!(host.icons.len(), 1);
         assert!(host.icons[0].visible(Instant::now() + WITHDRAW_GRACE));
+    }
+
+    #[test]
+    fn callback_without_a_valid_bitmap_gets_a_fallback_cell() {
+        let mut host=Host { hwnd: HWND::default(),icons:Vec::new(),notify:0 };
+        let mut packet=[0u8;296];
+        packet[12..16].copy_from_slice(&1u32.to_le_bytes());
+        packet[20..24].copy_from_slice(&1u32.to_le_bytes());
+        packet[24..28].copy_from_slice(&(WM_APP+7).to_le_bytes());
+        assert!(on_notify(&mut host,&packet));
+        assert_eq!(host.icons[0].image.as_ref().unwrap().width(),32);
+        assert!(host.icons[0].visible(Instant::now()));
     }
 
     #[test]

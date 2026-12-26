@@ -741,6 +741,7 @@ impl Content for Launchpad {
             let a = (0xB3 as f32 - 0x33 as f32 * f) as u8;
             ui.glyph(gx + 6.0, my, '\u{E721}', 11.5, white(0xB3));
             ui.text_mid(gx + 20.0, my, label, 13.0, 400, white(a), 0.0);
+            ui.search_caret(gx + 19.0,my-7.5,15.0);
             if caret_on {
                 ui.fill(gx + 19.0, my - 7.5, 1.5, 15.0, 0.0, caret);
             }
@@ -748,6 +749,7 @@ impl Content for Launchpad {
             ui.glyph(sx + 16.0, my, '\u{E721}', 11.5, white(0xB3));
             let tx = sx + 30.0;
             let end = ui.text_mid(tx, my, &self.query, 13.0, 400, white(0xF2), SEARCH_W - 44.0);
+            ui.search_caret(tx + end.min(SEARCH_W - 44.0) + 1.0,my-7.5,15.0);
             if caret_on {
                 ui.fill(tx + end.min(SEARCH_W - 44.0) + 1.0, my - 7.5, 1.5, 15.0, 0.0, caret);
             }

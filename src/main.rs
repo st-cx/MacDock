@@ -32,6 +32,7 @@ mod fly_wifi;
 mod flyout;
 mod genie;
 mod i18n;
+mod ime;
 mod icon_adjustments;
 mod genie_gpu;
 mod gfx;
@@ -369,7 +370,8 @@ impl App {
         // plays under it. Only a game in exclusive full screen still sends it away: nothing can be drawn over
         // that, and a window shown there can throw the game out of the mode. Looked at every time, not only when
         // full screen starts: a game can switch to exclusive after its window is already up.
-        let bar_away = primary_on && (!self.dock.cfg.menu_bar_fullscreen || shell::exclusive_fullscreen());
+        let overlay=self.dock.cfg.menu_auto_hide;
+        let bar_away = primary_on && ((!overlay && !self.dock.cfg.menu_bar_fullscreen) || shell::exclusive_fullscreen());
         if bar_away != self.bar_away {
             self.bar_away = bar_away;
             ai_usage::set_paused(bar_away); // its numbers are only shown in the bar
@@ -378,7 +380,7 @@ impl App {
             }
         }
         if let Some(b) = self.bar.as_mut() {
-            b.set_over_app(primary_on && !bar_away);
+            b.set_over_app((primary_on || overlay) && !bar_away);
             if primary_on && !bar_away {
                 // a full-screen window can be topmost itself (a player kept on top): the bar goes above it
                 unsafe {
@@ -515,6 +517,12 @@ impl App {
         let old = self.dock.config().clone();
         let mut done = true;
         match ch {
+            Change::ClockPattern(text)=>{
+                if let Some(p)=config::clock_pattern(&text){
+                    self.dock.update_config(|cfg|cfg.clock_pattern=p);
+                    if let Some(b)=self.bar.as_mut(){b.configure_status(&self.dock.cfg);b.redraw();}
+                }
+            }
             Change::Pins(list) => {
                 self.dock.replace_pins(list);
                 self.sync_config(self.dock.hwnd, true);
@@ -539,6 +547,9 @@ impl App {
                 self.dock.update_config(fly_settings::reset_animations);
             }
             Change::ResetAll => {
+                if self.dock.cfg.clock_pattern!=config::CLOCK_DEFAULT{
+                    self.on_settings(Change::ClockPattern(config::CLOCK_DEFAULT.into()));
+                }
                 // one change at a time, so each gets the same follow-up as when it is set by hand
                 for (k, v) in fly_settings::defaults_differing(self.dock.config()) {
                     self.on_settings(Change::Set(k, v, true));
@@ -617,7 +628,10 @@ impl App {
                         }
                     }
                     Key::MenuLogo => if let Some(b) = self.bar.as_mut() { b.set_logo(&c.menu_logo); b.redraw(); },
-                    Key::ShowVolume | Key::NetSpeed | Key::InlineTray => if let Some(b) = self.bar.as_mut() { b.configure_status(&c); b.redraw(); },
+                    Key::BarAutoHide | Key::InputState | Key::ClockFormat | Key::ShowVolume | Key::NetSpeed | Key::InlineTray => {
+                        if let Some(b)=self.bar.as_mut() {b.configure_status(&c);b.redraw();}
+                        if k==Key::BarAutoHide{self.update_fullscreen();}
+                    }
                     Key::MenuBarSolid => {
                         if let Some(b) = self.bar.as_mut() { b.set_solid_option(c.menu_bar_solid); }
                     }
@@ -883,6 +897,7 @@ impl App {
                             self.secondary.iter_mut().find(|d|d.display.id==id).unwrap_or(&mut self.dock).library_start(&t);
                             shell::launch(&t);
                         }
+                        flyout::Cmd::NativeTray => taskbar::open_native_tray(),
                         flyout::Cmd::Overview => overview::open(),
                         flyout::Cmd::Stage => return self.on_settings(fly_settings::Change::Set(fly_settings::Key::Stage,if stage::enabled(){0.}else{1.},true)),
                         flyout::Cmd::Notices => push(Ev::Notices),

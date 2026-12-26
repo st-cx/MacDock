@@ -13,6 +13,15 @@ pub struct Config {
     pub dock_position: String,
     pub hide_taskbar: bool,
     pub menu_bar: bool,
+    pub menu_auto_hide: bool,
+    pub show_input: bool,
+    pub clock_format: String,
+    pub clock_pattern: String,
+    pub show_trash: bool,
+    pub confirm_close: bool,
+    pub dock_opacity: f64,
+    pub dock_material: String,
+    pub reflections: bool,
     pub genie: bool,
     /// Put every app icon on a macOS-style squircle tile.
     pub icon_tiles: bool,
@@ -81,8 +90,9 @@ pub struct Config {
     pub switcher_per_window: bool,
     /// Alt+` cycles through the windows of the app in front while the Alt+Tab switcher is on (Alt+Shift+` goes back).
     pub alt_backtick: bool,
-    /// How long the Genie minimize takes, in ms (restoring takes a little less).
+    /// Duration, in milliseconds, for each direction.
     pub genie_ms: f64,
+    pub restore_ms: f64,
     /// Multiplier on how fast icons grow and shrink under the pointer.
     pub magnify_speed: f64,
     /// How long a hidden dock lingers after the pointer leaves, in ms.
@@ -134,6 +144,16 @@ pub struct Config {
 /// Allowed ranges (min, max) of the numeric settings.
 pub const ICON_SIZE: (f64, f64) = (16.0, 128.0);
 pub const MAGNIFY: (f64, f64) = (1.0, 3.0);
+pub const MATERIALS: [&str;3]=["glass","frost","solid"];
+pub const CLOCKS: [&str;6]=["auto","24h","seconds","12h","date","custom"];
+pub const CLOCK_DEFAULT:&str="MM-dd ddd HH:mm:ss";
+
+pub fn clock_pattern(s:&str)->Option<String>{
+    let s=s.trim();
+    if s.is_empty() || s.chars().count()>36 || s.chars().any(|c|c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')) {return None}
+    Some(s.into())
+}
+
 pub const GENIE_MS: (f64, f64) = (150.0, 1500.0);
 pub const HIDE_DELAY_MS: (f64, f64) = (0.0, 2000.0);
 pub const SPEED: (f64, f64) = (0.25, 4.0);
@@ -232,8 +252,8 @@ impl Config {
         !self.reduce_motion && crate::snow::snowing()
     }
 
-    pub fn genie_secs(&self, _restore: bool) -> f64 {
-        if self.reduce_motion { 0.15 } else { self.genie_ms / 1000.0 }
+    pub fn genie_secs(&self, restore: bool) -> f64 {
+        if self.reduce_motion { 0.15 } else if restore {self.restore_ms / 1000.} else { self.genie_ms / 1000.0 }
     }
 }
 
@@ -338,6 +358,15 @@ impl Default for Config {
             dock_position: "bottom".into(),
             hide_taskbar: true,
             menu_bar: true,
+            menu_auto_hide:false,
+            show_input:false,
+            clock_format:"auto".into(),
+            clock_pattern:CLOCK_DEFAULT.into(),
+            show_trash:true,
+            confirm_close:true,
+            dock_opacity:1.,
+            dock_material:"glass".into(),
+            reflections:false,
             genie: true,
             icon_tiles: false,
             auto_hide: false,
@@ -378,6 +407,7 @@ impl Default for Config {
             stage_sidebar: false,
             stage_icons_only: false,
             genie_ms: 500.0,
+            restore_ms: 500.0,
             magnify_speed: 1.0,
             hide_delay_ms: 350.0,
             hide_speed: 1.0,
@@ -466,6 +496,11 @@ impl Config {
         };
         b("HideTaskbar", &mut c.hide_taskbar);
         b("MenuBar", &mut c.menu_bar);
+        b("MenuBarAutoHide",&mut c.menu_auto_hide);
+        b("ShowInputMethod",&mut c.show_input);
+        b("ShowRecycleBin",&mut c.show_trash);
+        b("ConfirmClose",&mut c.confirm_close);
+        b("DockReflections",&mut c.reflections);
         b("Genie", &mut c.genie);
         b("IconTiles", &mut c.icon_tiles);
         b("AutoHide", &mut c.auto_hide);
@@ -508,6 +543,15 @@ impl Config {
         b("WindowDots", &mut c.window_dots);
         b("ClickCycles", &mut c.click_cycles);
         b("MenuBarFullscreen", &mut c.menu_bar_fullscreen);
+        if let Some(Value::String(s))=v.remove("ClockFormat"){
+            if CLOCKS.contains(&s.as_str()){c.clock_format=s;}
+        }
+        if let Some(Value::String(s))=v.remove("ClockPattern"){
+            if let Some(valid)=clock_pattern(&s){c.clock_pattern=valid;}
+        }
+        if let Some(Value::String(s))=v.remove("DockMaterial"){
+            if MATERIALS.contains(&s.as_str()){c.dock_material=s;}
+        }
         c.menu_logo = v.remove("MenuLogo").and_then(|x| x.as_str().map(String::from))
             .filter(|s| LOGOS.contains(&s.as_str())).unwrap_or(c.menu_logo);
         c.precipitation = v.remove("Precipitation").and_then(|v| v.as_str().map(String::from))
@@ -525,6 +569,10 @@ impl Config {
         };
         f("WidgetFrost", &mut c.widget_frost, 0., 100.);
         f("GenieDuration", &mut c.genie_ms, GENIE_MS.0, GENIE_MS.1);
+        // Existing profiles used one value for both directions.
+        c.restore_ms=c.genie_ms;
+        f("RestoreDuration",&mut c.restore_ms,GENIE_MS.0,GENIE_MS.1);
+        f("DockOpacity",&mut c.dock_opacity,0.,1.);
         f("MagnifySpeed", &mut c.magnify_speed, SPEED.0, SPEED.1);
         f("AutoHideDelay", &mut c.hide_delay_ms, HIDE_DELAY_MS.0, HIDE_DELAY_MS.1);
         f("AutoHideSpeed", &mut c.hide_speed, SPEED.0, SPEED.1);
@@ -672,6 +720,16 @@ impl Config {
         m.insert("DockGap".into(), json!(self.dock_gap));
         m.insert("DockPosition".into(), json!(self.dock_position));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
+        m.insert("MenuBarAutoHide".into(),json!(self.menu_auto_hide));
+        m.insert("ShowInputMethod".into(),json!(self.show_input));
+        m.insert("ClockFormat".into(),json!(self.clock_format));
+        m.insert("ClockPattern".into(),json!(self.clock_pattern));
+        m.insert("ShowRecycleBin".into(),json!(self.show_trash));
+        m.insert("ConfirmClose".into(),json!(self.confirm_close));
+        m.insert("RestoreDuration".into(),json!(self.restore_ms));
+        m.insert("DockOpacity".into(),json!(self.dock_opacity));
+        m.insert("DockMaterial".into(),json!(self.dock_material));
+        m.insert("DockReflections".into(),json!(self.reflections));
         Value::Object(m)
     }
 
@@ -940,4 +998,24 @@ fn elevation_is_explicit_and_is_never_migrated() {
     let mut cfg = Config::default();
     cfg.switcher_elevated = true;
     assert!(Config::from_value(Some(cfg.to_value())).unwrap().switcher_elevated);
+}
+
+#[test]
+fn old_motion_and_material_are_unchanged_new_controls_roundtrip(){
+    let c=Config::from_value(Some(json!({"GenieDuration":730,"AutoHide":true,"FullscreenReveal":true}))).unwrap();
+    assert_eq!((c.genie_secs(false),c.genie_secs(true)),(0.73,0.73));
+    assert!(c.auto_hide && c.fullscreen_reveal && c.show_trash && c.confirm_close);
+    assert!(!c.menu_auto_hide && !c.reflections && !c.show_input);
+    assert_eq!((&*c.dock_material,c.dock_opacity),("glass",1.));
+    let c=Config::from_value(Some(json!({"RestoreDuration":300,"GenieDuration":890,"DockOpacity":0.75,"DockMaterial":"frost","DockReflections":true,
+        "MenuBarAutoHide":true,"ShowInputMethod":true,"ClockFormat":"custom","ClockPattern":"HH时mm分","ShowRecycleBin":false,"ConfirmClose":false}))).unwrap();
+    let saved=c.to_value();
+    let c=Config::from_value(Some(saved.clone())).unwrap();
+    assert_eq!(c.to_value(),saved);
+    assert_eq!((c.genie_secs(false),c.genie_secs(true)),(0.89,0.30));
+    assert_eq!((&*c.dock_material,c.dock_opacity),("frost",0.75));
+    assert!(c.menu_auto_hide && c.show_input && !c.show_trash && !c.confirm_close && c.reflections);
+    assert_eq!((&*c.clock_format,&*c.clock_pattern),("custom","HH时mm分"));
+    assert_eq!(clock_pattern("bad\npattern"),None);
+    assert_eq!(clock_pattern(&"时".repeat(37)),None);
 }

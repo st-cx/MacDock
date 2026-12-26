@@ -8,6 +8,7 @@ use crate::tray;
 
 const CELL: f32 = 44.0;
 const ID_ICON: u32 = 100;
+const ID_NATIVE:u32=91;
 
 const WM_MOUSEMOVE: u32 = 0x200;
 const WM_LBUTTONDOWN: u32 = 0x201;
@@ -157,6 +158,7 @@ impl Content for TrayFly {
     }
 
     fn opened(&mut self, hwnd: isize) {
+        crate::taskbar::end_native_tray();
         self.hosted = tray::start(hwnd);
     }
 
@@ -223,7 +225,14 @@ impl Content for TrayFly {
             y
         });
         self.shown = shown;
-        h
+        let y=h+9.;
+        ui.line(2.,y-3.,w-2.,y-3.,0.8,white(36));
+        let hover=ui.hit(ID_NATIVE,0.,y,w,34.);
+        ui.fill(0.,y,w,34.,10.,white(if hover{46}else{19}));
+        ui.glyph(17.,y+17.,'\u{ECAA}',14.,(139,203,255,255));
+        ui.text_mid(32.,y+17.,crate::i18n::t("Windows notification area"),12.5,500,white(240),w-53.);
+        ui.glyph(w-13.,y+17.,'\u{E76C}',10.,white(176));
+        y+39.+ui.text_wrap(4.,y+39.,crate::i18n::t("Missing an icon? For 20 seconds, use the right end of the taskbar."),11.5,400,white(178),w-8.)
     }
 
     fn placed(&mut self, spots: &[Spot], origin: (i32, i32), dpi: f32) {
@@ -260,6 +269,7 @@ impl Content for TrayFly {
     }
 
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
+        if id==ID_NATIVE{return Cmd::NativeTray;}
         if id < ID_ICON {
             return Cmd::None;
         }
@@ -282,4 +292,12 @@ impl Content for TrayFly {
         });
         result
     }
+}
+
+#[test]
+fn native_tray_is_reachable_even_when_there_are_no_registered_icons(){
+    let mut panel=TrayFly::new();
+    let (_,hit)=crate::flyout::pointer_preview(&mut panel,1.25,None,None);
+    assert!(hit.iter().any(|s|s.id==ID_NATIVE));
+    assert!(matches!(panel.click(ID_NATIVE,0.),Cmd::NativeTray));
 }

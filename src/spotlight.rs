@@ -595,6 +595,7 @@ impl Spotlight {
         } else {
             ui.text_mid(tx, my, &self.query, 21.0, 400, white(0xF5), max)
         };
+        ui.search_caret(tx + end.min(max) + if end > 0.0 { 1.0 } else { -1.5 },my-11.0,22.0);
         if caret_on {
             ui.fill(tx + end.min(max) + if end > 0.0 { 1.0 } else { -1.5 }, my - 11.0, 1.6, 22.0, 0.0, caret);
         }

@@ -1,8 +1,24 @@
-# MacDock v50.0.2 验证记录
+# MacDock v50.1.0 验证记录
 
-本次针对 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 的 Windows x64 分支。验证环境为 Windows 11 build 26100、Rust x64 MSVC。版本号、源码标签和应用内更新标识均为 v50.0.2。
+本次针对 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 的 Windows x64 分支。验证环境为 Windows 11 build 26100、Rust x64 MSVC。版本号、源码标签和应用内更新标识均为 v50.1.0。以下区分本次复测和之前版本的专项验证。
 
 **已验证的范围**包括 Rust 单元测试、隔离桌面中的真实窗口、D3D11 渲染读回、便携包自检与更新回退。隔离测试只使用样例窗口。另在 Windows 11 上用普通权限的主程序和可选的管理员快捷键组件做了实际使用测试。不同 Windows 版本、硬件驱动、第三方快捷键工具及长时间日常使用仍有差异。
+
+## v50.1.0 新增验证
+
+| 范围 | 检查结果 |
+|---|---|
+| 时钟与菜单栏 | 自定义格式支持中文、Unicode、星期、午夜和正午。隔离桌面以 100%、125%、150%、200%、300% 缩放实际绘制菜单栏。测量展开高度、顶边裁切、工作区注册状态，模拟全屏抑制和恢复。在自动隐藏模式下，没有向 Explorer 注册占位区域。 |
+| 设置与外观 | 九页设置包括 46 个开关，按控件编号核对点击事件。新增展开状态检查涵盖三种语言、100% 至 200% 五档缩放。移除最后一个图标后重新加入测试图标，三种边缘、三档缩放、三种材质、三档不透明度，共 81 组检查。背景完全透明时仍能读到图标像素。 |
+| 中文输入法 | 在非输入桌面创建两个本地窗口，模拟后台重绘。通过 GetCaretPos、ImmGetCompositionWindow、ImmGetCandidateWindow 分别回读 18 组实际坐标，均与目标一致。系统接口可能不支持部分第三方输入法，不代表每种输入法均在实际打字时验收。 |
+| 便携应用和提醒 | 缺少图像时保留有效回调，短时间重新注册会复用同一图标。原生托盘按钮只尝试展开 Explorer 所属的通知区域，过期和撤销请求会失效。闪烁请求与新的通知计数分别处理。未实测指定版本的 FluidCursor、QQ 或所有系统的自动展开行为。 |
+| 多窗口缓冲 | 4 张 1920 × 1080 的后排窗口图像从 33,177,600 字节降到 16,773,120 字节，减少约 49.4%。另验证保存、缩小读取与原尺寸解码。现有前台捕获与落点渐变不变。 |
+
+16 MiB 是一组新生成的后排快照的合计输出预算。抓取所用的原始窗口位图另有限额，超过时会在同一组的超时范围内等待，过期后采用已有匹配图像或正常最小化。前台窗口、已缓存图像、桌面合成、编解码和 GPU 内存不计在这 16 MiB 内。实际工作集可能在动画中短时超过 100 MiB。
+
+本版沿用 v50.0.2 的 Direct3D 着色器和光栅化路径。下节的 Direct3D 读回和演示视频取自 v50.0.2。本次没有引入分块多重采样或更改显卡设置。
+
+本版隔离回归还覆盖 360 次图标落点比对，最远中心误差为 0.707 个物理像素。台前调度用边缘计时器展开 12 轮，另完成 336 次展开、1,932 次绘制和 279 个实时缩略图。测试进程的 GDI、USER 对象数在前后均为 35 和 26。没有在故障报告者的电脑上执行这些测试。
 
 ## v50.0.2 的动画与内存验证
 
@@ -37,7 +53,7 @@
 
 ## 上游问题逐项对照
 
-2026 年 12 月 26 日复核上游公开 Issue，列表共 7 条。下表描述此 fork 的改动。上游工单状态由上游维护者决定。
+2026 年 12 月 26 日复核上游公开 Issue，列表共 10 条。下表描述此 fork 的改动。上游工单状态由上游维护者决定。
 
 | 报告 | 在哪里使用 | 覆盖范围与限制 |
 |---|---|---|
@@ -48,6 +64,9 @@
 | [#5 Windows 10 支持](https://github.com/Yuniuy/MacDock/issues/5) | 自动选择兼容路径 | 面向 Windows 10 22H2 x64 适配。根据版本使用 Segoe MDL2 Assets、静态玻璃和保守的桌面接口。已做模拟版本判断和发布程序导入表检查，未做 Windows 10 实机验收。 |
 | [#6 启动台、网络和后台图标](https://github.com/Yuniuy/MacDock/issues/6) | 应用与固定项、菜单栏 | 自定义首页、文件夹、便携 EXE/LNK、应用扫描、速率和物理网卡累计量、局域网地址及按需公网地址。后台图标最多四个，Windows 允许的托盘数据有限，未识别的托盘项可能使用运行中应用补充。 |
 | [#7 磨砂强度](https://github.com/Yuniuy/MacDock/issues/7) | 桌面 → 磨砂强度 | 控制模糊半径和底色，覆盖编辑窗口。用合成纹理验证明暗对比、模糊和像素变化，保留浅色外观。 |
+| [#8 便携应用托盘](https://github.com/Yuniuy/MacDock/issues/8) | 菜单栏 → 后台应用 → Windows 通知区域 | 为没有可读图像的有效注册提供占位。MacDock 隐藏任务栏时可临时显示约 20 秒，手动点箭头访问 Windows 图标。应用未注册有效图标时无法凭空重建它的菜单。 |
+| [#9 启动台输入法跟随](https://github.com/Yuniuy/MacDock/issues/9) | 启动台、应用窗口、聚焦搜索、时钟编辑 | 原生光标与输入法组合框、候选框按文字位置、DPI 与缩放定位。兼容 UTF-16 代理对、焦点切换与多窗口重绘。 |
+| [#10 菜单栏、外观、动效和交互](https://github.com/Yuniuy/MacDock/issues/10) | 菜单栏、时钟与输入法、外观、材质、动效、应用与固定项 | 涵盖九个建议。菜单栏悬浮、输入法状态、双向时长、常显窗口按钮、材质与倒影、时钟格式、回收站显隐、再次提醒与红点、关闭确认。模式显示和提醒依赖第三方上报。 |
 
 ## 台前调度左边缘
 
@@ -86,8 +105,8 @@
 
 ## 发布包检查
 
-- 常规测试通过 332 项（主程序 327 项，快捷键组件 5 项），0 项失败。另有 97 项按需运行的测试，覆盖真实桌面、网络、外设和特定用户环境。未批量执行会改变桌面、读取私人信息或依赖未连接设备的测试。
-- 从按需测试中选择 15 项单独运行，全部通过。13 项覆盖隔离桌面的窗口、渲染、预览和快捷键连接，1 项为 CPU 动画基准，1 项用最终 ZIP 测试安装前检查和失败回滚。其余 82 项未计入本轮通过数。
+- 调试版和发布版常规测试各通过 349 项（主程序 344 项，快捷键组件 5 项），0 项失败。另有 101 项按需运行的测试，覆盖真实桌面、网络、外设和特定用户环境。未批量执行会改变桌面、读取私人信息或依赖未连接设备的测试。
+- 本次另行运行 15 项界面与桌面测试，并用最终 ZIP 独立检查安装预检和失败回滚。其余按需测试不计入常规测试通过数。
 - 离线指南在 320 至 1600 像素之间的 10 种宽度下检查了排版，实测壁纸收起、侧栏、切换和分组。日志示例仅返回允许的字段。用正确的 ZIP、修改单个字节的 ZIP 和截断包分别验证了校验结果。浏览器测试期间没有产生网络请求。
 - `cargo clippy --all-targets --locked` 完成，无错误。仍有代码风格建议，包括固定长度切片遍历、字段初始化和参数数量。
 - 静态链接的 Windows x64 便携包只有白名单指定的 12 个文件。实际解压后的 `--self-test` 通过，四个字体、图标字符和玻璃均正常。导入表未发现额外 VC 运行库依赖。
@@ -109,8 +128,9 @@ $env:MACDOCK_TEST_CHROME = 'C:\Program Files\Google\Chrome\Application\chrome.ex
 cargo test --locked desktop_tests:: -- --ignored --nocapture --test-threads=1
 
 cargo test --release --locked busy_painter_does_not_block_shortcut_health -- --ignored --nocapture
+cargo test --release --locked -- --ignored --nocapture --test-threads=1 private_ime_anchors expanded_settings auto_hide_overlay
 cargo test --release --locked nine_window_preview_buffers -- --ignored --nocapture
 cargo test --release --locked genie_bench -- --ignored --nocapture --test-threads=1
-$env:MACDOCK_TEST_PACKAGE = (Resolve-Path '.\dist\MacDock-V50.0.2-Windows-x64.zip').Path
+$env:MACDOCK_TEST_PACKAGE = (Resolve-Path '.\dist\MacDock-V50.1.0-Windows-x64.zip').Path
 cargo test --locked packaged_executable_passes_preflight_and_rollback -- --ignored
 ```

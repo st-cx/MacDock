@@ -1,4 +1,4 @@
-MacDock v50.0.2  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.1.0  ·  Windows x64  ·  st-cx/MacDock
 
 Start here
 
@@ -12,9 +12,13 @@ Make it yours
 
 • When a window folds into the Dock, only the area near its icon softens. Click again to restore it.
 • Hold Ctrl and scroll over the Dock to resize. A plain scroll changes volume if enabled.
-• Appearance controls base size, pointer magnification, inset, position, glass and icon tiles. A long Dock automatically fits the available space. Right-click an app to customize its icon.
+• Appearance controls base size, pointer magnification, inset, position, reflections and icon tiles. A long Dock automatically fits the available space. Right-click an app to customize its icon.
 • Dock stays visible for ordinary and maximized windows, and hides in full screen. Leave both auto-hide and edge reveal off for this behavior. You can turn off the right-side quick actions independently.
-• Menu Bar offers the Windows logo, Apple or a custom image, direct volume control, network speed and optional background icons. The network panel shows adapter counters and the local IP. Only clicking the public IP item contacts ipify.org.
+• Menu Bar offers the Windows logo, Apple or a custom image, optional background icons and a top-edge auto-hide mode that overlays windows. The background apps panel can also show the Windows notification area for about 20 seconds. The network panel shows adapter counters and the local IP. Only clicking the public IP item contacts ipify.org.
+• Clock & input controls the input method indicator, volume, network speed, battery percentage and time format. Try yyyy-MM-dd ddd HH:mm:ss and press Enter to apply or Esc to cancel.
+• Motion has separate minimize and restore sliders from 0.15 to 1.50 seconds. Reduce Motion takes precedence. Choose continuous bouncing here if desired.
+• Material offers Glass, Frosted and Solid. Opacity leaves icons legible.
+• Right-click the Recycle Bin and choose Remove from Dock to hide its icon. Apps & pins can show it again and toggle the confirmation when closing or quitting from the Dock.
 • Apps & pins → Import taskbar pins lets you select apps in Windows order. Append deduplicates, replacement requires confirmation and you can undo the import while Settings stays open. Windows pins are never modified.
 • In Launchpad, right-click an app to add it to My Apps or choose + to select a portable EXE or shortcut. Drop one app onto another in My Apps and type a folder name. Press Enter to save, right-click to rename or Esc to go back.
 • Desktop lets you adjust widget frost. The built-in Notes and Tasks editor supports Ctrl+S and Esc.
