@@ -46,16 +46,16 @@ pub(super) struct Pages {
     pub(super) pressed: Option<(Hit, bool, isize, u32)>,
 }
 
-pub(super) fn choices(wins: Vec<(isize, String)>) -> Vec<Choice> {
+pub(super) fn choices(wins: Vec<(isize, u32, String)>) -> Vec<Choice> {
     let mut seen = HashSet::with_capacity(wins.len());
     wins.into_iter()
-        .filter_map(|(key, title)| {
+        .filter_map(|(key, pid, title)| {
             if key == 0 || !seen.insert(key) {
                 return None;
             }
             let c = Choice {
                 key,
-                pid: crate::shell::window_pid(hwnd_of(key)),
+                pid,
                 title,
             };
             c.live().then_some(c)
@@ -345,13 +345,14 @@ impl Picker {
             }
         }
     }
-    pub(super) fn button(&mut self, down: bool, x: f32, y: f32, middle: bool) {
+    pub(super) fn button(&mut self, down: bool, x: f32, y: f32, middle: bool) -> Option<crate::close::Target> {
         let id = self.press_identity(x, y, middle);
         if down {
             self.pages.pressed = id;
         } else if self.pages.pressed.take().is_some_and(|v| Some(v) == id) {
-            self.click(x, y, middle);
+            return self.click(x, y, middle);
         }
+        None
     }
 }
 
@@ -402,7 +403,7 @@ mod tests {
             wins: list
                 .iter()
                 .enumerate()
-                .map(|(i, h)| (h.0 as isize, format!("Preview {}", i + 1)))
+                .map(|(i, h)| (h.0 as isize, std::process::id(), format!("Preview {}", i + 1)))
                 .collect(),
             scale: 1.5,
             anchor: p.anchor,

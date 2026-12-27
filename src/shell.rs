@@ -929,12 +929,6 @@ mod tests {
     }
 }
 
-pub fn close(h: HWND) {
-    unsafe {
-        let _ = PostMessageW(h, WM_CLOSE, windows::Win32::Foundation::WPARAM(0), LPARAM(0));
-    }
-}
-
 /// Open Explorer with the file selected.
 pub fn show_in_explorer(path: &str) {
     unsafe {

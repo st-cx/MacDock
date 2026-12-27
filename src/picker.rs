@@ -822,17 +822,17 @@ impl Picker {
     }
 
     /// A click (left: `close` false, wheel button: true) at a window point.
-    fn click(&mut self, x: f32, y: f32, close: bool) {
+    fn click(&mut self, x: f32, y: f32, close: bool) -> Option<crate::close::Target> {
         if self.drag.is_some() || self.closing || self.cells.is_empty() {
-            return;
+            return None;
         }
         match (self.hit(x, y), close) {
             (Some(Hit::Page(next)),_)=>{if !close{self.turn(Some(next));}}
             (Some(Hit::Close(i)), _) | (Some(Hit::Cell(i)), true) => {
-                // WM_CLOSE, as its own close button sends: an app with unsaved work asks first, and then stays
-                crate::shell::close(hwnd_of(self.cells[i].hwnd));
-                self.cells[i].closing = Some(Instant::now());
-                self.drawn = false;
+                let c = &self.cells[i];
+                if c.closing.is_none() {
+                    return Some(crate::close::Target { hwnd: hwnd_of(c.hwnd), pid: c.pid });
+                }
             }
             (Some(Hit::Cell(i)), false) => {
                 unsafe {
@@ -841,6 +841,14 @@ impl Picker {
                 self.close();
             }
             (None, _) => {}
+        }
+        None
+    }
+
+    fn mark_closing(&mut self, target: crate::close::Target) {
+        if let Some(c) = self.cells.iter_mut().find(|c| hwnd_of(c.hwnd) == target.hwnd && c.pid == target.pid) {
+            c.closing = Some(Instant::now());
+            self.drawn = false;
         }
     }
 }
@@ -863,7 +871,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP => {
             let (x,y)=at();
             let down=matches!(msg,WM_LBUTTONDOWN|WM_MBUTTONDOWN);
-            with(|p|p.button(down,x,y,matches!(msg,WM_MBUTTONDOWN|WM_MBUTTONUP)));
+            let target = with(|p|p.button(down,x,y,matches!(msg,WM_MBUTTONDOWN|WM_MBUTTONUP))).flatten();
+            // A confirmation can dispatch WM_PICK_SHOW. Never hold STATE or a page index across it.
+            if let Some(t) = target {
+                if crate::close::Request::Window(t).send(HWND::default(), crate::close::Via::Window) {
+                    with(|p| p.mark_closing(t));
+                }
+            }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -1053,6 +1067,36 @@ mod tests {
         assert_eq!(fit_box(0.0, 0.0, 200.0, 100.0, 80.0, 40.0), (60.0, 30.0, 80.0, 40.0));
         // no size known: the whole box
         assert_eq!(fit_box(1.0, 2.0, 200.0, 100.0, 0.0, 0.0), (1.0, 2.0, 200.0, 100.0));
+    }
+
+    #[test]
+    #[ignore = "private desktop with synthetic picker buttons"]
+    fn preview_close_policy_only_dims_delivered_requests() {
+        use crate::close::testing::{fixture, posted, run, Mode};
+        fixture(|panel, a, b| unsafe {
+            let mut p = picker(2, 1.);
+            for (c, t) in p.cells.iter_mut().zip([a, b]) {
+                c.hwnd = t.hwnd.0 as isize;
+                c.pid = t.pid;
+            }
+            let (x, y) = p.close_centre(0);
+            let (cx, cy) = p.cell_origin(1);
+            let pack = |x: f32, y: f32| LPARAM(x.round() as isize | ((y.round() as isize)<<16));
+            let one = pack(x, y);
+            let two = pack(cx + p.lay.cell_w / 2., cy + p.lay.cell_h / 2.);
+            STATE.with(|st| *st.borrow_mut() = Some(p));
+            let send = |m, l| { wndproc(panel.hwnd, m, WPARAM(0), l); };
+            let left = || { send(WM_LBUTTONDOWN, one); send(WM_LBUTTONUP, one); };
+            let middle = || { send(WM_MBUTTONDOWN, two); send(WM_MBUTTONUP, two); };
+            run(Mode::Reply(false), 2, || { left(); middle(); });
+            assert!(with(|p| p.cells.iter().all(|c| c.closing.is_none())).unwrap());
+            assert_eq!((posted(a, WM_CLOSE), posted(b, WM_CLOSE)), (None, None));
+            run(Mode::Off, 0, || { left(); left(); middle(); middle(); });
+            assert!(with(|p| p.cells.iter().all(|c| c.closing.is_some())).unwrap());
+            assert_eq!((posted(a, WM_CLOSE), posted(b, WM_CLOSE)), (Some(0), Some(0)));
+            assert_eq!((posted(a, WM_CLOSE), posted(b, WM_CLOSE)), (None, None));
+            STATE.with(|st| *st.borrow_mut() = None);
+        });
     }
 
     pub(super) fn picker(n: usize, s: f32) -> Picker {

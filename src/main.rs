@@ -11,6 +11,7 @@ mod http;
 mod backdrop;
 mod badges;
 mod config;
+mod close;
 mod display;
 mod dock;
 mod dock_snow;
@@ -633,6 +634,7 @@ impl App {
                 }
                 let c = self.dock.config().clone();
                 match k {
+                    Key::ConfirmClose => close::configure(c.confirm_close),
                     Key::WidgetFrost if done => widgets::set_frost(c.widget_frost),
                     Key::DropShelf if !c.drop_shelf=>shelf::clear(),
                     Key::StagePair => stage::set_pair(c.stage_pair),
@@ -1456,6 +1458,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = windows::Win32::System::Ole::OleInitialize(None); // drag and drop onto the dock
     }
+    close::configure(cfg.confirm_close);
     switcher::configure(&cfg);
     taskbar::set_guard(cfg.taskbar_guard && cfg.hide_taskbar);
     if cfg.hide_taskbar {

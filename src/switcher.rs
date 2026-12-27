@@ -389,6 +389,8 @@ struct IconJob {
 
 struct Switcher {
     session:isize,
+    // Send after releasing STATE. MessageBox may dispatch a new WM_SW_TAB.
+    pending_close: Option<crate::close::Request>,
     hwnd: HWND,
     shell: Shell,
     icons: HashMap<String, Icon>,
@@ -1175,27 +1177,26 @@ impl Switcher {
         }
     }
 
-    // Close only the front window of a group. WM_CLOSE lets the app ask to save edits.
-    // Never redirect the close if a window disappeared or its handle was recycled.
-    fn close_one(&mut self, i:usize) {
+    // Capture before end(), never substitute a different member for a stale HWND.
+    fn close_one(&mut self, i: usize) {
         if !self.shown { return; }
-        let Some((h, pid)) = self.apps.get(i).and_then(|a| Some((*a.wins.first()?, *a.pids.first()?))) else { return };
+        let Some((hwnd, pid)) = self.apps.get(i).and_then(|a| Some((*a.wins.first()?, *a.pids.first()?))) else { return };
         self.end();
-        if pid != 0 && shell::window_pid(h) == pid { shell::close(h); }
+        self.pending_close = Some(crate::close::Request::Window(crate::close::Target { hwnd, pid }));
     }
 
     fn quit_selected(&mut self) {
-        if self.sel >= self.apps.len() {
+        // Q ends the helper's chord. Never close an unseen selection during
+        // the quick-switch delay, or commit it on a subsequent Alt release.
+        if !self.shown || self.sel >= self.apps.len() {
+            self.end();
             return;
         }
-        let a = self.apps.remove(self.sel);
-        let targets: Vec<_> = a.wins.iter().copied().zip(a.pids.iter().copied()).collect();
+        let a = self.apps.swap_remove(self.sel);
         self.end();
-        if crate::dock::confirm_close_all(HWND::default(), &a.name, targets.len()) {
-            for (h, pid) in targets {
-                if pid != 0 && shell::window_pid(h) == pid { shell::close(h); }
-            }
-        }
+        let targets = a.wins.into_iter().zip(a.pids)
+            .map(|(hwnd, pid)| crate::close::Target { hwnd, pid }).collect();
+        self.pending_close = Some(crate::close::Request::App(a.name, targets));
     }
 
     fn hide_selected(&mut self) {
@@ -1227,6 +1228,7 @@ struct Command {
 
 impl Command {
     fn run(self, s: &mut Switcher) {
+        if matches!(self.msg, WM_SW_CLOSE_ONE | WM_SW_QUIT) && (self.session == 0 || self.arg != 0) { return; }
         if self.session < 0 && !assisted_by(self.session, assist_pid()) { return; }
         if self.msg != WM_SW_TAB && self.session != 0 && s.session != self.session {
             return;
@@ -1272,8 +1274,15 @@ fn with<R>(f: impl FnOnce(&mut Switcher) -> R) -> Option<R> {
         let mut state = st.try_borrow_mut().ok()?;
         let s = state.as_mut()?;
         let result = f(s);
+        let mut pending = Vec::new();
+        if let Some(request) = s.pending_close.take() { pending.push(request); }
         while let Some(cmd) = DEFERRED.with(|q| q.borrow_mut().pop_front()) {
             cmd.run(s);
+            if let Some(request) = s.pending_close.take() { pending.push(request); }
+        }
+        drop(state);
+        for request in pending {
+            request.send(HWND::default(), crate::close::Via::Window);
         }
         Some(result)
     })
@@ -1558,7 +1567,7 @@ fn start() {
         HWND_SW.store(hwnd.0 as isize, Ordering::Release);
         let vdm: Option<IVirtualDesktopManager> = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok();
         let sw = Switcher {
-            session:0,
+            session:0, pending_close:None,
             hwnd, shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(), sel: 0,
             shown: false, s: 1.0, pos: (0, 0), size: (1, 1), cell: 1.0, glass: None, glass_job: None, surface: None,
             labels: Default::default(), frame: None, pointer: None, shown_at: None, slide: None, vdm, mon: target_monitor(), this_screen: true,
@@ -1643,7 +1652,7 @@ mod tests {
 
     pub(super) fn demo()->Switcher{
         Switcher {
-            session:0,
+            session:0, pending_close:None,
             hwnd: HWND::default(), shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(),
             sel: 0, shown: true, s: 1.0, pos: (0, 0), size: (1, 1), cell: 1.0, glass: None, glass_job: None, surface: None,
             labels: Default::default(), frame: None, pointer: None, shown_at: None, slide: None, vdm: None, mon: target_monitor(), this_screen: true,
@@ -1682,6 +1691,57 @@ mod tests {
         STATE.with(|st| *st.borrow_mut() = None);
     }
 
+    #[test]
+    #[ignore = "private desktop, direct keyboard and mouse messages only"]
+    fn switcher_close_policy_requires_a_shown_matching_session() {
+        use crate::close::testing::{fixture, posted, run, Mode};
+        fixture(|panel, a, b| unsafe {
+            let setup = |shown, session| {
+                let mut s = demo();
+                s.hwnd = panel.hwnd;
+                s.shown = shown;
+                s.vis = 1;
+                s.size = (220, 240);
+                s.cell = 106.;
+                s.session = session;
+                s.apps.push(App { key: "a".into(), name: "test".into(), icon: String::new(),
+                    pids: vec![a.pid, b.pid], wins: vec![a.hwnd, b.hwnd] });
+                STATE.with(|st| *st.borrow_mut() = Some(s));
+            };
+            let send = |msg, arg, lp| { wndproc(panel.hwnd, msg, WPARAM(arg), LPARAM(lp)); };
+            setup(false, 41);
+            run(Mode::Off, 0, || send(WM_SW_QUIT, 0, 41));
+            assert!(with(|s| s.apps.is_empty()).unwrap());
+            setup(true, 42);
+            for msg in [WM_SW_QUIT, WM_SW_CLOSE_ONE] {
+                for (arg, token) in [(0, 0), (0, 41), (1, 42)] {
+                    run(Mode::Off, 0, || send(msg, arg, token));
+                }
+            }
+            assert!(with(|s| s.shown).unwrap());
+            assert_eq!((posted(a, WM_CLOSE), posted(b, WM_CLOSE)), (None, None));
+            for (n, mode, count, ok) in [(43, Mode::Reply(false), 1, false), (44, Mode::Reply(true), 1, true), (45, Mode::Off, 0, true)] {
+                for msg in [WM_SW_CLOSE_ONE, WM_SW_QUIT, WM_MBUTTONUP] {
+                    setup(true, n);
+                    run(mode, count, || {
+                        if msg == WM_MBUTTONUP {
+                            let pos = 108 | (108 << 16);
+                            send(WM_MBUTTONDOWN, 0, pos);
+                            send(msg, 0, pos);
+                        } else {
+                            send(msg, 0, n);
+                            send(msg, 0, n);
+                        }
+                    });
+                    assert_eq!(posted(a, WM_CLOSE).is_some(), ok);
+                    assert_eq!(posted(b, WM_CLOSE).is_some(), ok && msg == WM_SW_QUIT);
+                    assert_eq!((posted(a, WM_CLOSE), posted(b, WM_CLOSE)), (None, None));
+                }
+            }
+            STATE.with(|st| *st.borrow_mut() = None);
+        });
+    }
+
     /// Only hidden test windows are touched. Exercise the actual window proc and WM_CLOSE.
     #[test]
     #[ignore="creates hidden Win32 controls"]
@@ -1715,7 +1775,9 @@ mod tests {
             send(WM_SW_CLOSE_ONE,LPARAM(57));
             assert!(!pending(&mut m));
             with(|s|{s.apps.push(saved);s.apps[0].pids[0]=pid;s.shown=true;s.session=58;});
-            send(WM_LBUTTONDOWN,pos);send(WM_LBUTTONUP,pos);
+            crate::close::testing::run(crate::close::testing::Mode::Off, 0, || {
+                send(WM_LBUTTONDOWN,pos);send(WM_LBUTTONUP,pos);
+            });
             assert!(pending(&mut m));assert_eq!(m.hwnd,target);DispatchMessageW(&m);
             assert!(!IsWindow(target).as_bool());
             assert!(IsWindow(other).as_bool());assert!(!pending(&mut m));

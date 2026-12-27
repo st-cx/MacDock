@@ -26,7 +26,7 @@ pub struct Request {
     /// the dock item it is for
     pub key: String,
     /// (hwnd, title), front first
-    pub wins: Vec<(isize, String)>,
+    pub wins: Vec<(isize, u32, String)>,
     pub icon: Option<Pixmap>,
     /// the icon on screen, px
     pub anchor: RECT,
@@ -42,6 +42,7 @@ pub struct Request {
 
 /// Posted to the dock when a card is clicked; wparam is the window.
 pub const WM_FAN_PICK: u32 = WM_APP + 40;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_FAN_SHOW: u32 = WM_APP + 1;
 const WM_FAN_HIDE: u32 = WM_APP + 2;
 
@@ -136,6 +137,7 @@ struct Fan {
     open: f32,         // 0..1
     closing: bool,
     motion: bool,
+    pressed_close: Option<crate::close::Target>,
     hovered: Option<usize>,
     top: Option<usize>, // drawn last: the hovered card, or the one settling back
     off_since: Option<Instant>,
@@ -204,7 +206,7 @@ fn corners(p: &Pose, w: f32, h: f32) -> [Point; 4] {
 
 // A hung PrintWindow call can outlive a hover. Bound workers across requests,
 // process the front windows first and let late cards use the app icon.
-fn pictures(wins: &[(isize, String)], scale: f32, revision: usize) -> Vec<Option<Pixmap>> {
+fn pictures(wins: &[(isize, u32, String)], scale: f32, revision: usize) -> Vec<Option<Pixmap>> {
     let edge = (2. * CARD_W * scale).round().clamp(320., 1536.) as u32;
     collect_current(wins, std::time::Duration::from_millis(170),
         move || REVISION.load(Ordering::Acquire) == revision,
@@ -212,12 +214,12 @@ fn pictures(wins: &[(isize, String)], scale: f32, revision: usize) -> Vec<Option
 }
 
 #[cfg(test)]
-fn collect_pictures<F>(wins: &[(isize, String)], budget: std::time::Duration, capture: F) -> Vec<Option<Pixmap>>
+fn collect_pictures<F>(wins: &[(isize, u32, String)], budget: std::time::Duration, capture: F) -> Vec<Option<Pixmap>>
 where F: Fn(isize) -> Option<Pixmap> + Send + Sync + 'static {
     collect_current(wins,budget,||true,capture)
 }
 
-fn collect_current<F>(wins: &[(isize, String)], budget: std::time::Duration,
+fn collect_current<F>(wins: &[(isize, u32, String)], budget: std::time::Duration,
     current: impl Fn() -> bool + Copy + Send + 'static, capture: F) -> Vec<Option<Pixmap>>
 where F: Fn(isize) -> Option<Pixmap> + Send + Sync + 'static {
     use std::sync::{mpsc, Arc, atomic::AtomicUsize};
@@ -261,7 +263,7 @@ where F: Fn(isize) -> Option<Pixmap> + Send + Sync + 'static {
 
 #[test]
 fn obsolete_preview_never_starts_another_print() {
-    let wins: Vec<_>=(1..=MAX_CARDS).map(|i|(i as isize,String::new())).collect();
+    let wins: Vec<_>=(1..=MAX_CARDS).map(|i|(i as isize,std::process::id(),String::new())).collect();
     let pics=collect_current(&wins,std::time::Duration::from_secs(1),||false,|_|panic!("stale worker"));
     assert_eq!(pics.len(),wins.len());
     assert!(pics.iter().all(Option::is_none));
@@ -270,7 +272,7 @@ fn obsolete_preview_never_starts_another_print() {
 fn fan_limits_peak_concurrency_keeps_order_and_times_out() {
     use std::sync::{Arc,atomic::AtomicUsize};
     use std::time::Duration;
-    let wins:Vec<_>=(1..=MAX_CARDS).map(|i|(i as isize,String::new())).collect();
+    let wins:Vec<_>=(1..=MAX_CARDS).map(|i|(i as isize,std::process::id(),String::new())).collect();
     let running=Arc::new(AtomicUsize::new(0));
     let peak=Arc::new(AtomicUsize::new(0));
     let seen=peak.clone();
@@ -446,6 +448,7 @@ impl Fan {
     }
 
     fn start(&mut self, r: Request, revision: usize) {
+        self.pressed_close = None;
         let s = r.scale.max(0.5);
         self.s = s;
         self.motion = r.motion;
@@ -453,15 +456,16 @@ impl Fan {
         self.side = r.side;
         self.anchor = r.anchor;
         // back window on the left, the front one on the right and on top
-        let wins: Vec<(isize, String)> = r.wins.into_iter().take(MAX_CARDS).rev().collect();
+        let wins: Vec<(isize, u32, String)> = r.wins.into_iter().take(MAX_CARDS).rev().collect();
         let pics=pictures(&wins,s,revision);
         if REVISION.load(Ordering::Acquire) != revision {self.finish();return;}
         let ang = angles(wins.len());
-        self.cards = wins.iter().zip(pics).zip(ang).filter_map(|(((h, title), pic), angle)| {
+        self.cards = wins.iter().zip(pics).zip(ang).filter_map(|(((h, pid, title), pic), angle)| {
+            if *pid == 0 || crate::shell::window_pid(HWND(*h as *mut _)) != *pid { return None; }
             let img = make_card(pic, r.icon.as_ref(), title, s)?;
             let (w, hh) = (img.width() as f32, img.height() as f32);
             let shadow = gfx::rrect_shadow(0.0, 6.0 * s, w, hh, CORNER * s, 16.0 * s, (0, 0, 0, 0x80));
-            Some(Card { hwnd: *h, pid: crate::shell::window_pid(HWND(*h as *mut _)), img, shadow, angle, lift: 0.0 })
+            Some(Card { hwnd: *h, pid: *pid, img, shadow, angle, lift: 0.0 })
         }).collect();
         if self.cards.is_empty() {
             self.finish();
@@ -534,6 +538,7 @@ impl Fan {
     }
 
     fn close(&mut self) {
+        self.pressed_close = None;
         if self.cards.is_empty() {
             self.finish();
             return;
@@ -546,6 +551,7 @@ impl Fan {
     }
 
     fn finish(&mut self) {
+        self.pressed_close = None;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             if self.surface.is_some() {
@@ -668,6 +674,22 @@ impl Fan {
         }
     }
 
+    fn right_button(&mut self, down: bool, x: f32, y: f32) -> Option<crate::close::Target> {
+        let hit = if self.closing || self.open < 0.9 { None } else {
+            self.card_at(x, y, 0.).and_then(|i| {
+                let card = &self.cards[i];
+                let t = crate::close::Target { hwnd: HWND(card.hwnd as *mut _), pid: card.pid };
+                (t.live() && unsafe { IsWindowVisible(t.hwnd) }.as_bool()).then_some(t)
+            })
+        };
+        if down {
+            self.pressed_close = hit;
+            None
+        } else {
+            self.pressed_close.take().filter(|t| Some(*t) == hit)
+        }
+    }
+
     fn click(&mut self, x: f32, y: f32) {
         if self.closing || self.cards.is_empty() {
             return;
@@ -676,7 +698,7 @@ impl Fan {
         if let Some(i) = self.hovered.or_else(|| self.card_at(x, y, 0.0)) {
             let h = self.cards[i].hwnd;
             unsafe {
-                let _ = PostMessageW(HWND(self.dock as *mut _), WM_FAN_PICK, WPARAM(h as usize), LPARAM(0));
+                let _ = PostMessageW(HWND(self.dock as *mut _), WM_FAN_PICK, WPARAM(h as usize), LPARAM(self.cards[i].pid as isize));
             }
             self.close();
         }
@@ -700,28 +722,22 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_RBUTTONUP => {
+        WM_RBUTTONDOWN | WM_RBUTTONUP => {
             let (x,y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0>>16)&0xffff) as i16 as f32);
-            let target = with(|f| {
-                if f.closing || f.open < 0.9 { return None; }
-                let i=f.card_at(x,y,0.)?;
-                let card=&f.cards[i];
-                Some((HWND(card.hwnd as *mut _),card.pid))
-            }).flatten();
-            if let Some((win,pid)) = target {
-                if pid==0 || crate::shell::window_pid(win)!=pid { return LRESULT(0); }
-                let mut title=[0u16;256];
-                let count=GetWindowTextW(win,&mut title).max(0) as usize;
-                let q=format!("{}?\n{}",crate::i18n::t("Close Window"),String::from_utf16_lossy(&title[..count]));
-                let msg=crate::shell::wide(&q);
+            if msg == WM_RBUTTONDOWN {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE};
+                let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE, hwndTrack: h, ..Default::default() };
+                let _ = TrackMouseEvent(&mut track);
+            }
+            if let Some(target) = with(|f| f.right_button(msg == WM_RBUTTONDOWN, x, y)).flatten() {
                 with(|f| f.finish());
-                if MessageBoxW(HWND::default(),windows::core::PCWSTR(msg.as_ptr()),w!("Dock"),
-                    MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2|MB_TOPMOST)==IDOK &&
-                    crate::shell::window_pid(win)==pid {
-                    crate::shell::close(win);
-                }
+                crate::close::Request::Window(target).send(HWND::default(), crate::close::Via::Window);
             }
             return LRESULT(0);
+        }
+        WM_CANCELMODE | WM_CAPTURECHANGED | WM_MOUSELEAVE | WM_LBUTTONDOWN => {
+            with(|f| f.pressed_close = None);
         }
         WM_LBUTTONUP => {
             let (x, y) = ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
@@ -754,7 +770,7 @@ pub fn start() {
         STATE.with(|st| {
             *st.borrow_mut() = Some(Fan {
                 hwnd, cards: Vec::new(), s: 1.0, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0), anchor: RECT::default(), low: 0.0,
-                open: 0.0, closing: false, motion: true, hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side: 0,
+                open: 0.0, closing: false, motion: true, pressed_close: None, hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side: 0,
                 surface: None, drawn: false,
             })
         });
@@ -839,7 +855,7 @@ mod tests {
         let mut f = Fan {
             hwnd: HWND::default(), cards, s, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
             anchor: RECT { left: 1200, top: 1840, right: 1290, bottom: 1930 }, low: 0.0, open: 1.0, closing: false, motion: true,
-            hovered: Some(2), top: Some(2), off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false,
+            pressed_close: None, hovered: Some(2), top: Some(2), off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false,
         };
         f.layout(RECT { left: 0, top: 0, right: 2560, bottom: 2000 });
         f.open = 1.0;
@@ -851,6 +867,50 @@ mod tests {
         eprintln!("fan size {:?} pos {:?} pivot {:?}", f.size, f.pos, f.pivot);
         let path = format!(r"{}/target/fan.png", env!("CARGO_MANIFEST_DIR"));
         assert!(gfx::save_png(&path, out.width(), out.height(), out.data()));
+    }
+
+    #[test]
+    #[ignore = "private desktop, synthetic cards and right button"]
+    fn fan_close_policy_matches_press_release_and_pid() {
+        use crate::close::testing::{fixture, posted, run, Mode};
+        fixture(|panel, a, b| unsafe {
+            let make = || {
+                let cards = vec![Card { hwnd: a.hwnd.0 as isize, pid: a.pid, img: Pixmap::new(232, 150).unwrap(),
+                    shadow: None, angle: 0., lift: 0. }];
+                let mut f = Fan { hwnd: panel.hwnd, cards, s: 1., pos: (0,0), size: (1,1), pivot: (0.,0.),
+                    anchor: RECT { left: 1000, top: 1400, right: 1060, bottom: 1460 }, low: 0., open: 1.,
+                    closing: false, motion: false, pressed_close: None, hovered: None, top: None, off_since: None,
+                    last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false };
+                f.layout(RECT { left: 0, top: 0, right: 2560, bottom: 1600 });
+                let (w, h) = f.card_size(0);
+                let mut pt = Point::from_xy(w/2., h/2.);
+                transform(&f.rest_pose(0), w, h).map_point(&mut pt);
+                STATE.with(|st| *st.borrow_mut() = Some(f));
+                LPARAM(pt.x.round() as isize | ((pt.y.round() as isize) << 16))
+            };
+            let pos = make();
+            let send = |m| { wndproc(panel.hwnd, m, WPARAM(0), pos); };
+            run(Mode::Off, 0, || {
+                send(WM_RBUTTONUP);
+                for msg in [WM_CANCELMODE, WM_MOUSELEAVE, WM_CAPTURECHANGED] {
+                    send(WM_RBUTTONDOWN); send(msg); send(WM_RBUTTONUP);
+                }
+                send(WM_RBUTTONDOWN);
+                with(|f| f.cards[0].hwnd = b.hwnd.0 as isize);
+                send(WM_RBUTTONUP);
+                with(|f| f.cards[0].pid += 1);
+                send(WM_RBUTTONDOWN); send(WM_RBUTTONUP);
+            });
+            assert_eq!((posted(a, WM_CLOSE), posted(b, WM_CLOSE)), (None, None));
+            let click = || { send(WM_RBUTTONDOWN); send(WM_RBUTTONUP); };
+            make();
+            run(Mode::Reply(false), 1, click);
+            assert_eq!(posted(a, WM_CLOSE), None);
+            make();
+            run(Mode::Off, 0, click);
+            assert_eq!((posted(a, WM_CLOSE), posted(b, WM_CLOSE)), (Some(0), None));
+            STATE.with(|st| *st.borrow_mut() = None);
+        });
     }
 
     /// Two overlapping cards, the pointer on the lower edge of the right one, where its lift leaves it and
@@ -865,7 +925,7 @@ mod tests {
         let mut f = Fan {
             hwnd: HWND::default(), cards, s, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
             anchor: RECT { left: 1000, top: 1400, right: 1060, bottom: 1460 }, low: 0.0, open: 1.0, closing: false, motion: true,
-            hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false,
+            pressed_close: None, hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false,
         };
         f.layout(RECT { left: 0, top: 0, right: 2560, bottom: 1600 });
         f.open = 1.0;
@@ -900,7 +960,7 @@ mod tests {
             let mut f = Fan {
                 hwnd: HWND::default(), cards, s: 1.0, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
                 anchor, low: 0.0, open: 1.0, closing: false, motion: true,
-                hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side, surface: None, drawn: false,
+                pressed_close: None, hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side, surface: None, drawn: false,
             };
             f.layout(mon);
             f.open = 1.0;

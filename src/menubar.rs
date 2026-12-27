@@ -1538,12 +1538,12 @@ impl MenuBar {
         match d {
             Do::None | Do::Child(..) | Do::Parent => {}
             Do::Native(hwnd, pid, name, index, id, label, path) => {
-                // Native File > Exit must have the same guard as the Dock.
-                let command = label.split('\t').next().unwrap_or("").replace('&', "").to_lowercase();
-                if ["exit", "quit", "退出", "結束", "关闭所有", "close all"].iter().any(|s| command.starts_with(s)) {
-                    let app = self.display_app_name();
-                    if !confirm(self.hwnd, &crate::i18n::fmt!("Run {command} for {app}?", "确定对 {app} 执行“{command}”吗？")) { return None; }
-                }
+                if hwnd != self.target || pid != self.target_pid || !self.target_ok() { return None; }
+                let app = self.display_app_name();
+                if native_close(id, &label, app) && !crate::close::allow(self.hwnd, || {
+                    let command = label.split('\t').next().unwrap_or("").replace('&', "");
+                    crate::i18n::fmt!("Run {command} for {app}?", "确定对 {app} 执行“{command}”吗？")
+                }) { return None; }
                 // Recheck identity, command and enabled state after the popup.
                 if hwnd == self.target && self.target_ok() && shell::window_pid(hwnd) == pid {
                     if let Some(rows) = native_level(hwnd, name, &path) {
@@ -1552,6 +1552,12 @@ impl MenuBar {
                         }
                     }
                 }
+            }
+            Do::Keys([VK_CONTROL, b'W']) => {
+                let label = if self.profile == AppMenu::Code {
+                    crate::i18n::fmt!("Close editor", "关闭当前编辑器")
+                } else { crate::i18n::t("Close Current Tab").into() };
+                crate::close::tab(self.hwnd, self.target, self.target_pid, &label);
             }
             Do::Keys(k) => {
                 // hand focus back to the app the user was in, then send it the shortcut
@@ -1565,26 +1571,25 @@ impl MenuBar {
             Do::Notifications =>return Some(BarAct::Flyout(Extra::Notifications,unsafe{GetSystemMetrics(SM_CXSCREEN)}-10)),
             Do::KeysNow(k) => key(k),
             Do::Launch(t) => shell::launch(t),
-            Do::HideApp | Do::QuitApp | Do::HideOthers => {
+            Do::QuitApp => {
                 if self.target_ok() {
-                    let pid = shell::window_pid(self.target);
+                    let wins = quit_group(&self.shell.app_windows(), self.target, self.target_pid);
+                    crate::close::Request::App(self.display_app_name().into(), wins)
+                        .send(self.hwnd, crate::close::Via::Window);
+                }
+            }
+            Do::HideApp | Do::HideOthers => {
+                if self.target_ok() {
                     let others = matches!(d, Do::HideOthers);
                     let wins: Vec<_> = self.shell.app_windows().into_iter()
-                        .filter(|w| (w.pid != pid) == others).map(|w| w.hwnd).collect();
-                    if matches!(d, Do::QuitApp) {
-                        if crate::dock::confirm_close_all(self.hwnd, self.display_app_name(), wins.len()) {
-                            for h in wins { if shell::window_pid(h) == pid { shell::close(h); } }
-                        }
-                    } else {
-                        crate::genie::remember_hidden(&wins);
-                        crate::genie::minimize_all(&wins);
-                    }
+                        .filter(|w| (w.pid != self.target_pid) == others).map(|w| w.hwnd).collect();
+                    crate::genie::remember_hidden(&wins);
+                    crate::genie::minimize_all(&wins);
                 }
             }
             Do::CloseWindow => {
-                if self.target_ok() {
-                    shell::close(self.target);
-                }
+                let target = crate::close::Target { hwnd: self.target, pid: self.target_pid };
+                crate::close::Request::Window(target).send(self.hwnd, crate::close::Via::Window);
             }
             Do::Minimize => {
                 if self.target_ok() {
@@ -1634,7 +1639,7 @@ impl MenuBar {
             Do::Effect(n) => push(Ev::Settings(crate::fly_settings::Change::Set(crate::fly_settings::Key::Snow,n as f64,true))),
             Do::Settings => return Some(BarAct::OpenSettings),
 
-            Do::Quit => if crate::dock::confirm_exit(self.hwnd) { return Some(BarAct::Quit); },
+            Do::Quit => if crate::close::quit_dock(self.hwnd) { return Some(BarAct::Quit); },
         }
         None
     }
@@ -1997,12 +2002,122 @@ impl MenuBar {
     }
 }
 
+/// Win32 exposes text and optional gestures for copied application menus,
+/// not a standardized command ID. Match complete names and common shortcuts,
+/// including CJK mnemonics, without classifying "Exit Full Screen" as Quit.
+fn native_close(id: u32, raw: &str, app: &str) -> bool {
+    let (label, keys) = raw.split_once('\t').unwrap_or((raw, ""));
+    let label = label.replace('&', "").to_lowercase();
+    let mut name = label.trim_end_matches([' ', '.', '…']);
+    if let Some((head, tail)) = name.rsplit_once(['(', '（']) {
+        if tail.trim_end_matches([')', '）']).chars().count() == 1 {
+            name = head.trim_end();
+        }
+    }
+    let name = name.trim();
+    if id == SC_CLOSE || matches!(name,
+        "exit" | "quit" | "exit application" | "quit application" | "quit app" | "exit app" |
+        "close" | "close window" | "close current window" | "close all" | "close all windows" |
+        "close tab" | "close current tab" | "close all tabs" | "close editor" | "close document" |
+        "退出" | "退出程序" | "退出应用" | "退出应用程序" | "退出軟體" | "退出软件" | "結束" | "結束程式" |
+        "結束應用程式" | "关闭" | "关闭窗口" | "关闭当前窗口" | "关闭所有窗口" | "关闭全部窗口" |
+        "關閉" | "關閉視窗" | "關閉所有視窗" | "关闭标签页" | "关闭当前标签页" | "關閉分頁" |
+        "終了" | "閉じる" | "ウィンドウを閉じる" | "keluar" | "tutup" | "tutup jendela") {
+        return true;
+    }
+    let app = app.trim().to_lowercase();
+    if !app.is_empty() && ["exit ", "quit ", "退出", "結束", "关闭", "關閉"].iter()
+        .any(|p| name.strip_prefix(p).is_some_and(|tail| tail.trim() == app)) {
+        return true;
+    }
+    matches!(keys.replace(' ', "").to_ascii_lowercase().as_str(),
+        "alt+f4" | "ctrl+w" | "ctrl+shift+w" | "ctrl+f4" | "ctrl+q" | "alt+x")
+}
+
+/// A host process may contain several unrelated windows (e.g. packaged
+/// apps or browser profiles). Do not broaden a stale target to its whole PID.
+fn quit_group(wins: &[shell::AppWindow], h: HWND, pid: u32) -> Vec<crate::close::Target> {
+    let Some(active) = wins.iter().find(|w| w.hwnd == h && w.pid == pid && pid != 0) else {
+        return Vec::new();
+    };
+    wins.iter().filter(|w| w.hwnd == h && w.pid == pid || (
+        w.pid == pid && (active.aumid.is_some() || active.exe.is_some()) &&
+        w.aumid == active.aumid && w.exe == active.exe &&
+        w.profile_directory == active.profile_directory
+    )).map(Into::into).collect()
+}
+
 fn menu_title(text: &str, name: &str) -> bool {
     let title = text.split(['(', '（']).next().unwrap_or("").replace('&', "");
     let title = title.trim();
     title.eq_ignore_ascii_case(name) || matches!((title, name),
         ("文件" | "檔案", "File") | ("编辑" | "編輯", "Edit") | ("查看" | "视图" | "檢視", "View") |
         ("窗口" | "視窗", "Window") | ("帮助" | "說明", "Help"))
+}
+
+#[test]
+fn copied_menu_closes_distinguish_full_screen_and_navigation() {
+    for label in ["&Close\tCtrl+W","E&xit","Quit Demo…","关闭(&C)","退出（&X）…","關閉視窗",
+        "退出 Demo","終了","Close All Windows","Fermer\tAlt + F4","关闭所有窗口"] {
+        assert!(native_close(8, label, "Demo"), "{label}");
+    }
+    for label in ["退出全屏","退出登录","关闭侧边栏","退出编辑模式","关闭预览","Exit Full Screen\tF11",
+        "Close sidebar","Reopen closed tab\tCtrl+Shift+T", "Exit preview"] {
+        assert!(!native_close(8, label, "Demo"), "{label}");
+    }
+    assert!(native_close(SC_CLOSE, "custom", "Demo"));
+}
+
+#[test]
+fn menu_quit_does_not_expand_to_other_profiles_or_shared_hosts() {
+    let win = |id: usize, pid, app: &str, profile: &str| shell::AppWindow {
+        hwnd: HWND(id as *mut _), pid, exe: Some("browser.exe".into()), aumid: Some(app.into()),
+        profile_directory: Some(profile.into()), window_aumid: None, relaunch: None, title: "test".into(),
+    };
+    let a = win(1, 4, "one", "a");
+    let b = win(2, 4, "one", "a");
+    let wins = [a.clone(), b.clone(), win(3, 4, "two", "a"), win(4, 4, "one", "b"), win(5, 5, "one", "a")];
+    assert_eq!(quit_group(&wins, a.hwnd, 4), vec![(&a).into(), (&b).into()]);
+    assert!(quit_group(&wins, a.hwnd, 5).is_empty());
+    assert!(quit_group(&wins[1..], a.hwnd, 4).is_empty());
+    let mut unknown = [a, b];
+    for w in &mut unknown { w.aumid = None; w.exe = None; }
+    assert_eq!(quit_group(&unknown, unknown[0].hwnd, 4).len(), 1);
+}
+
+#[test]
+#[ignore = "private desktop, test-only native menu, no synthetic system input"]
+fn menu_close_policy_includes_native_exit_and_dock() {
+    use crate::close::testing::{fixture, posted, run, Mode};
+    fixture(|panel, a, b| unsafe {
+        let mut menu = MenuBar::new(panel.hwnd, false, false, false);
+        menu.target = a.hwnd;
+        menu.target_pid = a.pid;
+        let root = CreateMenu().unwrap();
+        let file = CreatePopupMenu().unwrap();
+        AppendMenuW(root, MF_POPUP, file.0 as usize, w!("&File")).unwrap();
+        AppendMenuW(file, MF_STRING, 9, w!("&Exit\tAlt+F4")).unwrap();
+        SetMenu(a.hwnd,root).unwrap();
+        let exit = || native_menu(a.hwnd, "File").unwrap().pop().unwrap().1;
+        run(Mode::Reply(false), 4, || {
+            menu.run(Do::CloseWindow);
+            menu.run(exit());
+            assert!(menu.run(Do::Quit).is_none());
+            menu.run(Do::Keys(&[VK_CONTROL, b'W']));
+        });
+        assert_eq!((posted(a, WM_CLOSE),posted(a, WM_COMMAND)),(None,None));
+        run(Mode::Off, 0, || {
+            menu.run(Do::CloseWindow);
+            menu.run(exit());
+            assert!(matches!(menu.run(Do::Quit), Some(BarAct::Quit)));
+            let stale = exit();
+            let _ = EnableMenuItem(file, 9, MF_BYCOMMAND | MF_GRAYED);
+            menu.run(stale);
+        });
+        assert_eq!((posted(a, WM_CLOSE),posted(a, WM_COMMAND)), (Some(0),Some(9)));
+        assert_eq!(posted(a, WM_COMMAND), None);
+        assert_eq!(posted(b, WM_CLOSE), None);
+    });
 }
 
 #[test]

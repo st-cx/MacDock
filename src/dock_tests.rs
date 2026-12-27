@@ -1059,7 +1059,7 @@ fn overflow_picker_menu_filters_stale_windows() {
         assert_eq!(it.menu_windows(true).1,None);
         d.items.push(it);
         assert!(d.preview_target(windows[0],std::process::id()));
-        assert!(d.preview_target(windows[0],0));
+        assert!(!d.preview_target(windows[0],0));
         assert!(!d.preview_target(windows[0],std::process::id()+1));
         assert!(!d.preview_target(hwnd,0));
         for &h in &windows[12..] {

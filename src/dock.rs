@@ -288,27 +288,6 @@ fn ev(h: HWND, e: DockEv) {
     push(Ev::Dock(h, e));
 }
 
-fn request_close(owner: HWND, wins: &[AppWindow]) {
-    let mut rejected=false;
-    for w in wins {
-        if w.pid==0 || shell::window_pid(w.hwnd)!=w.pid {continue}
-        // Use the system menu close path. Never synthesize global Alt+F4
-        // or terminate a process if the target refuses the request.
-        if unsafe { PostMessageW(w.hwnd,WM_SYSCOMMAND,WPARAM(SC_CLOSE as usize),LPARAM(0)) }.is_err() {
-            rejected=true;
-        }
-    }
-    if rejected {
-        let msg=shell::wide(crate::i18n::t("Windows could not deliver the close request. Quit from the app instead."));
-        unsafe {MessageBoxW(owner,PCWSTR(msg.as_ptr()),w!("Dock"),MB_OK|MB_ICONWARNING|MB_TOPMOST);}
-    }
-}
-
-pub fn confirm_exit(owner: HWND) -> bool {
-    let q = shell::wide(crate::i18n::t("Quit Dock and restore the Windows taskbar?"));
-    unsafe { MessageBoxW(owner, PCWSTR(q.as_ptr()), w!("Dock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2) == IDOK }
-}
-
 fn tab_app(exe: &str) -> bool {
     matches!(exe.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase().as_str(),
         "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe" |
@@ -322,37 +301,6 @@ fn tab_command_requires_known_executable() {
     assert!(tab_app("Code.exe"));
     assert!(!tab_app("fakechrome.exe"));
     assert!(!tab_app("explorer.exe"));
-}
-
-fn close_tab(h: HWND, pid: u32) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT, VK_MENU, VK_CONTROL, VK_LWIN, VK_RWIN};
-    if pid == 0 || shell::window_pid(h) != pid || unsafe { IsHungAppWindow(h) }.as_bool() { return; }
-    shell::activate(h);
-    // Never send Ctrl+Shift+W (close the entire window) or type into
-    // another application when foreground activation was refused.
-    unsafe {
-        if [VK_SHIFT, VK_MENU, VK_CONTROL, VK_LWIN, VK_RWIN].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) { return; }
-        if GetForegroundWindow() == h && shell::window_pid(h) == pid && !IsIconic(h).as_bool() {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD,
-                KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY};
-            let stroke = |vk, up| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 { ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk), dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
-                    ..Default::default()
-                }},
-            };
-            let key = b'W' as u16;
-            let sequence = [stroke(VK_CONTROL.0, false), stroke(key, false), stroke(key, true), stroke(VK_CONTROL.0, true)];
-            SendInput(&sequence, std::mem::size_of::<INPUT>() as i32);
-        }
-    }
-}
-
-pub fn confirm_close_all(owner: HWND, app: &str, windows: usize) -> bool {
-    let q = crate::i18n::t("Close all {n} windows of {app}?").replace("{n}", &windows.to_string()).replace("{app}", app);
-    let q = shell::wide(&q);
-    unsafe { MessageBoxW(owner, PCWSTR(q.as_ptr()), w!("Dock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2) == IDOK }
 }
 
 /// An app's windows are up above its icon: the picker's previews, or the fan of cards.
@@ -3548,7 +3496,7 @@ impl Dock {
                             add(Entry::item("Close Current Window…"), Some(Do::CloseCurrent(w.hwnd,w.pid)));
                         }
                         if let Some(w) = target.filter(|w| w.exe.as_deref().or(it.exe.as_deref()).is_some_and(tab_app)) {
-                            add(Entry::item("Close Current Tab").gesture("Ctrl+W"), Some(Do::CloseTab(w.hwnd, shell::window_pid(w.hwnd))));
+                            add(Entry::item("Close Current Tab").gesture("Ctrl+W"), Some(Do::CloseTab(w.hwnd, w.pid)));
                         }
                     } else if it.launch.is_some() {
                         add(Entry::item("Open"), Some(Do::Launch));
@@ -3596,7 +3544,7 @@ impl Dock {
             Do::Profile=>self.toggle_local_windows(),
             Do::Customize=>self.customize(i,anchor),
             Do::Hide => self.set_auto_hide(!self.auto_hide()),
-            Do::QuitDock => if confirm_exit(self.hwnd) { return Some(Act::Quit); },
+            Do::QuitDock => if crate::close::quit_dock(self.hwnd) { return Some(Act::Quit); },
             Do::Settings => return Some(Act::OpenSettings),
             Do::Launchpad => return Some(Act::OpenLaunchpad),
             Do::OpenTrash => shell::launch(TRASH),
@@ -3661,21 +3609,16 @@ impl Dock {
                     shell::show_in_explorer(&e);
                 }
             }
-            Do::CloseTab(h, pid) => close_tab(h, pid),
-            Do::CloseCurrent(h,pid) => {
-                if let Some(w) = self.items[i].wins.iter().find(|w| w.hwnd==h && w.pid==pid) {
-                    let question = shell::wide(&crate::i18n::fill("Close the window “{}”?",&w.title.chars().take(70).collect::<String>()));
-                    if !self.cfg.confirm_close || unsafe { MessageBoxW(self.hwnd, PCWSTR(question.as_ptr()), w!("Dock"),
-                        MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2)==IDOK } {
-                        request_close(self.hwnd, std::slice::from_ref(w));
-                    }
+            Do::CloseTab(h, pid) => crate::close::tab(self.hwnd, h, pid, crate::i18n::t("Close Current Tab")),
+            Do::CloseCurrent(h, pid) => {
+                if let Some(w) = self.items[i].wins.iter().find(|w| w.hwnd == h && w.pid == pid) {
+                    crate::close::Request::Window(w.into()).send(self.hwnd, crate::close::Via::SystemMenu);
                 }
             }
             Do::QuitApp => {
                 let it = &self.items[i];
-                if !self.cfg.confirm_close || confirm_close_all(self.hwnd, &it.name, it.wins.len()) {
-                    request_close(self.hwnd, &it.wins);
-                }
+                crate::close::Request::App(it.name.clone(), it.wins.iter().map(Into::into).collect())
+                    .send(self.hwnd, crate::close::Via::SystemMenu);
             }
             Do::ToggleRecents => {
                 self.cfg.show_recents = !self.cfg.show_recents;
@@ -4416,10 +4359,9 @@ impl Dock {
     }
 
     fn preview_target(&self, h: HWND, claimed_pid: u32) -> bool {
-        // The legacy fan passes zero. Both senders must still match a known,
-        // live Dock window, even if Windows reused this HWND in the meantime.
+        // Both preview styles carry the PID seen at enumeration.
         let pid = shell::window_pid(h);
-        pid != 0 && (claimed_pid == 0 || claimed_pid == pid)
+        pid != 0 && claimed_pid == pid
             && self.items.iter().any(|it| !it.leaving
                 && it.wins.iter().any(|w| w.hwnd == h && w.pid == pid))
     }
@@ -4435,8 +4377,8 @@ impl Dock {
             right: ((sx + ox + w) * d).round() as i32,
             bottom: ((sy + oy + h) * d).round() as i32,
         };
-        let mut wins: Vec<(isize, String)> = it.live_windows()
-            .map(|w| (w.hwnd.0 as isize, w.title.clone())).collect();
+        let mut wins: Vec<_> = it.live_windows()
+            .map(|w| (w.hwnd.0 as isize, w.pid, w.title.clone())).collect();
         if wins.is_empty() { return; }
         if picker {
             // in the order the windows turned up, so each keeps its place from one look to the next
@@ -5688,10 +5630,13 @@ fn close_request_targets_only_selected_window() {
         let other=make();
         let mut win=AppWindow{hwnd:h,pid:0,exe:None,aumid:None,window_aumid:None,profile_directory:None,relaunch:None,title:String::new()};
         let mut msg=MSG::default();
-        request_close(HWND::default(),std::slice::from_ref(&win));
+        use crate::close::{testing::{run, Mode}, Request, Via};
+        run(Mode::Reply(true), 0, || Request::Window((&win).into()).send(HWND::default(), Via::SystemMenu));
         assert!(!PeekMessageW(&mut msg,h,WM_SYSCOMMAND,WM_SYSCOMMAND,PM_REMOVE).as_bool());
         win.pid=std::process::id();
-        request_close(HWND::default(),&[win]);
+        assert!(!run(Mode::Reply(false), 1, || Request::Window((&win).into()).send(HWND::default(), Via::SystemMenu)));
+        assert!(!PeekMessageW(&mut msg,h,WM_SYSCOMMAND,WM_SYSCOMMAND,PM_REMOVE).as_bool());
+        assert!(run(Mode::Off, 0, || Request::Window((&win).into()).send(HWND::default(), Via::SystemMenu)));
         assert!(PeekMessageW(&mut msg,h,WM_SYSCOMMAND,WM_SYSCOMMAND,PM_REMOVE).as_bool());
         DispatchMessageW(&msg);
         assert!(!IsWindow(h).as_bool());
