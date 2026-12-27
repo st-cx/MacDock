@@ -1,0 +1,340 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -103,2 +103,6 @@
+ [target.'cfg(windows)'.build-dependencies]
+ windows = { version = "0.58", features = ["Win32_Graphics_Direct3D_Fxc"] }
++
++[dev-dependencies.windows]
++version = "0.58"
++features = ["Win32_System_StationsAndDesktops"]
+diff --git a/src/genie.rs b/src/genie.rs
+--- a/src/genie.rs
++++ b/src/genie.rs
+@@ -3863,3 +3863,105 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod comparison {
++    //! Compare the normal GPU renderer and CPU fallback with synthetic content.
++    //! Both variants are called with the same single-window image and wall clock.
++    //! No start(), no hooks, no system animation changes, no screen readbacks.
++    use super::*;
++
++    fn stats(v: &mut [u128]) -> (u128, u128, u128) {
++        v.sort_unstable();
++        (v[v.len() / 2], v[v.len() * 95 / 100], *v.last().unwrap())
++    }
++
++    #[test]
++    #[ignore = "private desktop only, requires DWM"]
++    fn compare_genie_native_motion() {
++        let _desktop = crate::desktop_tests::Desktop::isolated();
++        let mut tile = Pixmap::new(1680, 960).unwrap();
++        for (i, p) in tile.data_mut().chunks_exact_mut(4).enumerate() {
++            let b = (i % 199) as u8;
++            p.copy_from_slice(&[b, (i / 1680) as u8, 255 - b, 255]);
++        }
++        let tile = Arc::new(tile);
++        let win = R {
++            x: 90.,
++            y: 44.,
++            w: 1680.,
++            h: 960.,
++        };
++        let icon = R {
++            x: 825.,
++            y: 1008.,
++            w: 68.,
++            h: 68.,
++        };
++        let cpu = std::env::var("MD_BENCH_CPU").as_deref() == Ok("1");
++        let mut player = Genie::new();
++        player.gpu_tried = cpu;
++        for turn in 0..10 {
++            let restore = turn % 2 == 1;
++            let mut cost = Vec::with_capacity(300);
++            let mut intervals = Vec::with_capacity(300);
++            let mut waiting = 0;
++            let mut first = 0;
++            let begin = Instant::now();
++            assert!(player.play(
++                0,
++                tile.clone(),
++                win,
++                icon,
++                restore,
++                Then::Nothing,
++                Then::Nothing,
++                Pour::Down
++            ));
++            let setup = begin.elapsed().as_micros();
++            let gpu = player.gpu.is_some();
++            assert_ne!(cpu, gpu);
++            let mut last = begin;
++            let mut reached = false;
++            while player.busy() {
++                assert!(begin.elapsed().as_secs() < 12);
++                let now = Instant::now();
++                player.frame();
++                let submit = now.elapsed().as_micros();
++                if !reached {
++                    if let Some(anim) = &player.anim {
++                        if anim.head.time > 0. {
++                            if first == 0 {
++                                first = begin.elapsed().as_micros();
++                            }
++                        } else {
++                            waiting += 1;
++                        }
++                        if !cost.is_empty() {
++                            intervals.push((now - last).as_micros());
++                        }
++                        cost.push(submit);
++                        reached = anim.finished.is_some();
++                        last = now;
++                    }
++                }
++                unsafe {
++                    windows::Win32::Graphics::Dwm::DwmFlush().unwrap();
++                }
++            }
++            assert!(first > 0 && intervals.len() >= 4);
++            let (p50, p95, peak) = stats(&mut intervals);
++            let (ms, tail, worst) = stats(&mut cost);
++            println!(
++                "MDGESTURE {turn} {} {setup} {first} {waiting} {} {p50} {p95} {peak} {ms} {tail} {worst}",
++                gpu as u8,
++                cost.len()
++            );
++            assert!(!unsafe { IsWindowVisible(player.overlay()) }.as_bool());
++        }
++        player.reset_overlay();
++        unsafe {
++            DestroyWindow(player.hwnd).unwrap();
++        }
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1542,3 +1542,56 @@
+         let _ = TerminateProcess(GetCurrentProcess(), 0);
+     }
+ }
++
++#[cfg(test)]
++mod desktop_tests {
++    //! Explicit opt-in Windows UI regressions. These tests never switch the input
++    //! desktop or synthesize user input. All actions target windows created here.
++    use crate::shell;
++    use windows::{
++        core::PCWSTR,
++        Win32::System::{StationsAndDesktops::*, Threading::GetCurrentThreadId},
++    };
++
++    pub(crate) struct Desktop {
++        previous: HDESK,
++        handle: HDESK,
++        _name: Vec<u16>,
++    }
++    impl Desktop {
++        pub(crate) fn isolated() -> Self {
++            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            let name = shell::wide(&format!("MacDock-Test-{}-{seq}", std::process::id()));
++            unsafe {
++                let previous = GetThreadDesktop(GetCurrentThreadId()).unwrap();
++                let handle = CreateDesktopW(
++                    PCWSTR(name.as_ptr()),
++                    None,
++                    None,
++                    DESKTOP_CONTROL_FLAGS(0),
++                    0x10000000,
++                    None,
++                )
++                .unwrap();
++                assert_ne!(previous, handle);
++                let desktop = Self {
++                    previous,
++                    handle,
++                    _name: name,
++                };
++                SetThreadDesktop(handle).unwrap();
++                assert_eq!(GetThreadDesktop(GetCurrentThreadId()).unwrap(), handle);
++                desktop
++            }
++        }
++    }
++    impl Drop for Desktop {
++        fn drop(&mut self) {
++            unsafe {
++                let _ = SetThreadDesktop(self.previous);
++                let _ = CloseDesktop(self.handle);
++            }
++        }
++    }
++}
+diff --git a/src/switcher.rs b/src/switcher.rs
+--- a/src/switcher.rs
++++ b/src/switcher.rs
+@@ -1120,3 +1120,157 @@
+         assert_eq!(name_x(PX + 460.0, 100.0, PX, pw, S), 435.0); // hugging the right edge
+     }
+ }
++
++#[cfg(test)]
++mod comparison {
++    //! Controlled mouse hit test + selection + one screen submission. The
++    //! production glide is left enabled, but no global cursor event is injected.
++    use super::*;
++    fn demo() -> Switcher {
++        Switcher {
++            ticket: 0,
++            hwnd: HWND::default(),
++            shell: Shell::default(),
++            icons: HashMap::new(),
++            icon_px: 0,
++            loader: None,
++            apps: Vec::new(),
++            sel: 0,
++            shown: true,
++            s: 1.0,
++            pos: (0, 0),
++            size: (1, 1),
++            cell: 1.0,
++            glass: None,
++            glass_job: None,
++            surface: None,
++            label: None,
++            shown_at: None,
++            slide: None,
++            vdm: None,
++            mon: target_monitor(),
++            this_screen: true,
++            per_window: false,
++            vis: 0,
++            first: 0,
++        }
++    }
++    fn fixture(n: usize, scale: f32, cell: f32) -> Switcher {
++        let mut s = demo();
++        s.vis = n;
++        s.s = scale;
++        s.cell = cell * scale;
++        let w = (2. * (MARGIN + PAD) * scale + s.cell * n as f32).ceil() as u32;
++        let h = ((2. * MARGIN + PAD * 1.5 + NAME_H) * scale + s.cell).ceil() as u32;
++        s.size = (w, h);
++        s.icon_px = (s.cell * ICON / (ICON + 2. * CELL_PAD)).round() as u32;
++        for i in 0..n {
++            let name = match i % 3 {
++                0 => format!("文件资源管理器 · {i}"),
++                1 => format!("Terminal {i}"),
++                _ => format!("A long window title for a text editor with project name {i}"),
++            };
++            let key = i.to_string();
++            s.apps.push(App {
++                key: key.clone(),
++                name,
++                icon: key,
++                wins: vec![],
++            });
++        }
++        s
++    }
++
++    fn center(s: &Switcher, i: usize) -> (i32, i32) {
++        let (x, y) = s.cell_origin(i);
++        ((x + s.cell / 2.).round() as i32, (y + s.cell / 2.).round() as i32)
++    }
++    fn build(n: usize, scale: f32, cell: f32) -> Switcher {
++        let mut s = fixture(n, scale, cell);
++        let panel = unsafe {
++            CreateWindowExW(
++                WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
++                w!("STATIC"),
++                w!("switcher-test"),
++                WS_POPUP,
++                0,
++                0,
++                1,
++                1,
++                HWND::default(),
++                HMENU::default(),
++                GetModuleHandleW(None).unwrap(),
++                None,
++            )
++            .unwrap()
++        };
++        s.hwnd = panel;
++        for (i, a) in s.apps.iter().enumerate() {
++            let mut img = Pixmap::new(s.icon_px, s.icon_px).unwrap();
++            for (j, p) in img.data_mut().chunks_exact_mut(4).enumerate() {
++                let k = (i * 27 + j / s.icon_px as usize + j) as u8;
++                p.copy_from_slice(&[k, 255 - k, k / 2, 255]);
++            }
++            s.icons.insert(
++                a.icon.clone(),
++                Icon {
++                    name: a.name.clone(),
++                    src: String::new(),
++                    exe: None,
++                    pm: Some(img),
++                    px: s.icon_px,
++                    asked: s.icon_px,
++                },
++            );
++        }
++        let mut bg = Pixmap::new(s.size.0, s.size.1).unwrap();
++        bg.fill(Color::from_rgba8(41, 53, 67, 241));
++        s.glass = Some(bg);
++        s.render();
++        unsafe {
++            let _ = ShowWindow(panel, SW_SHOWNOACTIVATE);
++        }
++        s
++    }
++    #[test]
++    #[ignore = "synthetic hover comparison, isolated desktop"]
++    fn compare_switcher_native_motion() {
++        let _desktop = crate::desktop_tests::Desktop::isolated();
++        crate::flyout::set_motion(true);
++        for (n, scale, cell) in [(16usize, 1.5, 90.), (24, 2., 73.25)] {
++            let mut s = build(n, scale, cell);
++            let count = 400;
++            // Keep animation timing local: no pacer or messages to Explorer.
++            let mut samples = Vec::with_capacity(count);
++            let mut immediate = 0;
++            for j in 1..=count + n {
++                let i = (j * 7) % n;
++                let p = center(&s, i);
++                ANIMATING.store(true, Ordering::Relaxed);
++                let start = Instant::now();
++                let hit = s.cell_at(p.0 as f32, p.1 as f32).unwrap();
++                s.select(hit);
++                let spent = start.elapsed().as_micros();
++                if j > n {
++                    samples.push(spent);
++                    if (s.highlight_x(Instant::now()) - s.cell_origin(i).0).abs() <= 0.5 {
++                        immediate += 1;
++                    }
++                }
++                assert_eq!(s.sel, i);
++                ANIMATING.store(false, Ordering::Relaxed);
++            }
++            samples.sort_unstable();
++            println!(
++                "MDHOVER {n} {scale} {count} {} {} {} {} {immediate}",
++                samples[count / 2],
++                samples[count * 95 / 100],
++                samples[count * 99 / 100],
++                samples[count - 1]
++            );
++            unsafe {
++                DestroyWindow(s.hwnd).unwrap();
++            }
++        }
++    }
++}
