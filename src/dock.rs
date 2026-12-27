@@ -734,6 +734,25 @@ pub(crate) fn running_identity(w: &AppWindow) -> String {
     w.aumid.clone().or(w.exe.clone()).unwrap_or_else(|| w.pid.to_string()).to_lowercase()
 }
 
+fn running_name(record: Option<&serde_json::Value>, query: impl FnOnce() -> String) -> String {
+    record.and_then(|r| r.get("Name")?.as_str())
+        .filter(|name| !name.trim().is_empty()).map(str::to_owned).unwrap_or_else(query)
+}
+
+#[test]
+fn running_names_only_query_for_missing_history() {
+    let mut queries = 0;
+    for i in 0..32 {
+        let name = format!("app-{i}");
+        let record = serde_json::json!({ "Name": name });
+        assert_eq!(running_name(Some(&record), || { queries += 1; String::new() }), name);
+    }
+    assert_eq!(queries, 0);
+    for row in [None, Some(serde_json::json!({"Name":" "})), Some(serde_json::json!({"Name":false}))] {
+        assert_eq!(running_name(row.as_ref(), || "fallback".into()), "fallback");
+    }
+}
+
 fn launcher_of(pinned: &str, running: &str) -> bool {
     let p = std::path::Path::new(pinned);
     let (Some(dir), Some(file)) = (p.parent(), p.file_name()) else { return false };
@@ -2292,7 +2311,10 @@ impl Dock {
             _ => String::new(),
         };
         let (name, icon) = self.icons.get(&key).cloned().unwrap_or_else(|| {
-            let name = shell::friendly_name(w.exe.as_deref(), w.aumid.as_deref(), &w.title);
+            // refresh() resolved this same identity for recent history.
+            let name = running_name(self.running_now.get(&key), || {
+                shell::friendly_name(w.exe.as_deref(), w.aumid.as_deref(), &w.title)
+            });
             let icon = self.app_icon(&key, &src, w.exe.as_deref());
             (name, icon)
         });

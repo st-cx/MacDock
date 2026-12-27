@@ -7,7 +7,6 @@ pub(crate) mod clock;
 mod input;
 mod slide;
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
@@ -701,7 +700,7 @@ pub struct MenuBar {
     app_name: String,
     profile: AppMenu,
     target_pid: u32,
-    names: HashMap<u32, String>,
+    names: shell::RecentPids<String>,
     clock: String,
     clock_raw:String,
 
@@ -737,7 +736,7 @@ impl MenuBar {
             hwnd, shell: Shell::default(), dpi, screen_w: sw, screen_h: sh, appbar: false, hidden: false, over_app: false, tray, battery_pct,
             ai, ai_gen: u64::MAX, ai_pct: None, ai_available: false, ai_active: false,
             surface: None, dark_text: false, slots: Vec::new(), light:BarLight::default(), hover: None, open: None, target: HWND::default(),
-            profile: AppMenu::Generic, target_pid:0, app_name: "File Explorer".into(), names: HashMap::new(), clock: String::new(), clock_raw:String::new(),
+            profile: AppMenu::Generic, target_pid:0, app_name: "File Explorer".into(), names: Default::default(), clock: String::new(), clock_raw:String::new(),
             started: false, slide:slide::Slide::new(false), period:0,
             clock_format:"auto".into(),clock_pattern:String::new(),show_input:false,input:None,input_text:String::new(), battery: b, net: n,
             logo: "windows".into(), custom_logo: None,
@@ -995,7 +994,9 @@ impl MenuBar {
         }
         self.target = h;
         self.target_pid=pid;
-        let mut profile=AppMenu::detect(self.shell.process_info(pid).0.as_deref().unwrap_or(""));
+        let now = std::time::Instant::now();
+        let (exe, aumid) = self.shell.process_info(pid);
+        let mut profile = AppMenu::detect(exe.as_deref().unwrap_or(""));
         if profile==AppMenu::Files {
             let mut buf=[0u16;64];
             let n=unsafe{GetClassNameW(h,&mut buf)} as usize;
@@ -1003,10 +1004,9 @@ impl MenuBar {
                 profile=AppMenu::Generic;
             }
         }
-        let name = match self.names.get(&pid) {
+        let name = match self.names.get(pid, now) {
             Some(n) => n.clone(),
             None => {
-                let (exe, aumid) = self.shell.process_info(pid);
                 let aumid = shell::window_aumid(h).or(aumid);
                 let is = |suffix: &str| exe.as_deref().is_some_and(|e| e.to_lowercase().ends_with(suffix));
                 let name = if is("\\explorer.exe") {
@@ -1022,7 +1022,7 @@ impl MenuBar {
                 };
                 // ApplicationFrameHost hosts many UWP apps under one pid: don't cache those
                 if !is("applicationframehost.exe") {
-                    self.names.insert(pid, name.clone());
+                    self.names.insert(pid, now, name.clone());
                 }
                 name
             }

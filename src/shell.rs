@@ -309,16 +309,63 @@ pub struct AppWindow {
     pub title: String,
 }
 
+// Long-lived menu and tray instances can resolve processes without ever
+// enumerating windows. Bound this cache at insertion, not in app_windows().
+const PROCESS_LIMIT: usize = 384;
+
+pub(crate) struct RecentPids<T>(HashMap<u32, (std::time::Instant, T)>);
+
+impl<T> Default for RecentPids<T> {
+    fn default() -> Self { Self(HashMap::new()) }
+}
+
+impl<T> RecentPids<T> {
+    pub(crate) fn get(&self, pid: u32, now: std::time::Instant) -> Option<&T> {
+        let (at, value) = self.0.get(&pid)?;
+        // Spread refreshes for many windows first seen on a single pass.
+        let lifetime = std::time::Duration::from_millis(30_000 + u64::from(pid % 4096));
+        (now.saturating_duration_since(*at) < lifetime).then_some(value)
+    }
+
+    pub(crate) fn insert(&mut self, pid: u32, now: std::time::Instant, value: T) {
+        if self.0.len() >= PROCESS_LIMIT && !self.0.contains_key(&pid) {
+            if let Some((&oldest, _)) = self.0.iter().min_by_key(|(_, (at, _))| *at) {
+                self.0.remove(&oldest);
+            }
+        }
+        self.0.insert(pid, (now, value));
+    }
+}
+
+struct WindowIdentity {
+    pid: u32,
+    first: std::time::Instant,
+    queried: std::time::Instant,
+    seen: std::time::Instant,
+    aumid: Option<String>,
+    relaunch: Option<String>,
+}
+
+impl WindowIdentity {
+    fn fresh(&self, now: std::time::Instant) -> bool {
+        // A new Chrome window may set its per-profile AUMID after showing.
+        // Preserve early retries, but coalesce repeated scans in one burst.
+        let young = now.saturating_duration_since(self.first).as_secs() < 6;
+        let gap = std::time::Duration::from_millis(if young { 200 } else { 5000 });
+        now.saturating_duration_since(self.queried) < gap
+    }
+}
+
 #[derive(Default)]
 pub struct Shell {
-    procs: HashMap<u32, (Option<String>, Option<String>)>,
-    /// window_identity per window: (first seen, last asked, AUMID, relaunch command)
-    idents: HashMap<isize, (std::time::Instant, std::time::Instant, Option<String>, Option<String>)>,
+    procs: RecentPids<(Option<String>, Option<String>)>,
+    idents: HashMap<isize, WindowIdentity>,
 }
 
 impl Shell {
     pub fn process_info(&mut self, pid: u32) -> (Option<String>, Option<String>) {
-        if let Some(c) = self.procs.get(&pid) {
+        let now = std::time::Instant::now();
+        if let Some(c) = self.procs.get(pid, now) {
             return c.clone();
         }
         let mut r = (None, None);
@@ -337,7 +384,7 @@ impl Shell {
                 let _ = CloseHandle(h);
             }
         }
-        self.procs.insert(pid, r.clone());
+        self.procs.insert(pid, now, r.clone());
         r
     }
 
@@ -351,11 +398,7 @@ impl Shell {
     }
 
     fn collect_windows(&mut self, identity: bool, all_spaces:bool) -> Vec<AppWindow> {
-        if self.procs.len() > 400 {
-            self.procs.clear();
-        }
         let now = std::time::Instant::now();
-        let mut seen: Vec<isize> = Vec::new();
         let mut all: Vec<HWND> = Vec::new();
         unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> windows::Win32::Foundation::BOOL {
             (*(l.0 as *mut Vec<HWND>)).push(h);
@@ -406,8 +449,7 @@ impl Shell {
                 let (mut exe, paumid) = self.process_info(pid);
                 if exe.as_deref().is_some_and(crate::apps::dock_test_binary) {continue;}
                 let frame = class == "ApplicationFrameWindow";
-                let (waumid, window_relaunch) = self.identity(h, now);
-                seen.push(h.0 as isize);
+                let (waumid, window_relaunch) = self.identity(h, pid, now);
                 let mut aumid = waumid.clone().or(paumid);
                 if frame {
                     // the real app lives in a child CoreWindow owned by another process
@@ -436,27 +478,42 @@ impl Shell {
                 out.push(AppWindow { hwnd: h, pid, exe, aumid, window_aumid: waumid, profile_directory, relaunch: window_relaunch, title });
             }
         }
-        self.idents.retain(|k, _| seen.contains(k));
+        // Each query marks the entry with this pass's timestamp. No second
+        // list of HWNDs or quadratic membership scan on the UI thread.
+        self.idents.retain(|_, entry| entry.seen == now);
         out
     }
 
-    /// window_identity, asked again only every few seconds once the window has settled (an app such as Chrome sets
-    /// its per-profile AUMID just after the window appears) and never while the window's app is hung, since the
-    /// lookup runs on the UI thread at every dock refresh.
-    fn identity(&mut self, h: HWND, now: std::time::Instant) -> (Option<String>, Option<String>) {
+    fn identity(&mut self, h: HWND, pid: u32, now: std::time::Instant) -> (Option<String>, Option<String>) {
+        self.identity_with(h, pid, now, || {
+            if unsafe { IsHungAppWindow(h) }.as_bool() { None } else { Some(window_identity(h)) }
+        })
+    }
+
+    fn identity_with(&mut self, h: HWND, pid: u32, now: std::time::Instant,
+        query: impl FnOnce() -> Option<(Option<String>, Option<String>)>) -> (Option<String>, Option<String>) {
         let key = h.0 as isize;
-        if let Some(e) = self.idents.get(&key) {
-            let young = now.duration_since(e.0).as_secs_f64() < 6.0;
-            let fresh = now.duration_since(e.1).as_secs_f64() < 5.0;
-            if (!young && fresh) || unsafe { IsHungAppWindow(h) }.as_bool() {
-                return (e.2.clone(), e.3.clone());
+        if let Some(e) = self.idents.get_mut(&key).filter(|e| e.pid == pid) {
+            e.seen = now;
+            if !e.fresh(now) {
+                if let Some((aumid, relaunch)) = query() {
+                    e.queried = now;
+                    e.aumid = aumid;
+                    e.relaunch = relaunch;
+                }
             }
-        } else if unsafe { IsHungAppWindow(h) }.as_bool() {
-            return (None, None);
+            return (e.aumid.clone(), e.relaunch.clone());
         }
-        let (aumid, relaunch) = window_identity(h);
-        let first = self.idents.get(&key).map_or(now, |e| e.0);
-        self.idents.insert(key, (first, now, aumid.clone(), relaunch.clone()));
+        // A handle reused by a new PID must never inherit the old app's
+        // identity, even if the replacement is currently unresponsive.
+        let Some((aumid, relaunch)) = query() else {
+            self.idents.remove(&key);
+            return (None, None);
+        };
+        self.idents.insert(key, WindowIdentity {
+            pid, first: now, queried: now, seen: now,
+            aumid: aumid.clone(), relaunch: relaunch.clone(),
+        });
         (aumid, relaunch)
     }
 }
@@ -1038,13 +1095,50 @@ fn identity_scan_benchmark() {
         for tick in 0..100 {
             let now = start + Duration::from_millis(tick*10);
             for &h in &wins {
-                assert_eq!(shell.identity(h, now), (None,None));
+                assert_eq!(shell.identity(h, std::process::id(), now), (None,None));
             }
         }
         let elapsed = start.elapsed().as_micros();
         let count = IDENTITY_QUERIES.get();
+        assert_eq!(count, 100);
         println!("identity_scan lookups={count} elapsed_us={elapsed}");
         for h in wins { DestroyWindow(h).unwrap(); }
         CoUninitialize();
     }
+}
+
+#[test]
+fn recently_seen_window_retries_profiles_and_forgets_recycled_handles() {
+    use std::time::{Instant, Duration};
+    let mut shell = Shell::default();
+    let h = HWND(1234usize as *mut _);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let missed = || panic!("fresh window caused a redundant query");
+    let named = || Some((Some("work".into()), Some("relaunch".into())));
+    assert_eq!(shell.identity_with(h, 2, at(0), || Some((None, None))), (None, None));
+    assert_eq!(shell.identity_with(h, 2, at(199), missed), (None, None));
+    assert_eq!(shell.identity_with(h, 2, at(200), named), named().unwrap());
+    assert_eq!(shell.identity_with(h, 2, at(400), || None), named().unwrap());
+    assert_eq!(shell.identity_with(h, 2, at(5800), named), named().unwrap());
+    assert_eq!(shell.identity_with(h, 2, at(10799), missed), named().unwrap());
+    assert_eq!(shell.identity_with(h, 2, at(10800), || Some((None,None))), (None,None));
+    assert_eq!(shell.identity_with(h, 3, at(10801), named), named().unwrap());
+    assert_eq!(shell.identity_with(h, 4, at(10802), || None), (None,None));
+    assert!(shell.idents.is_empty());
+}
+
+#[test]
+fn pid_cache_is_bounded_even_without_window_enumeration() {
+    use std::time::{Instant, Duration};
+    let mut cache = RecentPids::default();
+    let start = Instant::now();
+    for pid in 1..=5000u32 {
+        let now = start + Duration::from_millis(pid as u64);
+        cache.insert(pid, now, pid);
+        assert_eq!(cache.get(pid, now), Some(&pid));
+        assert!(cache.0.len() <= PROCESS_LIMIT);
+    }
+    assert!(cache.get(1, start).is_none());
+    assert!(cache.get(5000, start + Duration::from_secs(45)).is_none());
 }
