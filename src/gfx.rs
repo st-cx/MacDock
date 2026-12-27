@@ -195,41 +195,44 @@ pub fn moving_lens(dst:&mut PixmapMut,src:&Pixmap,origin:(i32,i32),focus:(f32,f3
     let rad=112.*dpi;
     let lo=((cx-rad).floor() as i32).max(0).max(ox);
     let hi=((cx+rad).ceil() as i32).min(width).min(ox+stride);
-    let data=src.data();
-    let out=dst.data_mut();
+    if hi<=lo {return;}
+    let data=src.data().as_chunks::<4>().0;
+    let out=dst.data_mut().as_chunks_mut::<4>().0;
     for y in (top.floor() as i32).max(oy).max(0)..((top+h).ceil() as i32).min(height).min(oy+src.height() as i32) {
         let v=(y as f32+0.5-top)/h;
         let dy=y as f32+0.5-cy;
         let edge=v.min(1.-v).max(0.);
         let rim=(1.-edge*12.).max(0.).powi(2);
-        for x in lo..hi {
+        let row_depth=(dy/rad).powi(2);
+        let row_shade=(1.-(edge-0.085).abs()*16.).max(0.);
+        let first=(y*width+lo) as usize;
+        let len=(hi-lo) as usize;
+        let offset=((y-oy)*stride+lo-ox) as usize;
+        for (i,(p,raw)) in out[first..first+len].iter_mut().zip(&data[offset..offset+len]).enumerate() {
+            let x=lo+i as i32;
             let dx=x as f32+0.5-cx;
             let u=dx/rad;
-            let fall=(1.-u*u-(dy/rad).powi(2)).max(0.).powi(2)*power;
+            let fall=(1.-u*u-row_depth).max(0.).powi(2)*power;
             if fall<0.001 {continue}
-            let i=((y*width+x)*4) as usize;
-            if data[(((y-oy)*stride+x-ox)*4+3) as usize]<8 {continue}
-            let alpha=out[i+3] as f32;
+            if raw[3]<8 {continue}
+            let alpha=p[3] as f32;
             if alpha<8. {continue}
             let sx=(x-ox) as f32-dx*0.12*fall;
             let sy=(y-oy) as f32-dy*0.19*fall;
-            let (ix,iy)=(sx.floor() as i32,sy.floor() as i32);
-            if ix<0 || ix+1>=stride || iy<0 || iy+1>=src.height() as i32 {continue}
-            let j=((iy*stride+ix)*4) as usize;
-            let k=j+stride as usize*4;
+            if !(0.0..(stride-1) as f32).contains(&sx) || !(0.0..(src.height()-1) as f32).contains(&sy) {continue}
+            let (ix,iy)=(sx as i32,sy as i32);
+            let j=(iy*stride+ix) as usize;
+            let k=j+stride as usize;
             let (fx,fy)=(sx-ix as f32,sy-iy as f32);
             // No painted stripe through the centre. Reflect only along the
             // two lips, with a common horizontal centre at every height.
             let gleam=rim*fall*(if v<0.5 {0.31}else{0.17});
-            let shade=(1.-(edge-0.085).abs()*16.).max(0.)*fall*0.055;
+            let shade=row_shade*fall*0.055;
             let ends=((x as f32-left).min(left+w-x as f32)/(h*0.45)).clamp(0.,1.);
-            for c in 0..3 {
-                let mix=|a:usize|data[a+c] as f32*(1.-fx)+data[a+c+4] as f32*fx;
-                let sample=mix(j)*(1.-fy)+mix(k)*fy;
-                let base=out[i+c] as f32;
-                let bent=(base+(sample-base)*fall*ends)*(1.-shade);
-                out[i+c]=(bent+(alpha-bent)*gleam*[1.,0.93,0.81][c]).min(alpha).round() as u8;
+            if gleam==0. && shade==0. {
+                if *p==data[j] && *p==data[j+1] && *p==data[k] && *p==data[k+1] { continue; }
             }
+            pixels::bend(p,[data[j],data[j+1],data[k],data[k+1]],(fx,fy),fall,ends,shade,gleam);
         }
     }
 }
@@ -1104,24 +1107,8 @@ pub fn shade_wash(pm: &mut Pixmap, top: f32, h: f32, shade: (u8, u8, u8, u8), a0
     }
 }
 
-/// `src` over `dst` (same size, premultiplied): fast when `src` is mostly empty, like the layer of icons over the dock glass.
-pub fn over_sparse(dst: &mut [u8], src: &[u8]) {
-    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-        let a = s[3] as u32;
-        if a == 0 {
-            continue;
-        }
-        if a == 255 {
-            d.copy_from_slice(s);
-            continue;
-        }
-        let k = 255 - a;
-        for i in 0..4 {
-            d[i] = (s[i] as u32 + (d[i] as u32 * k + 127) / 255) as u8;
-        }
-    }
-}
-
+mod pixels;
+pub use pixels::over_sparse;
 
 mod glass_blur;
 pub use glass_blur::{blur, blur_background};
@@ -1832,22 +1819,36 @@ pub(crate) fn icon_contact(pm:&mut tiny_skia::PixmapMut,center:(f32,f32),size:f3
     let w=pm.width() as usize;
     let h=pm.height() as usize;
     let d=pm.data_mut();
-    for j in (y-ry) as usize..((y+ry*1.7).ceil() as usize).min(h) {
-        let v=(j as f32+0.5-y)/ry;
-        let shade=(1.-v*v).max(0.)*0.23;
-        let light=(1.-(v-0.79).powi(2)).max(0.)*(0.075+0.16*saturation)
-            +(1.-((v-1.37)*3.6).powi(2)).max(0.)*0.26*saturation;
-        for i in (x-rx) as usize..((x+rx).ceil() as usize).min(w) {
-            let u=(i as f32+0.5-x)/rx;
-            let weight=(1.-u*u).max(0.).powi(2)*opacity;
-            let a=((shade+light)*weight*255.) as u16;
-            if a==0 {continue;}
-            let p=&mut d[(j*w+i)*4..][..4];
-            for k in 0..3 {
-                let glow=((rgb[k] as f32*light*weight).round() as u16).min(a);
-                p[k]=((glow+(p[k] as u16*(255-a)+127)/255).min(255)) as u8;
+    let lo=(x-rx) as usize;
+    let hi=((x+rx).ceil() as usize).min(w);
+    if hi<=lo {return;}
+    // The weight is constant down a column. Keep the normal case on
+    // the stack and chunk unusually large icons instead of allocating.
+    let mut weights=[0f32;256];
+    for start in (lo..hi).step_by(weights.len()) {
+        let stop=(start+weights.len()).min(hi);
+        let weights=&mut weights[..stop-start];
+        for (offset,weight) in weights.iter_mut().enumerate() {
+            let u=((start+offset) as f32+0.5-x)/rx;
+            *weight=(1.-u*u).max(0.).powi(2)*opacity;
+        }
+        for j in (y-ry) as usize..((y+ry*1.7).ceil() as usize).min(h) {
+            let v=(j as f32+0.5-y)/ry;
+            let shade=(1.-v*v).max(0.)*0.23;
+            let light=(1.-(v-0.79).powi(2)).max(0.)*(0.075+0.16*saturation)
+                +(1.-((v-1.37)*3.6).powi(2)).max(0.)*0.26*saturation;
+            let row=&mut d[(j*w+start)*4..(j*w+stop)*4];
+            let glow=rgb.map(|c|c as f32*light);
+            for (p,&weight) in row.as_chunks_mut::<4>().0.iter_mut().zip(weights.iter()) {
+                let a=((shade+light)*weight*255.) as u16;
+                if a==0 {continue;}
+                for k in 0..3 {
+                    let v=glow[k]*weight;
+                    let g=if v<0.5 {0} else {((v+0.5) as u16).min(a)};
+                    p[k]=(g+(p[k] as u16*(255-a)+127)/255) as u8;
+                }
+                p[3]=(a+(p[3] as u16*(255-a)+127)/255) as u8;
             }
-            p[3]=(a+(p[3] as u16*(255-a)+127)/255) as u8;
         }
     }
 }
@@ -1878,6 +1879,9 @@ pub fn finish_dock(pm:&mut Pixmap,top:f32,h:f32) {
         let u0=0.16;
         let u1=0.81;
         let inv=1./w as f32;
+        // These nonnegative, bounded gains round to nearest. The
+        // explicit half check keeps the f32 just below 0.5 from rounding up.
+        let quantize=|v:f32| if v<0.5 {0}else{(v+0.5) as i32};
         for (i,px) in row.chunks_exact_mut(4).enumerate() {
             let a=px[3] as i32;
             if a==0 {continue;}
@@ -1888,20 +1892,22 @@ pub fn finish_dock(pm:&mut Pixmap,top:f32,h:f32) {
             let near=if v<0.5 {i.saturating_sub(reach)} else {(i+reach).min(w-1)};
             let env=&scene[near*4..][..4];
             let luma=(env[0] as f32+2.*env[1] as f32+env[2] as f32)/1020.;
-            let focus=(1.-((v-0.957+0.009*fill)*28.).powi(2)).max(0.);
+            // These row tests bound the exact non-zero support of the three
+            // lobes for every key/fill in [0,1]. The centre stays untouched.
+            let focus=if v>=0.91 {(1.-((v-0.957+0.009*fill)*28.).powi(2)).max(0.)}else{0.};
             // A broad, slightly bowed sky reflection and a narrower lower
             // return give even flat wallpaper a visible change of curvature.
-            let ridge=(1.-((v-0.126-0.032*key+0.016*fill)*8.).powi(2)).max(0.).powi(2);
-            let caustic=(1.-((v-0.929-0.022*fill+0.018*key)*43.).powi(2)).max(0.).powi(2);
+            let ridge=if v<0.5 {(1.-((v-0.126-0.032*key+0.016*fill)*8.).powi(2)).max(0.).powi(2)}else{0.};
+            let caustic=if (0.88..=0.98).contains(&v) {(1.-((v-0.929-0.022*fill+0.018*key)*43.).powi(2)).max(0.).powi(2)}else{0.};
             let spec=sky*(6.+42.*key+13.*fill)+floor*(3.+7.*fill)
                 +focus*(15.+25.*fill+16.*key)+ridge*(1.+3.*key)
                 +caustic*(3.+46.*fill+19.*key);
-            let light=(spec*(1.06-0.64*luma)).round() as i32;
-            let shade=((floor*39.*(1.-0.85*focus)+sky*8.+ridge*5.)*(0.42+1.32*luma)).round() as i32;
-            let reflect=(grazing*54.+focus*59.).round() as i32;
+            let light=quantize(spec*(1.06-0.64*luma));
+            let shade=quantize((floor*39.*(1.-0.85*focus)+sky*8.+ridge*5.)*(0.42+1.32*luma));
+            let reflect=quantize(grazing*54.+focus*59.);
             for k in 0..3 {
                 let c=px[k] as i32;
-                let reflected=(env[k] as i32*a-c*env[3] as i32)/255;
+                let reflected=if a==255 && env[3]==255 {env[k] as i32-c}else{(env[k] as i32*a-c*env[3] as i32)/255};
                 px[k]=(c+((a-c)*light-c*shade+reflected*reflect)/256).clamp(0,a) as u8;
             }
         }

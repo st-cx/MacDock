@@ -1211,6 +1211,7 @@ pub struct Dock {
     wall_strip: Option<(windows::Win32::Foundation::RECT, usize, Pixmap)>, // the wallpaper under the plate, scaled once
     over: Option<Pixmap>, // icons, rim, labels: everything drawn over the glass
     reveal_glass: material::Reveal,
+    outlines: [material::Outline; 2],
     glass_layer: Option<([u32; 6], Pixmap, i32, i32)>, // the finished glass, kept while the plate and what is behind stay put
     behind: Option<(windows::Win32::Foundation::RECT, u64, usize, Pixmap)>, // the composed backdrop, kept while nothing behind changes
     label: Option<(String, Pixmap)>,
@@ -1621,7 +1622,7 @@ impl Dock {
         let now = Instant::now();
         Dock {
             hwnd, cfg, display, profile:Profile::load(display),size_wheel:0, library_launch:None, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
-            win_w: 1.0, win_h: 1.0, items: Vec::new(), pages:Default::default(), drag_page:0, icons: HashMap::new(), surface: None, drawn: Vec::new(), next_frame: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop, backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, reveal_glass: Default::default(), glass_layer: None, over: None, wall_strip: None,
+            win_w: 1.0, win_h: 1.0, items: Vec::new(), pages:Default::default(), drag_page:0, icons: HashMap::new(), surface: None, drawn: Vec::new(), next_frame: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop, backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, reveal_glass: Default::default(), outlines: Default::default(), glass_layer: None, over: None, wall_strip: None,
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, resting_pointer:None, plate_left: 0.0, focus_shift: 0.0, focus_velocity: 0., sweep_from: None, tracking_time:0., label_hold:0., glint: None, glint_velocity:0., glint_power:0., corner: None,
             plate_w: 0.0, seps: Vec::new(), groups: Default::default(), running_now: HashMap::new(), clock: now, last_t: 0.0, last_paint: now, awake: false, rest_until:None, press_cache:None, badge_queue:Vec::new(), hidden: false,
             fullscreen: false, full_owner: None, covered:false, fs_edge_since: None,
@@ -2933,6 +2934,8 @@ impl Dock {
         if !self.panels.beat_timer && (!self.cfg.live_glass || !self.backdrop.as_ref().is_some_and(|b| b.has_pixels())) {
             if self.press_cache.is_none() { self.surface=None; }
             self.over=None;
+            self.outlines=Default::default();
+            self.panels.release_resting();
             if !self.reveal_glass.needs_scene() { self.behind=None; }
             self.wall_strip=None;
         }
@@ -3727,6 +3730,7 @@ impl Dock {
         }
         self.surface = None;
         self.over = None;
+        self.outlines = Default::default();
         // A new desktop-only reveal may have the very same WGC generation.
         // Never reuse a control's lens from the previous visible interval.
         self.panels.discard_material();
@@ -4629,24 +4633,30 @@ impl Dock {
         // colours are (b, g, r, a): the surface is BGRA
         let white = |a: u8| Color::from_rgba8(255, 255, 255, a);
 
+        let d = dpi as f32;
+        let outline = (sox == 0. && soy == 0.).then_some(material::Footprint {
+            bounds: (pl*d, pt*d, pwid*d, phgt*d), radius: radius*d, dpi: d, vertical,
+        });
         if let Some(plate) = &plate {
-            // soft drop shadow: stacked, growing, faint pills (cheap stand-in for a blur, redrawn every frame).
-            // Only the ring outside the plate is filled: the glass covers the rest.
-            for i in 1..=6 {
-                let g = i as f32 * if vertical {0.95} else {1.18};
-                let ring = gfx::rrect(pl - g, pt - g + 1.5, pwid + g * 2.0, phgt + g * 2.0, radius + g).map(|outer| {
-                    let mut pb = PathBuilder::new();
-                    pb.push_path(&outer);
-                    pb.push_path(plate);
-                    pb.finish()
-                });
-                if let Some(p) = ring.flatten() {
-                    let mut paint = Paint::default();
-                    paint.anti_alias = true;
-                    paint.set_color(Color::from_rgba8(0, 0, 0, ((8-i) as f32 * if vertical{1.}else{1.65}).round() as u8));
-                    pm.fill_path(&p, &paint, FillRule::EvenOdd, base, None);
+            // The centre is transparent. On a sweep only the sparse
+            // perimeter has to be copied to the newly cleared DIB.
+            self.outlines[0].paint(&mut pm, outline, None, |pm| {
+                for i in 1..=6 {
+                    let g = i as f32 * if vertical {0.95} else {1.18};
+                    let ring = gfx::rrect(pl - g, pt - g + 1.5, pwid + g * 2.0, phgt + g * 2.0, radius + g).map(|outer| {
+                        let mut pb = PathBuilder::new();
+                        pb.push_path(&outer);
+                        pb.push_path(plate);
+                        pb.finish()
+                    });
+                    if let Some(p) = ring.flatten() {
+                        let mut paint = Paint::default();
+                        paint.anti_alias = true;
+                        paint.set_color(Color::from_rgba8(0, 0, 0, ((8-i) as f32 * if vertical{1.}else{1.65}).round() as u8));
+                        pm.fill_path(&p, &paint, FillRule::EvenOdd, base, None);
+                    }
                 }
-            }
+            });
             if self.cfg.dock_material=="solid" || self.cfg.dock_opacity==0. {
                 let mut paint=Paint{anti_alias:true,..Default::default()};
                 paint.set_color(if self.system_dark {Color::from_rgba8(53,47,43,255)}else{Color::from_rgba8(246,244,242,255)});
@@ -4889,7 +4899,10 @@ impl Dock {
         let mut pm = over.as_mut();
 
         if plate.is_some() {
-            gfx::plate_edge(&mut pm,base,(pl,pt,pwid,phgt),radius,dpi as f32,self.cfg.dock_opacity as f32*if vertical{1.}else{0.42});
+            let alpha = self.cfg.dock_opacity as f32 * if vertical {1.} else {0.42};
+            self.outlines[1].paint(&mut pm, outline, Some(alpha), |pm| {
+                gfx::plate_edge(pm, base, (pl,pt,pwid,phgt), radius, d, alpha);
+            });
             if !self.fullscreen && !vertical && self.hide<1. && (self.cfg.snowing() || self.snow.melting) {
                 // Christmas: snow lying along the top of the dock (the pointer brushes it off)
                 self.snow.draw(&mut pm, base, crate::dock_snow::Plate { left: pl, top: pt, width: pwid, radius }, !self.system_dark);
@@ -5228,6 +5241,8 @@ impl Dock {
                         if self.last_paint.elapsed().as_millis() >= 1500 && !self.dragging && self.hovered.is_none() {
                             self.surface=None;
                             self.over=None;
+                            self.outlines=Default::default();
+                            self.panels.release_resting();
                             self.label=None;
                             // The compositor retains the final frame. The next change
                             // rebuilds these intermediates from the unchanged source.

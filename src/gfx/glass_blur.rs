@@ -46,22 +46,46 @@ fn horizontal<const EXTEND: bool>(src: &[u8], dst: &mut [u8], r: usize, inv: Opt
             acc += pack(&input[0]) * r as u64;
             acc += pack(&input[input.len() - 1]) * (r + 1).saturating_sub(input.len()) as u64;
         }
-        for (i, px) in output.iter_mut().enumerate() {
+        let average = |acc:u64| {
             let first = (acc & PAIR) * u64::from(k);
             let last = ((acc >> 16) & PAIR) * u64::from(k);
-            *px = [
+            [
                 (first >> 24) as u8,
                 (first >> 56) as u8,
                 (last >> 24) as u8,
                 (last >> 56) as u8,
-            ];
-            if EXTEND || i >= r {
-                acc -= pack(&input[i.saturating_sub(r)]);
+            ]
+        };
+        // Keep the long interior branch-free. At the boundary the
+        // outgoing/incoming pixel is either replicated or transparent.
+        let width = input.len();
+        let div = r*2 + 1;
+        if width >= div {
+            let left = if EXTEND { pack(&input[0]) } else { 0 };
+            let right = if EXTEND { pack(&input[width-1]) } else { 0 };
+            for (px, new) in output[..r].iter_mut().zip(&input[r + 1..]) {
+                *px = average(acc);
+                acc = acc - left + pack(new);
             }
-            if let Some(p) = input.get(i + r + 1) {
-                acc += pack(p);
-            } else if EXTEND {
-                acc += pack(&input[input.len() - 1]);
+            for ((px, old), new) in output[r..].iter_mut().zip(input).zip(&input[div..]) {
+                *px = average(acc);
+                acc = acc - pack(old) + pack(new);
+            }
+            for (px, old) in output[width - r - 1..].iter_mut().zip(&input[width - div..]) {
+                *px = average(acc);
+                acc = acc - pack(old) + right;
+            }
+        } else {
+            for (i, px) in output.iter_mut().enumerate() {
+                *px = average(acc);
+                if EXTEND || i >= r {
+                    acc -= pack(&input[i.saturating_sub(r)]);
+                }
+                if let Some(p) = input.get(i + r + 1) {
+                    acc += pack(p);
+                } else if EXTEND {
+                    acc += pack(&input[input.len() - 1]);
+                }
             }
         }
     } else {
@@ -207,7 +231,7 @@ mod tests {
 
     #[test]
     fn screen_strip_matches_a_clamped_box_filter_including_ring_wraps() {
-        for (w, h, r) in [(1, 8, 2), (2, 3, 7), (4, 1, 1), (75, 49, 3), (21, 44, 17), (7, 31, 128)] {
+        for (w, h, r) in [(1, 8, 2), (2, 3, 7), (4, 1, 1), (6, 7, 3), (7, 7, 3), (8, 7, 3), (75, 49, 3), (21, 44, 17), (7, 31, 128)] {
             let mut src = vec![0u8; w * h * 4];
             for (n, p) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 *p = [(n * 89) as u8, (n / 3) as u8, (n * 17 + 31) as u8, 255];

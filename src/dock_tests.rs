@@ -1487,3 +1487,43 @@ fn dock_cycles_use_exact_window_and_preserve_parked_group_ownership() {
     assert_eq!(choose(vec![h(1)],h(1),true,h(0)), (h(1),vec![h(1)],false));
     assert!(dock_selection(vec![],&[],h(0),true,|_|false,|_|false).is_none());
 }
+
+#[test]
+#[ignore="isolated desktop, synthetic app icons and glass"]
+fn opening_perimeter_replay_preserves_all_pixels_at_every_edge() {
+    with_dock_window(|hwnd| {
+        for side in ["bottom","left","right"] {
+            for dpi in [1.,1.1,1.25,1.5,2.] {
+                let mut d=setup(hwnd,side,dpi,38.);
+                d.cfg.music_controls=false;
+                d.cfg.quick_actions=false;
+                d.cfg.reduce_motion=true;
+                for i in 0..9 {
+                    d.items.push(Item::new(format!("pin:{i}"),"Demo".into(),None,1.));
+                }
+                d.fit_icons();
+                d.fit_window();
+                draw(&mut d,(-100.,-100.));
+                for opacity in [1.,0.52,0.] {
+                    d.cfg.dock_opacity=opacity;
+                    let bottom=d.win_h-d.bottom_gap();
+                    let top=bottom-d.plate_h();
+                    d.drawn.clear();
+                    d.render(top,bottom);
+                    let expected=d.surface.as_mut().unwrap().bytes().to_vec();
+                    d.drawn.clear();
+                    d.render(top,bottom);
+                    let warm=d.surface.as_mut().unwrap().bytes();
+                    let differences=warm.iter().zip(&expected).filter(|(a,b)|a!=b).count();
+                    assert_eq!(differences,0,"cached {side} {dpi} {opacity}");
+                    d.outlines=Default::default();
+                    d.drawn.clear();
+                    d.render(top,bottom);
+                    let cold=d.surface.as_mut().unwrap().bytes();
+                    let differences=cold.iter().zip(&expected).filter(|(a,b)|a!=b).count();
+                    assert_eq!(differences,0,"cold {side} {dpi} {opacity}");
+                }
+            }
+        }
+    });
+}

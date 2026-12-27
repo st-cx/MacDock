@@ -166,8 +166,32 @@ struct Key {
     tint:Tint,
 }
 
+/// A static transport/shortcut group painted at its real pixel origin.
+/// Only capture a complete panel drawn on empty space. An overlapping
+/// shadow, open wing, animated control or cropped frame stays uncached.
+struct RestingPanel {
+    size: (f32, f32),
+    pixels: Pixmap,
+}
+
+fn empty_group(pm: &mut PixmapMut, k:&Key) -> bool {
+    let (w,h) = (pm.width(), pm.height());
+    if k.x < 0 || k.y < 0 || k.x as u32 + k.w > w || k.y as u32 + k.h > h
+        || k.w as usize * k.h as usize > 64 * 1024 {
+        return false;
+    }
+    let data=pm.data_mut();
+    (k.y as usize..k.y as usize+k.h as usize).all(|y| {
+        let start=(y*w as usize+k.x as usize)*4;
+        let (body,tail)=data[start..start+k.w as usize*4].as_chunks::<32>();
+        body.iter().all(|b| *b==[0;32]) && tail.iter().all(|b| *b==0)
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Panels {
+    resting: [Option<RestingPanel>; 2],
+    reused: [bool; 2],
     layers:[Option<(Key,Pixmap,[bool;4],bool)>;2],
     sampled: bool,
     caption:Option<Pixmap>,
@@ -475,7 +499,12 @@ impl Panels {
 
     pub fn ready(&self)->bool { self.motion.controls>0.48 }
 
+    pub fn release_resting(&mut self) {
+        self.resting = [None, None];
+    }
+
     pub fn discard_material(&mut self) {
+        self.release_resting();
         self.layers = [None, None];
         self.last_composite = None;
     }
@@ -487,7 +516,7 @@ impl Panels {
         }
     }
 
-    pub fn clear(&mut self) {self.caption_key=None;self.mini=None;self.layers=[None,None];self.caption=None;self.outgoing=None;self.previous=None;self.detail=None;}
+    pub fn clear(&mut self) {self.caption_key=None;self.mini=None;self.discard_material();self.caption=None;self.outgoing=None;self.previous=None;self.detail=None;}
 
     pub fn draw(&mut self, layout:Layout, pm:&mut PixmapMut, base:Transform, dpi:f32,
                 scene:Option<(&Pixmap,f32,f32)>, generation:u64,tint:Tint) {
@@ -501,7 +530,7 @@ impl Panels {
     fn prepare(&mut self,layout:Layout,base:Transform,dpi:f32,scene:Option<(&Pixmap,f32,f32)>,generation:u64,tint:Tint) {
         let h=layout.height as f32;
         for (idx,(start,_)) in layout.groups().into_iter().enumerate() {
-            if !layout.enabled(idx) { self.layers[idx] = None; continue; }
+            if !layout.enabled(idx) { self.layers[idx] = None; self.resting[idx] = None; continue; }
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
@@ -513,7 +542,9 @@ impl Panels {
             let key=Key{x:at.x.round() as i32,y:at.y.round() as i32,w:(w*dpi).round() as u32,
                 h:(h*dpi).round() as u32,dpi:dpi.to_bits(),extra:extra.to_bits(),scene:generation,
                 track:if idx==0 {self.track}else{0},tint};
-            if self.layers[idx].as_ref().is_none_or(|(old,_,_,_)| *old!=key) {
+            self.reused[idx] = self.layers[idx].as_ref().is_some_and(|(old,_,_,_)| *old==key);
+            if !self.reused[idx] {
+                self.resting[idx] = None;
                 let radius=(h*0.48).min(30.);
                 let mut panel=scene.and_then(|(bg,ox,oy)| {
                     gfx::dock_glass(bg,0.,0.,key.w as f32,key.h as f32,radius*dpi,gfx::dock_band(h)*dpi,
@@ -609,17 +640,29 @@ impl Panels {
     fn composite_at(&mut self,layout:Layout,pm:&mut PixmapMut,dpi:f32,count:usize,shift:(i32,i32)){
         let h=layout.height as f32;
         for (idx,(_,buttons)) in layout.groups().into_iter().take(count).enumerate() {
-            if !layout.enabled(idx) { self.layers[idx] = None; continue; }
+            if !layout.enabled(idx) { self.layers[idx] = None; self.resting[idx] = None; continue; }
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
             let Some((rest,p,colors,label_dark))=&self.layers[idx] else{continue};
             let k=Key{x:rest.x+shift.0,y:rest.y+shift.1,..*rest};
 
+            // Repainting every path on both control groups is wasted
+            // work while a pointer sweeps across the app strip. Only
+            // build a cache after the glass survives a second frame.
+            let m=&self.motion;
+            let still=self.reused[idx] && self.edge[idx]==0. && self.lights[idx].2==0.
+                && if idx==0 { self.media.is_none() && extra==0. && layout.rise==0. && m.play==0. }
+                    else { layout.wing==0. && m.hold==0. }
+                && buttons.iter().all(|&b| m.hot[b as usize]==0. && m.press[b as usize]==0.);
+            if let Some(card) = self.resting[idx].as_ref().filter(|c|still && c.size==(pitch,h)) {
+                gfx::blit_over(pm,&card.pixels,k.x,k.y);
+                continue;
+            }
+            let save = still && shift==(0,0) && empty_group(pm,&k);
             gfx::blit_over(pm,p,k.x,k.y);
             let tf=Transform::from_row(dpi,0.,0.,dpi,k.x as f32,k.y as f32);
             let mut ink=Paint{anti_alias:true,..Default::default()};
-            let m=&self.motion;
             let w=k.w as f32/dpi;
             let rise=if idx==0 {layout.rise as f32}else{0.};
             let open=(rise/58.).min(1.);
@@ -882,6 +925,17 @@ impl Panels {
                 }else{
                     let shift=match b {Previous=> -2.2,Next=>2.2,_=>0.}*hot;
                     glyph(pm,local.pre_translate(shift,0.).pre_scale(s,s),b,&ink,hot);
+                }
+            }
+            if save {
+                if let Some(mut pixels)=Pixmap::new(k.w,k.h) {
+                    let stride=pm.width() as usize*4;
+                    let src=pm.data_mut();
+                    for (i,row) in pixels.data_mut().chunks_exact_mut(k.w as usize*4).enumerate() {
+                        let start=(k.y as usize+i)*stride+k.x as usize*4;
+                        row.copy_from_slice(&src[start..start+k.w as usize*4]);
+                    }
+                    self.resting[idx]=Some(RestingPanel {size:(pitch,h),pixels});
                 }
             }
         }
@@ -1476,4 +1530,39 @@ fn sliding_panels_reuse_the_resting_scene_and_release_hidden_groups() {
         paint(&mut panels,layout.music_controls(music).quick_actions(quick),0.);
         assert_eq!(panels.layers.each_ref().map(Option::is_some),[music,quick]);
     }
+}
+
+#[test]
+fn resting_groups_reuse_idle_glyphs_and_never_replay_a_hot_state() {
+    let mut panels=Panels::default();
+    let layout=Layout::new(900.,40.,58.,300.).unwrap();
+    let mut bg=Pixmap::new(1125,180).unwrap();
+    bg.fill(Color::from_rgba8(98,56,41,255));
+    let paint=|panels:&mut Panels,generation,background:&Pixmap| {
+        let mut frame=Pixmap::new(1125,180).unwrap();
+        panels.draw(layout,&mut frame.as_mut(),Transform::from_scale(1.25,1.25),
+            1.25,Some((background,0.,0.)),generation,None);
+        frame
+    };
+    let cold=paint(&mut panels,1,&bg);
+    assert!(panels.resting.iter().all(Option::is_none));
+    let warm=paint(&mut panels,1,&bg);
+    assert!(panels.resting.iter().all(Option::is_some));
+    assert!(cold.data()==warm.data());
+    assert!(cold.data()==paint(&mut panels,1,&bg).data());
+    for button in [Previous, PlayPause, Desktop, Overview] {
+        panels.motion.hot[button as usize]=0.75;
+        let hot=paint(&mut panels,1,&bg);
+        assert!(cold.data()!=hot.data());
+        panels.motion.hot[button as usize]=0.;
+        assert!(cold.data()==paint(&mut panels,1,&bg).data());
+    }
+    bg.fill(Color::from_rgba8(226,229,230,255));
+    let fresh=paint(&mut panels,2,&bg);
+    assert!(cold.data()!=fresh.data());
+    assert!(panels.resting.iter().all(Option::is_none));
+    assert!(fresh.data()==paint(&mut panels,2,&bg).data());
+    assert!(panels.resting.iter().all(Option::is_some));
+    panels.discard_material();
+    assert!(panels.resting.iter().all(Option::is_none));
 }

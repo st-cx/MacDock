@@ -6,6 +6,97 @@ pub(super) fn capture(c: &Config) -> bool {
     c.live_glass && c.dock_material != "solid" && c.dock_opacity > 0.
 }
 
+/// The six shadow rings and the rim cover narrow, disjoint strips of an
+/// otherwise empty plane. Reuse those strips while the glass footprint is
+/// stable. Never cache the centre, background, pointer, snow or icons.
+#[derive(Default)]
+pub(super) struct Outline {
+    key: Option<([u32; 6], usize, usize)>,
+    bands: [Band; 4],
+    pixels: Vec<u8>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Band {
+    x: usize,
+    y: usize,
+    end: usize,
+    bottom: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Footprint {
+    pub bounds: (f32, f32, f32, f32),
+    pub radius: f32,
+    pub dpi: f32,
+    pub vertical: bool,
+}
+
+impl Outline {
+    // Called only on a cleared plane, before any other drawing.
+    pub(super) fn paint(
+        &mut self,
+        pm: &mut PixmapMut<'_>,
+        shape: Option<Footprint>,
+        rim: Option<f32>,
+        draw: impl FnOnce(&mut PixmapMut<'_>),
+    ) {
+        let Some(Footprint {bounds, radius, dpi, vertical}) = shape else {
+            return draw(pm);
+        };
+        let (w, h) = (pm.width() as usize, pm.height() as usize);
+        let (x, y, width, height) = bounds;
+        let px = super::glass_key_px;
+        let key = [px(x), px(y), px(width), px(height), radius.to_bits() | (u32::from(vertical) << 31),
+            rim.unwrap_or(-dpi).to_bits()];
+        let hit = self.key.is_some_and(|(old, a, b)| (a, b) == (w, h)
+            && super::glass_matches(&old, &key));
+        if !hit {
+            draw(pm);
+            self.key = None;
+            // Six rings grow by 1.18 DIP with a 1.5 DIP vertical offset.
+            // The inset rim is a fixed 1.06 device-pixel stroke.
+            let pad = if rim.is_some() { 3. } else { 9. * dpi + 2. };
+            let (right, bottom) = (x + width, y + height);
+            let l = (x - pad).floor() as usize;
+            let t = (y - pad).floor() as usize;
+            let r = ((right + pad).ceil() as usize).min(w);
+            let b = ((bottom + pad).ceil() as usize).min(h);
+            if r <= l || b <= t { return; }
+            let (cap_x, cap_y) = if width >= height { (radius + 3., 3.) } else { (3., radius + 3.) };
+            let x1 = ((x + cap_x).ceil() as usize).clamp(l, r);
+            let x2 = ((right - cap_x).floor() as usize).clamp(x1, r);
+            let y1 = ((y + cap_y).ceil() as usize).clamp(t, b);
+            let y2 = ((bottom - cap_y).floor() as usize).clamp(y1, b);
+            self.bands = [
+                Band {x:l, y:t, end:r, bottom:y1},
+                Band {x:l, y:y2, end:r, bottom:b},
+                Band {x:l, y:y1, end:x1, bottom:y2},
+                Band {x:x2, y:y1, end:r, bottom:y2},
+            ];
+            let bytes = ((r-l)*(b-t) - (x2-x1)*(y2-y1))*4;
+            self.pixels.clear();
+            if bytes > 512 * 1024 || self.pixels.try_reserve_exact(bytes.next_multiple_of(16 * 1024)).is_err() { return; }
+            self.key = Some((key,w,h));
+        }
+        let data = pm.data_mut();
+        let mut i = 0;
+        for band in self.bands {
+            let len = (band.end - band.x)*4;
+            for row in band.y..band.bottom {
+                let offset = (row*w + band.x)*4;
+                let line = &mut data[offset..offset+len];
+                if hit {
+                    line.copy_from_slice(&self.pixels[i..i+len]);
+                } else {
+                    self.pixels.extend_from_slice(line);
+                }
+                i += len;
+            }
+        }
+    }
+}
+
 /// At this stage the destination contains only the plate and its shadow.
 pub(super) fn opacity(pm: &mut PixmapMut<'_>, amount: f64) {
     if amount >= 1. {
@@ -90,6 +181,33 @@ pub(super) fn mirror(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn outline_reuses_only_stable_geometry_and_never_accumulates_small_shifts() {
+        let mut cache=Outline::default();
+        let mut image=Pixmap::new(1130,260).unwrap();
+        let mut calls=0;
+        let shape=Footprint { bounds:(90.,120.,900.,77.), radius:25., dpi:1.25, vertical:false };
+        let mut paint=|shape:Option<Footprint>, rim:Option<f32>| {
+            image.data_mut().fill(0);
+            cache.paint(&mut image.as_mut(),shape,rim,|pm| {
+                calls+=1;
+                pm.data_mut()[(120*1130+200)*4+3]=193;
+            });
+            assert_eq!(image.data()[(120*1130+200)*4+3],193);
+            calls
+        };
+        let slide=|offset:f32| Some(Footprint { bounds:(90.+offset,120.,900.,77.), ..shape });
+        assert_eq!(paint(slide(0.),None),1);
+        assert_eq!(paint(slide(0.125),None),1);
+        assert_eq!(paint(slide(0.25),None),2);
+        assert_eq!(paint(None,None),3);
+        assert_eq!(paint(None,None),4);
+        assert_eq!(paint(slide(0.25),Some(0.42)),5);
+        assert_eq!(paint(slide(0.25),Some(0.42)),5);
+        assert_eq!(paint(slide(0.25),Some(0.2)),6);
+        assert!(cache.pixels.len()<100*1024 && cache.pixels.capacity()<256*1024);
+    }
+
     #[test]
     fn only_plate_is_faded_with_premultiplied_colours() {
         let mut p = Pixmap::new(4, 4).unwrap();
