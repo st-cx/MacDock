@@ -192,7 +192,7 @@ struct Picker {
     anchor: RECT,  // the icon, screen px
     monitor: RECT, // screen px
     side: i8,      // 0 above, 1 to the right, -1 to the left
-    /// what was on the screen under the window when it opened, blurred: what the glass shows
+    /// Blurred screen pixels for a row that can shrink in place as windows close.
     under: Option<Pixmap>,
     /// shadow and glass panel for the current layout
     glass: Option<Pixmap>,
@@ -206,6 +206,8 @@ struct Picker {
     dock: isize,
     surface: Option<Surface>,
     drawn: bool,
+    trim_id: usize,
+    trim_armed: bool,
     /// the opacity and layout the DWM thumbnails were last given
     thumbs_at: Option<(u8, Layout, usize)>,
     /// where the panel was (screen px) before a window was closed from it. The row closes up towards the icon, which
@@ -373,6 +375,52 @@ impl Picker {
         self.thumbs_at = None;
     }
 
+    // Called after hiding the old panel, before allocating the next capture
+    // or its blur scratch space. paint() overwrites every pixel of a reused DIB.
+    fn reset_layers(&mut self, size: (u32, u32)) {
+        self.stills = Default::default();
+        self.under = None;
+        self.glass = None;
+        self.surface = self.surface.take().filter(|sf| (sf.w, sf.h) == size);
+        self.drawn = false;
+    }
+
+    fn rebuild_glass(&mut self) {
+        self.glass = build_glass(self.under.as_ref(), self.size, self.s, self.lay.panel);
+        // A page turn uses the same panel, even on a partially filled last
+        // page. A single remaining cell can only close, never shrink again.
+        if self.pages.active() || self.cells.len() <= 1 {
+            self.under = None;
+        }
+        self.drawn = false;
+    }
+
+    fn cancel_idle_trim(&mut self) {
+        if std::mem::take(&mut self.trim_armed) {
+            unsafe {
+                let _ = KillTimer(self.hwnd, self.trim_id);
+            }
+        }
+    }
+
+    fn arm_idle_trim(&mut self) -> bool {
+        self.cancel_idle_trim();
+        // KillTimer does not remove queued messages. A late tick from a
+        // previous close must not consume the next idle period.
+        self.trim_id = self.trim_id.wrapping_add(1).max(1);
+        self.trim_armed = !self.hwnd.is_invalid()
+            && unsafe { SetTimer(self.hwnd, self.trim_id, 2_000, None) != 0 };
+        self.trim_armed
+    }
+
+    fn take_idle_trim(&mut self, id: usize) -> bool {
+        if !self.trim_armed || self.trim_id != id {
+            return false;
+        }
+        self.cancel_idle_trim();
+        self.cells.is_empty()
+    }
+
     fn start(&mut self, r: Request, mut wins:Vec<pages::Choice>) {
         // one already up goes first, and off the screen: the glass is made from what is on screen under it
         let was_up = !self.cells.is_empty();
@@ -393,22 +441,30 @@ impl Picker {
             self.finish();
             return;
         }
+        self.cancel_idle_trim();
         let (n, pos, size, lay) = pages::plan(wins.len(), s, self.anchor, self.monitor, self.side);
         (self.pos, self.size, self.lay) = (pos, size, lay);
+        self.reset_layers(size);
+        self.setup_page(wins,n);
         self.under = (self.drag.is_none() && crate::backdrop::PANEL_LIVE.load(Ordering::Relaxed))
             .then(||gfx::capture_screen(pos.0,pos.1,size.0,size.1)).flatten().map(|mut p| {
             gfx::blur(&mut p, 30.0 * s);
             p
         });
-        self.stills=Default::default();
-        self.setup_page(wins,n);
         for i in 0..self.cells.len() {
             self.picture(i);
         }
-        self.glass = build_glass(self.under.as_ref(), size, s, lay.panel);
-        self.surface = Surface::new(size.0, size.1);
+        self.rebuild_glass();
+        if self.surface.is_none() {
+            self.surface = Surface::new(size.0, size.1);
+            if self.surface.is_none() {
+                // Never re-show the previous app's layered image on allocation failure.
+                self.finish();
+                return;
+            }
+        }
         self.open = if self.motion { 0.0 } else { 1.0 };
-        (self.closing, self.hover, self.off_since, self.drawn) = (false, None, None, false);
+        (self.closing, self.hover, self.off_since) = (false, None, None);
         self.keep = None;
         self.last = Instant::now();
         self.checked = self.last;
@@ -490,6 +546,7 @@ impl Picker {
     }
 
     fn finish(&mut self) {
+        let had_layers = self.surface.is_some() || self.glass.is_some() || self.under.is_some();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -508,6 +565,11 @@ impl Picker {
         if PENDING.lock().unwrap().is_none() {
             drag::OPEN_DRAG.store(false,Ordering::Release);
             OPEN.store(false, Ordering::Relaxed);
+        }
+        // Shadows and rasterized text belong to this thread. Keep them for
+        // rapid reopens, then release once without polling the hidden panel.
+        if had_layers && !self.arm_idle_trim() {
+            gfx::release_idle_caches();
         }
     }
 
@@ -606,10 +668,10 @@ impl Picker {
         let (ox, oy, ow, oh) = self.lay.panel;
         self.keep.get_or_insert((ox + self.pos.0 as f32, oy + self.pos.1 as f32, ow, oh));
         self.lay = Layout { panel, ..lay };
-        self.glass = build_glass(self.under.as_ref(), self.size, self.s, panel);
+        self.glass = None;
+        self.rebuild_glass();
         self.hover = None;
         self.thumbs_at = None;
-        self.drawn = false;
     }
 
     fn tick(&mut self) {
@@ -849,6 +911,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             with(|p| p.close());
             return LRESULT(0);
         }
+        WM_TIMER if with(|p| p.take_idle_trim(wp.0)).unwrap_or(false) => {
+            gfx::release_idle_caches();
+            return LRESULT(0);
+        }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP => {
             let (x,y)=at();
@@ -903,6 +969,7 @@ pub fn start() {
                 hwnd, pages:Default::default(), stills:Default::default(), drag:None,cells: Vec::new(), icon: None, s: 1.0, pos: (0, 0), size: (1, 1), lay: Layout::default(), anchor: RECT::default(),
                 monitor: RECT::default(), side: 0, under: None, glass: None, open: 0.0, closing: false, motion: true, hover: None, off_since: None,
                 last: now, checked: now, dock: 0, surface: None, drawn: false, thumbs_at: None, keep: None,
+                trim_id: 0, trim_armed: false,
             })
         });
         let _drag=ole.as_ref().and_then(|_|drag::Registration::new(hwnd));
@@ -1040,6 +1107,107 @@ mod tests {
     }
 
     #[test]
+    fn picker_glass_keeps_capture_until_last_relayout() {
+        let mut p = picker(3, 1.25);
+        let mut source = Pixmap::new(p.size.0, p.size.1).unwrap();
+        for (i, px) in source.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px.copy_from_slice(&[(i % 251) as u8, (i / 53) as u8, 73, 255]);
+        }
+        p.under = Some(source.clone());
+        p.rebuild_glass();
+        for n in (1..=3).rev() {
+            if n < 3 {
+                p.cells.pop().unwrap();
+                p.relayout();
+            }
+            assert_eq!(p.cells.len(), n);
+            assert_eq!(p.under.is_some(), n > 1);
+            let expected = build_glass(Some(&source), p.size, p.s, p.lay.panel).unwrap();
+            assert!(p.glass.as_ref().unwrap().data() == expected.data(), "{n} cells");
+        }
+        p.under = Some(source);
+        p.drawn = true;
+        p.reset_layers(p.size);
+        assert!(p.under.is_none() && p.glass.is_none() && !p.drawn);
+    }
+
+    #[test]
+    fn picker_unavailable_timer_does_not_arm_a_thread_timer() {
+        let mut p = picker(1, 1.);
+        p.cells.clear();
+        assert!(!p.arm_idle_trim());
+        assert!(!p.take_idle_trim(p.trim_id));
+    }
+
+    #[test]
+    #[ignore = "private desktop with synthetic preview transitions"]
+    fn picker_replacement_reuses_only_matching_surfaces() {
+        crate::preview::fixtures(16, 2, |host, clients| {
+            let mut p = picker(1, 1.5);
+            p.cells.clear();
+            p.hwnd = host;
+            let show = |p: &mut Picker, clients: &[HWND], label: &str| {
+                // Drag previews never read the desktop. Supply the background below.
+                p.drag = Some(drag::Dwell::default());
+                let r = Request {
+                    key: label.into(), wins: Vec::new(), icon: None, dock: 0, scale: p.s,
+                    anchor: p.anchor, monitor: p.monitor, side: 0, motion: false,
+                };
+                let wins = clients.iter().map(|h| pages::Choice {
+                    key: h.0 as isize, pid: std::process::id(), title: label.into(),
+                }).collect();
+                p.start(r, wins);
+            };
+            show(&mut p, clients, "First");
+            assert!(p.pages.active());
+            let size = p.size;
+            let mut source = Pixmap::new(size.0, size.1).unwrap();
+            source.fill(Color::from_rgba8(77, 133, 211, 255));
+            let bytes = source.data().len();
+            p.under = Some(source);
+            p.rebuild_glass();
+            assert!(p.under.is_none());
+            let glass = p.glass.as_ref().unwrap().data().as_ptr();
+            let first = p.cells[0].hwnd;
+            p.turn(Some(true));
+            assert_ne!(p.cells[0].hwnd, first);
+            assert_eq!(p.glass.as_ref().unwrap().data().as_ptr(), glass);
+
+            let sf = p.surface.as_mut().unwrap();
+            let dc = sf.dc();
+            sf.bytes().fill(0xee);
+            show(&mut p, clients, "Second");
+            assert_eq!(p.surface.as_ref().unwrap().dc().0, dc.0);
+            if !p.drawn {
+                p.render();
+            }
+            let mut reference = Pixmap::new(size.0, size.1).unwrap();
+            p.paint(&mut reference.as_mut());
+            assert!(p.surface.as_mut().unwrap().bytes().iter().eq(reference.data().iter()));
+            println!("paged preview {size:?}: released {bytes} capture bytes, reused {bytes} DIB bytes");
+
+            show(&mut p, &clients[..1], "Single");
+            assert_ne!(p.size, size);
+            let sf = p.surface.as_ref().unwrap();
+            assert_eq!((sf.w, sf.h), p.size);
+            p.finish();
+            assert!(p.surface.is_none() && p.under.is_none() && p.glass.is_none());
+            assert!(p.trim_armed);
+            let old = p.trim_id;
+            show(&mut p, &clients[..1], "Reopened");
+            assert!(!p.trim_armed && !p.take_idle_trim(old));
+            assert!(unsafe { KillTimer(host, old) }.is_err());
+            p.finish();
+            let new = p.trim_id;
+            assert_ne!(old, new);
+            assert!(!p.take_idle_trim(old) && p.trim_armed);
+            assert!(p.take_idle_trim(new));
+            assert!(!p.take_idle_trim(new) && !p.trim_armed);
+            assert!(unsafe { KillTimer(host, new) }.is_err());
+        });
+    }
+
+    #[test]
     fn pictures_fit_their_box_and_are_never_enlarged() {
         // a wide window: full width, centred vertically
         assert_eq!(fit_box(10.0, 20.0, 200.0, 100.0, 2000.0, 500.0), (10.0, 45.0, 200.0, 50.0));
@@ -1116,7 +1284,7 @@ mod tests {
         Picker {
             hwnd: HWND::default(), pages:Default::default(), stills:Default::default(), drag:None,cells, icon: None, s, pos, size, lay, anchor, monitor: MON, side, under: None, glass: None,
             open: 1.0, closing: false, motion: true, hover: None, off_since: None, last: now, checked: now, dock: 0, surface: None,
-            drawn: false, thumbs_at: None, keep: None,
+            drawn: false, thumbs_at: None, keep: None, trim_id: 0, trim_armed: false,
         }
     }
 
