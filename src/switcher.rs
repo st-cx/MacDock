@@ -93,6 +93,7 @@ static GLASS_JOBS: AtomicU32 = AtomicU32::new(0);
 const TIMER_POLL: usize = 2; // Alt released but its key-up missed (hook timed out, secure desktop): commit anyway
 
 mod shortcuts;
+mod recent;
 mod redraw;
 #[cfg(test)]
 mod redraw_tests;
@@ -164,7 +165,9 @@ static SHELL_ALT_VIEWS: AtomicU32 = AtomicU32::new(0);
 // foreground shell view while Alt is held is a second, approximate signal.
 // Do not click it, hide it, read titles, or try to dismiss a native view.
 pub fn foreground_changed(h: HWND) {
-    if !ENABLED.load(Ordering::Acquire) || !down(VK_MENU.0 as i32)
+    if !ENABLED.load(Ordering::Acquire) { return; }
+    recent::observe(h);
+    if !down(VK_MENU.0 as i32)
         || down(VK_CONTROL.0 as i32) || down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32) {
         return;
     }
@@ -581,12 +584,18 @@ impl Switcher {
         listed(on_desktop, monitor_of(h), self.this_screen, self.mon)
     }
 
-    /// Running apps, most recently used first (the z-order), one entry per app. Icons are not loaded here:
+    /// Snapshot once per chord. Background changes never move the selection while Alt is held.
     /// [`want_icons`](Self::want_icons) asks the loader thread, so a new app never holds up Alt+Tab.
-    fn collect(&mut self) {
-        let wins: Vec<AppWindow> = self.shell.app_windows().into_iter().filter(|w| self.lists(w.hwnd)).collect();
+    fn collect(&mut self) -> bool {
+        let mut wins: Vec<AppWindow> = self.shell.app_windows().into_iter().filter(|w| self.lists(w.hwnd)).collect();
+        let active = recent::arrange(&mut wins);
+        self.group(&wins);
+        active
+    }
+
+    fn group(&mut self, wins: &[AppWindow]) {
         let mut apps: Vec<App> = Vec::new();
-        for w in &wins {
+        for w in wins {
             let key = app_key(w);
             // per app (the default): a second window of an app joins the entry the first one made
             if !self.per_window {
@@ -612,8 +621,8 @@ impl Switcher {
                 Icon { name, src, exe: w.exe.clone(), pm: None, px: 0, asked: 0 }
             });
             if self.per_window {
-                // one entry per window, in Z-order: the title names it, the app's icon (shared by its windows)
-                // is what it draws. A window with no title is named after its app.
+                // One entry per window in focus order, sharing the app icon.
+                // A window with no title is named after its app.
                 let title = w.title.trim();
                 let name = if title.is_empty() { ic.name.clone() } else { title.to_string() };
                 apps.push(App { pids: vec![w.pid], key: format!("win:{}", w.hwnd.0 as isize), name, icon: key, wins: vec![w.hwnd] });
@@ -983,7 +992,7 @@ impl Switcher {
         self.per_window = PER_WINDOW.load(Ordering::Relaxed);
         self.first = 0;
         self.mon = target_monitor();
-        self.collect();
+        let active = self.collect();
         if self.apps.is_empty() {
             self.end();
             return;
@@ -991,7 +1000,7 @@ impl Switcher {
         OPENINGS.fetch_add(1,Ordering::Relaxed);
         self.place();
         let n = self.apps.len();
-        self.sel = if n == 1 { 0 } else if back { n - 1 } else { 1 };
+        self.sel = recent::initial(n, back, active);
         self.reveal();
         if SESSION.load(Ordering::Acquire)!=self.session {
             return; // already queued release. No input, worker, timer or bitmap for this session.
@@ -1080,6 +1089,7 @@ impl Switcher {
         let wins = self.apps.get(self.sel).map(App::valid_windows).unwrap_or_default();
         self.end();
         let Some(&front) = wins.first() else { return };
+        recent::request(front);
         crate::genie::supersede_restore();
         if route_stage(front){return;}
         let hidden = crate::genie::take_hidden(&wins);
@@ -1473,6 +1483,8 @@ pub fn configure(c: &crate::config::Config) {
     let unchanged = ENABLED.swap(on,Ordering::AcqRel)==on;
     companion::configure(on && c.switcher_elevated);
     if unchanged {return;}
+    recent::reset();
+    if on { recent::observe(unsafe { GetForegroundWindow() }); }
     if on && !SPAWNED.swap(true,Ordering::AcqRel) {
         start();
     } else if !on {
