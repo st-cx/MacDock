@@ -225,6 +225,22 @@ pub(super) struct Direct {
 }
 
 impl Direct {
+    /// A rail click may arrive after focus changed but before apply()
+    /// reorders the groups. Use the picture that is still predominant.
+    /// A frozen, interrupted rail flight already carries its own tracks.
+    pub(super) fn outgoing(&self, screen: RECT) -> Option<Id> {
+        if self.cover.is_some() {
+            return None;
+        }
+        let covered = self.foreground.as_ref().is_some_and(|f| f.alpha >= 128);
+        if self.visible.is_some() && !covered
+            && ready(self.target, screen).is_some()
+        {
+            return Some(self.target);
+        }
+        self.source.filter(|id| ready(*id, screen).is_some())
+    }
+
     pub(super) fn fading(&self) -> bool {
         self.foreground.as_ref().is_some_and(|f|f.fade.is_some())
     }

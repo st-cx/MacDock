@@ -1450,7 +1450,8 @@ impl Rail {
     fn outgoing_entry(&self)->Option<Entry>{
         // Two clicks may arrive before the compositor has presented even
         // one frame. The old foreground window is still the visible source.
-        self.flight.as_ref().filter(|f|f.priming).and_then(|f|f.outgoing)
+        self.direct.as_ref().and_then(|d|d.outgoing(self.screen))
+            .or_else(||self.flight.as_ref().filter(|f|f.priming).and_then(|f|f.outgoing))
             .and_then(|id|self.groups.iter().flatten().find(|e|e.id==id))
             .or_else(||self.groups.first()?.first()).cloned()
     }
@@ -1469,6 +1470,11 @@ impl Rail {
         self.release_pair(true);
         let to=self.return_slot();
         let old=self.outgoing_entry();
+        // The delayed park has not yet promoted the window on screen.
+        // Shift must join the visible group even during that interval.
+        if join && self.direct.is_some() && self.groups.iter().flatten().any(|e|e.id==id) {
+            if let Some(entry)=old.as_ref() {select(&mut self.groups,entry.id,false);}
+        }
         let id=if !join && self.groups.first().is_some_and(|g|g[0].id==id && g.len()>1) {
             self.groups[0][1].id
         }else{id};

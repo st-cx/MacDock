@@ -1232,3 +1232,47 @@ fn keyboard_and_dock_keep_the_last_real_source_on_rapid_redirects() {
         },
     );
 }
+
+#[test]
+#[ignore = "private desktop, interrupt a Dock fade from the rail before parking"]
+fn rail_interrupt_uses_the_visible_window_during_a_dock_fade() {
+    crate::desktop_tests::resource_test(
+        "stage::stress::rail_interrupt_uses_the_visible_window_during_a_dock_fade",
+        || {
+            let _desktop = crate::desktop_tests::Desktop::isolated();
+            let scene = Scene::new();
+            let [a, b, c] = [0, 1, 2].map(|i| scene.originals[i].id);
+            for (delay, visible, join) in [(105, b, false), (25, a, false), (105, b, true), (25, a, true)] {
+                FOREGROUND.set(Some(a.0));
+                RAILS.set(vec![scene.open()]);
+                assert!(activate_direct(b.0));
+                let mut r = RAILS.take().pop().unwrap();
+                pump();
+                FOREGROUND.set(Some(b.0));
+                r.direct_tick(b.0);
+                advance(&mut r, 1);
+                r.direct_tick(b.0);
+                advance(&mut r, delay - 1);
+                r.direct_tick(b.0);
+                assert_eq!(r.pending(), Some(b));
+                assert_eq!(r.groups[0][0].id, a, "must test before the delayed park");
+                assert!(!a.marked() && !b.marked());
+                let i = r.rows.ids.iter().position(|&entry| entry == Some(c)).unwrap();
+                r.choose(c, join, i);
+                assert!(r.direct.is_none() && r.pending() == Some(c));
+                let flight = r.flight.as_ref().unwrap();
+                if join {
+                    assert_eq!(r.groups[0].iter().map(|e|e.id).collect::<Vec<_>>(), [c, visible]);
+                    assert!(flight.outgoing.is_none());
+                } else {
+                    assert_eq!(flight.outgoing, Some(visible), "stale image after {delay} ms");
+                    assert!(flight.priming);
+                }
+                for _ in 0..60 { advance(&mut r, 17); }
+                check_active(&r, c);
+                scene.reset(r);
+            }
+            FOREGROUND.set(None);
+        },
+    );
+}
