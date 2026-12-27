@@ -11,10 +11,11 @@ use std::{
 };
 use windows::Win32::Graphics::Gdi::*;
 
-// One refresh plus a readback may exceed 24 ms at 60 Hz. This is a
-// deadline for the independent reader, never a sleep on the UI thread.
-const WAIT: Duration = Duration::from_millis(42);
-const EXPIRY: Duration = Duration::from_millis(64);
+// One refresh and a QHD readback can exceed 42 ms on a busy compositor.
+// A fast reader returns immediately. A stalled driver cannot block the UI
+// thread, grow a queue, or attach its pixels to a newer selection.
+const WAIT: Duration = Duration::from_millis(84);
+const EXPIRY: Duration = Duration::from_millis(106);
 
 pub(super) struct Handoff {
     start: Instant,
@@ -195,7 +196,37 @@ fn abandoned_or_slow_captures_cannot_block_or_reach_a_new_flight() {
 
 // A live DWM thumbnail also mirrors blank frames from a restoring app.
 // Retain only the composited destination pixels during this handoff.
-pub(super) struct Still(pub(super) HWND, std::cell::Cell<Option<u8>>);
+pub(super) struct Still(pub(super) HWND, std::cell::Cell<Option<u8>>, Submission);
+
+struct Submission {
+    at: Instant,
+    displayed: Option<u64>,
+}
+impl Submission {
+    fn ready(&self, now: Instant, displayed: Option<u64>) -> bool {
+        let elapsed = now.saturating_duration_since(self.at);
+        // The clock is global. Two advances avoid counting a presentation
+        // which was already queued before our GDI surface became opaque.
+        elapsed >= Duration::from_millis(34) || (
+            elapsed >= Duration::from_millis(6)
+            && self.displayed.zip(displayed).is_some_and(|(a,b)| b.saturating_sub(a) >= 2)
+        )
+    }
+}
+
+#[test]
+fn a_submitted_still_must_overlap_the_live_preview_before_restore() {
+    let at = Instant::now();
+    let sent = Submission { at, displayed: Some(40) };
+    let after = |ms| at + Duration::from_millis(ms);
+    assert!(!sent.ready(after(0), Some(42)));
+    assert!(!sent.ready(after(16), Some(41)));
+    assert!(sent.ready(after(17), Some(42)));
+    assert!(!sent.ready(after(21), Some(5)));
+    assert!(!sent.ready(after(30), None));
+    assert!(sent.ready(after(34), Some(40)));
+    assert!(Submission { at, displayed: None }.ready(after(34), None));
+}
 impl Drop for Still {
     fn drop(&mut self) {
         unsafe {
@@ -204,6 +235,10 @@ impl Drop for Still {
     }
 }
 impl Still {
+    pub(super) fn composited(&self) -> bool {
+        self.2.ready(frame_time(), dock_switch::composition())
+    }
+
     pub(super) fn fade(&self, alpha: u8) -> bool {
         let Some(previous) = self.1.get() else {
             return false;
@@ -246,7 +281,7 @@ impl Still {
         }) {
             return None;
         }
-        let layer = Self(
+        let mut layer = Self(
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class,
@@ -263,6 +298,7 @@ impl Still {
             )
             .ok()?,
             std::cell::Cell::new(Some(0)),
+            Submission { at: frame_time(), displayed: None },
         );
         SetLayeredWindowAttributes(layer.0, COLORREF(0), 0, LWA_ALPHA).ok()?;
         crate::overlay::show_below_dock(layer.0);
@@ -297,9 +333,10 @@ impl Still {
             DIB_RGB_COLORS,
         );
         ReleaseDC(layer.0, dst);
-        if rows != h || !layer.fade(255) {
+        if rows != h || !GdiFlush().as_bool() || !layer.fade(255) {
             return None;
         }
+        layer.2 = Submission { at: frame_time(), displayed: dock_switch::composition() };
         Some(layer)
     }
 }

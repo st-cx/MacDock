@@ -1359,6 +1359,13 @@ impl Rail {
             timer(self.host,MOTION,FRAME_FALLBACK);
             return;
         }
+        // SetDIBitsToDevice returning does not mean DWM has displayed the
+        // new surface. Keep the preview fully visible and its source parked
+        // until both have overlapped on the compositor, even on a late tick.
+        if f.pending.is_some() && f.still.as_ref().is_some_and(|s|!s.composited()) {
+            timer(self.host,MOTION,FRAME_FALLBACK);
+            return;
+        }
         if let Some(landing)=&mut f.restoring {
             if !landing.complete(self.screen) {
                 timer(self.host,MOTION,FRAME_FALLBACK);
@@ -1384,7 +1391,12 @@ impl Rail {
             if let Some(read)=f.handoff.take(){
                 if f.pending.is_some_and(|(id,_)|id.marked() && unsafe{IsIconic(id.0).as_bool()}){
                     match read.poll(f.host){
-                        std::task::Poll::Ready(still)=>f.still=still,
+                        std::task::Poll::Ready(Some(still))=>{
+                            f.still=Some(still);
+                            timer(self.host,MOTION,FRAME_FALLBACK);
+                            return;
+                        }
+                        std::task::Poll::Ready(None)=>{},
                         std::task::Poll::Pending=>{
                             f.handoff=Some(read);
                             timer(self.host,MOTION,FRAME_FALLBACK);

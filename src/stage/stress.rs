@@ -497,6 +497,14 @@ fn landing_fades_once_then_reverses() {
         advance(&mut r, 330);
         advance(&mut r, 17);
         let f = r.flight.as_ref().unwrap();
+        assert!(f.still.is_some() && f.restoring.is_none());
+        assert!(selected.marked() && unsafe { IsIconic(selected.0).as_bool() });
+        let incoming = f.tracks.iter().find(|t| t.id == selected).unwrap();
+        assert_eq!(incoming.last.get(), Some((incoming.to, 255)));
+        advance(&mut r, 2);
+        assert!(selected.marked(), "restored on the same compositor tick");
+        advance(&mut r, 34);
+        let f = r.flight.as_ref().unwrap();
         let layer = f.still.as_ref().expect("handoff layer").0;
         let host = f.host;
         assert!(behind_dock(host) && behind_dock(layer));
@@ -964,6 +972,8 @@ fn rail_landing_waits_for_opaque_and_painted_content() {
         SetWindowLongW(target.0, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as i32);
         SetLayeredWindowAttributes(target.0, COLORREF(0), 0, LWA_ALPHA).unwrap();
         advance(&mut r, 10);
+        assert!(target.marked());
+        advance(&mut r, 34);
         let layer = r.flight.as_ref().unwrap().still.as_ref().unwrap().0;
         let assert_covered = |r: &Rail| {
             let f = r.flight.as_ref().unwrap();

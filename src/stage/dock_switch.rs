@@ -49,7 +49,7 @@ impl Drop for Ack {
     }
 }
 
-fn composition() -> Option<u64> {
+pub(super) fn composition() -> Option<u64> {
     let mut info = DWM_TIMING_INFO {
         cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
         ..Default::default()
