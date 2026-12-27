@@ -35,6 +35,13 @@ pub(super) fn restorable(s: &Snap, h: HWND) -> bool {
         && (s.minimized || s.at.elapsed() <= REAR_LIMIT)
 }
 
+// Non-input desktops have no foreground. The integration test supplies
+// its own synthetic HWND for the cache lookup only, never for screen reads.
+#[cfg(test)]
+thread_local! {
+    pub(super) static CACHE_FOREGROUND: std::cell::Cell<Option<HWND>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn reusable(s: &Snap, h: HWND, front: bool) -> bool {
     let limit = if front { CAPTURE_LIMIT } else { REAR_LIMIT };
     if s.cold || s.at.elapsed() > limit || is_contour(&s.img) || !proportional(&s.img, s.rect) {
@@ -45,6 +52,10 @@ pub(super) fn reusable(s: &Snap, h: HWND, front: bool) -> bool {
     };
     click::matches(s.rect, bounds)
         && if front {
+            #[cfg(test)]
+            if let Some(fixture) = CACHE_FOREGROUND.get() {
+                return fixture == h && s.pid == std::process::id() && same_client(h, s.pid, bounds);
+            }
             foreground(h, s.pid, bounds)
         } else {
             same_client(h, s.pid, bounds)

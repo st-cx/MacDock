@@ -742,7 +742,7 @@ impl Captures {
             let session = init(pool.CreateCaptureSession(&item))?;
             // Only a private synthetic HWND can use the default system
             // border in tests. Production always requires borderless capture.
-            if !own_fixture && init(session.SetIsBorderRequired(false)).is_none() {
+            if init(session.SetIsBorderRequired(false)).is_none() && !own_fixture {
                 NO_BORDERLESS.store(true, Ordering::Relaxed);
                 return None;
             }

@@ -3419,7 +3419,12 @@ fn only_dock_click_starts_minimize_on_private_desktop() {
     let mut current=Pixmap::new(w as u32,hgt as u32).unwrap();
     current.fill(tiny_skia::Color::from_rgba8(60,128,245,255));
     g.store(key,current,R{x:r.left as f64,y:r.top as f64,w:w as f64,h:hgt as f64});
+    assert!(source::reusable(&g.snaps[&key],h,false));
+    // Keep production's new foreground guard intact. The private desktop is
+    // intentionally never the input desktop, so it cannot own OS foreground.
+    source::CACHE_FOREGROUND.set(Some(h));
     g.minimize_from_dock(h,vec![h],icon,Pour::Down);
+    source::CACHE_FOREGROUND.set(None);
     let a=g.anim.as_ref().expect("Dock click must still start an animation");
     assert!(!a.restore && a.items.len()==1 && a.items[0].h==key);
     assert!(unsafe {IsWindowVisible(g.hwnd)}.as_bool());

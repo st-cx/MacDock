@@ -1,12 +1,6 @@
 use super::*;
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::LRESULT;
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, PatBlt, UpdateWindow, BLACKNESS, PAINTSTRUCT, WHITENESS,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-
 #[test]
 fn retirement_caps_churn_wakes_once_and_detects_a_stuck_closer() {
     let state = Retiring::default();
@@ -114,66 +108,62 @@ fn isolated_static_move_crop_gpu() {
 #[ignore = "private non-input desktop, only the test's own synthetic HWND"]
 fn isolated_wgc_lease_advances_and_retires() {
     let _desktop = crate::desktop_tests::Desktop::isolated();
+    exercise_lease(false);
+}
+
+#[test]
+#[ignore = "opt-in WGC on one synthetic off-screen, non-activating HWND only"]
+fn offscreen_own_client_frame_delivery() {
+    assert_eq!(std::env::var("MACDOCK_TEST_OFFSCREEN_WGC").as_deref(), Ok("1"));
+    exercise_lease(true);
+}
+
+fn exercise_lease(offscreen: bool) {
     let _com = crate::fly_wifi::mta();
     let (_dev, mut c) = captures();
     unsafe {
-        unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-            if msg == WM_PAINT {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(h, &mut ps);
-                let op = if GetWindowLongPtrW(h, GWLP_USERDATA) % 2 == 0 {
-                    WHITENESS
-                } else {
-                    BLACKNESS
-                };
-                let _ = PatBlt(dc, 0, 0, 840, 660, op);
-                let _ = EndPaint(h, &ps);
-                return LRESULT(0);
-            }
-            DefWindowProcW(h, msg, wp, lp)
-        }
-        let class = w!("MacDock.Test.WgcLease");
-        let instance = GetModuleHandleW(None).unwrap();
-        let wc = WNDCLASSW {
-            lpszClassName: class,
-            lpfnWndProc: Some(proc),
-            hInstance: instance.into(),
-            ..Default::default()
-        };
-        assert_ne!(RegisterClassW(&wc), 0);
+        let x = if offscreen { GetSystemMetrics(SM_XVIRTUALSCREEN) - 4096 } else { 30 };
         let h = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            class,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            w!("STATIC"),
             w!("Lease"),
             WS_POPUP,
-            30,
+            x,
             30,
             800,
             600,
             HWND::default(),
             HMENU::default(),
-            instance,
+            None,
             None,
         )
         .unwrap();
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         let mut bounds = RECT::default();
         GetWindowRect(h, &mut bounds).unwrap();
+        if offscreen {
+            use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
+            assert!(MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL).0.is_null());
+        }
+        SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOMOVE).unwrap();
+        GetWindowRect(h, &mut bounds).unwrap();
+        assert_eq!(crate::shell::window_pid(h), GetCurrentProcessId());
         let id = h.0 as isize;
         c.fixture = Some(id);
         let roi = RECT {
-            left: 100,
-            top: 340,
-            right: 680,
-            bottom: 420,
+            left: bounds.left + 70,
+            top: bounds.top + 310,
+            right: bounds.left + 650,
+            bottom: bounds.top + 390,
         };
         let mut count = 0;
         let mut first = None;
+        let mut changed = false;
         let mut latest = None;
+        let mut layer = crate::gfx::Surface::new(800, 600).unwrap();
         for i in 0..48 {
-            SetWindowLongPtrW(h, GWLP_USERDATA, i);
-            let _ = InvalidateRect(h, None, false);
-            let _ = UpdateWindow(h);
+            layer.pixmap().fill(if i / 4 % 2 == 0 { tiny_skia::Color::WHITE } else { tiny_skia::Color::BLACK });
+            layer.present(h, x, 30);
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&msg);
@@ -188,9 +178,7 @@ fn isolated_wgc_lease_advances_and_retires() {
                 if let Some((r, pm)) = &cap.crop {
                     assert_eq!(*r, roi);
                     let value = pm.data()[0];
-                    if first.is_none() {
-                        first = Some(value);
-                    }
+                    changed |= first.get_or_insert(value).abs_diff(value) > 100;
                 }
             }
             std::thread::sleep(Duration::from_millis(28));
@@ -203,13 +191,15 @@ fn isolated_wgc_lease_advances_and_retires() {
             std::thread::sleep(Duration::from_millis(2));
         }
         DestroyWindow(h).unwrap();
-        UnregisterClassW(class, wc.hInstance).unwrap();
         println!(
-            "private desktop, frame arrivals={count}, pixels={}, close={:?}",
+            "own offscreen={offscreen}, frame arrivals={count}, pixels={}, changed={changed}, close={:?}",
             first.is_some(),
             start.elapsed()
         );
         assert_eq!(c.closer.state.retiring.count.load(Ordering::SeqCst), 0);
+        if offscreen {
+            assert!(count >= 4 && changed, "no alternating black/white synthetic frames");
+        }
         if latest.is_none() {
             eprintln!("No private-desktop WGC support; frame cadence not tested");
             return;
