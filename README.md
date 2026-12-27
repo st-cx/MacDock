@@ -73,7 +73,9 @@ Multiple entries from the same main process of either app share one menu. Other 
 
 The animation follows the center of the icon as it moves, bounces, or grows, accounting for display scaling and Dock position. Only the area near the icon softens and fades. Clicking again restores detail along the same path, even mid-animation. MacDock checks the previous window placement and saved state before restoring apps such as Chrome to avoid duplicate requests. [Inspect a single frame](docs/preview/genie.png). The seven-second demo above shows the renderer at normal and quarter speed.
 
-**Use the keyboard.** Tap Alt+Tab to return to the previous app. A second tap returns to the one you just left, even when Stage Manager has moved it to the back. The order stays fixed while you hold Alt. Hold Alt after pressing Tab to see the panel after about 68 ms.
+**Use the keyboard.** Tap Alt+Tab and release both keys to switch between your last two apps. After you move from Chrome to ChatGPT, the next panel starts with ChatGPT first and Chrome already selected in second place. Release Alt to return to Chrome.
+
+Keep Alt down for about 68 ms after pressing Tab to see the panel. The order stays fixed until you release Alt. Press Esc to stay in the original app.
 
 ![Window switcher with individual close buttons](docs/preview/switcher.png)
 
