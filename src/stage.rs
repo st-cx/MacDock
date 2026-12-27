@@ -493,7 +493,7 @@ struct Flight{
     host:HWND,tracks:Vec<Track>,start:Instant,duration:f32,sweeping:bool,
     displayed:std::cell::Cell<f32>,
     pending:Option<(Id,bool)>,landed:Option<Instant>,outgoing:Option<Id>,
-    priming:bool,prime_tick:bool,restoring:Option<Instant>,still:Option<Still>,arrived:bool,
+    priming:bool,prime_tick:bool,restoring:Option<dock_switch::Landing>,still:Option<Still>,arrived:bool,
     handoff:Option<Handoff>,
 }
 impl Drop for Flight{fn drop(&mut self){self.handoff=None;self.still=None;self.tracks.clear();unsafe{let _=DestroyWindow(self.host);}}}
@@ -576,7 +576,7 @@ impl Flight{
     fn step_at(&self,t:f32)->bool{
         self.displayed.set(t);
         let fade=self.landed.map_or(1.,|at|{
-            let hold=if self.still.is_some(){0.056}else{0.024};
+            let hold=if self.still.is_some(){0.036}else{0.012};
             let t=((frame_time().saturating_duration_since(at).as_secs_f32()-hold)/0.072).clamp(0.,1.);
             1.-t*t*(3.-2.*t)
         });
@@ -1357,19 +1357,18 @@ impl Rail {
             timer(self.host,MOTION,FRAME_FALLBACK);
             return;
         }
-        if let Some(at)=f.restoring{
-            if frame_time().saturating_duration_since(at).as_millis()<180 && f.tracks.iter().any(|t|
-                Some(t.id)!=f.outgoing && t.id.valid() && unsafe{IsIconic(t.id.0).as_bool()}){
+        if let Some(landing)=&mut f.restoring {
+            if !landing.complete(self.screen) {
                 timer(self.host,MOTION,FRAME_FALLBACK);
                 return;
             }
-            // Restore latency must never consume the crossfade budget.
+            // Never consume the fade budget while waiting for a usable frame.
             f.restoring=None;
             f.landed=Some(frame_time());
         }
         let more=f.step();
         if !more {
-            if f.pending.is_some() && f.outgoing.is_some() && !f.arrived{
+            if f.pending.is_some() && !f.sweeping && !f.arrived{
                 // Allow the final geometry to reach the compositor first.
                 f.arrived=true;
                 if let Some((id,_))=f.pending{
@@ -1395,10 +1394,14 @@ impl Rail {
             if let Some((id,focus))=f.pending.take(){
                 self.spare=None;
                 if id.valid() && self.groups.first().is_some_and(|g|g[0].id==id){
-                    // Keep the last frame opaque through asynchronous restore.
-
-                    f.restoring=Some(frame_time());
-                    self.apply(focus);
+                    // Hide the live mirror before requesting restore. Otherwise
+                    // an empty Chromium swap chain can overwrite the last frame.
+                    if f.still.is_some() { f.step_at(1.); }
+                    f.restoring=Some(dock_switch::Landing::new(id,focus));
+                    self.apply(false);
+                    if let Some(gate)=self.flight.as_mut().and_then(|f|f.restoring.as_mut()) {
+                        let _=gate.complete(self.screen);
+                    }
                     if self.open{self.sidebar_frame();}
                     self.sync_sidebar();
                     timer(self.host,SETTLE,110);
@@ -2408,8 +2411,11 @@ mod tests{
                 // Simulate a late UI tick after an asynchronous restore.
                 pump(20);
                 r.motion_tick();
-                pump(110);
-                r.motion_tick();
+                for _ in 0..28 {
+                    pump(15);
+                    r.motion_tick();
+                    if r.flight.as_ref().is_some_and(|f|f.landed.is_some()){break;}
+                }
                 assert!(r.flight.as_ref().is_some_and(|f|f.landed.is_some() && f.step()));
                 pump(155);
                 r.motion_tick();

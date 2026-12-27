@@ -11,8 +11,10 @@ use std::{
 };
 use windows::Win32::Graphics::Gdi::*;
 
-const WAIT: Duration = Duration::from_millis(24);
-const EXPIRY: Duration = Duration::from_millis(48);
+// One refresh plus a readback may exceed 24 ms at 60 Hz. This is a
+// deadline for the independent reader, never a sleep on the UI thread.
+const WAIT: Duration = Duration::from_millis(42);
+const EXPIRY: Duration = Duration::from_millis(64);
 
 pub(super) struct Handoff {
     start: Instant,
@@ -150,7 +152,9 @@ fn read_once(
                 ReleaseDC(HWND::default(), dc);
                 result.is_ok()
             };
-            if !copied || !GdiFlush().as_bool() || stale() {
+            if !copied || !GdiFlush().as_bool() || stale() || !id.marked()
+                || !IsIconic(id.0).as_bool() || !IsWindowVisible(HWND(owner as *mut _)).as_bool()
+            {
                 return;
             }
             // No HDC crosses threads. The receiving window uses constant alpha,

@@ -845,6 +845,16 @@ pub fn activate(h: HWND) {
     focus_window(h);
 }
 
+// Browser renderers often submit a GPU surface separately from the native
+// frame. A clean parent update region alone cannot tell when that happened.
+pub(crate) fn composited_client(h: HWND) -> bool {
+    let mut class = [0; 48];
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(h, &mut class) } as usize;
+    ["Chrome_WidgetWin_", "MozillaWindowClass", "Chrome_RenderWidgetHostHWND"]
+        .iter()
+        .any(|prefix| n >= prefix.len() && class[..prefix.len()].iter().copied().eq(prefix.encode_utf16()))
+}
+
 // Stage Manager already queued restoration with the saved placement.
 pub fn focus_window(h: HWND) {
     unsafe {

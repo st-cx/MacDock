@@ -95,6 +95,65 @@ impl PaintGate {
     }
 }
 
+/// The left rail restores a parked window behind a DWM thumbnail. A
+/// thumbnail tracks blank frames too. Keep the last opaque image until the
+/// actual client (including large children) has caught up. Rendering can be
+/// interrupted at any instant without posting another activation.
+pub(super) struct Landing {
+    target: Id,
+    start: Instant,
+    probe: Option<Instant>,
+    composited: bool,
+    focus: bool,
+    ack: Option<Ack>,
+    paint: PaintGate,
+}
+
+impl Landing {
+    pub(super) fn new(target: Id, focus: bool) -> Self {
+        Self {
+            target, start: frame_time(), probe: None, focus,
+            composited: shell::composited_client(target.0),
+            ack: None, paint: PaintGate::default(),
+        }
+    }
+
+    pub(super) fn complete(&mut self, screen: RECT) -> bool {
+        let now = frame_time();
+        // Bounded even if a client closes, stops responding or draws forever.
+        if now.saturating_duration_since(self.start) >= Duration::from_millis(320) {
+            return true;
+        }
+        if self.probe.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(6)) {
+            return false;
+        }
+        self.probe = Some(now);
+        let id = self.target;
+        if !id.valid() { return true; }
+        let Some(bounds) = ready(id, screen) else {
+            self.paint = PaintGate::default();
+            self.ack = None;
+            return false;
+        };
+        if std::mem::take(&mut self.focus) {
+            // Never raise an iconic window between posting ShowWindowAsync
+            // and the browser actually accepting its restored placement.
+            #[cfg(test)]
+            let allowed = !stress::TESTING.get();
+            #[cfg(not(test))]
+            let allowed = true;
+            if allowed && unsafe { GetForegroundWindow() } != id.0 {
+                shell::focus_window(id.0);
+            }
+        }
+        if self.ack.is_none() && self.paint.bounds.is_none() {
+            self.ack = Ack::request(id.0);
+        }
+        let dirty = self.ack.as_ref().is_some_and(|a| !a.ready()) || dirty_client(id.0, bounds);
+        self.paint.sample(now, bounds, dirty, (!dirty).then(composition).flatten(), self.composited)
+    }
+}
+
 pub(super) struct Direct {
     pub(super) target: Id,
     owned: bool,

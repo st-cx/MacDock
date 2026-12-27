@@ -507,12 +507,13 @@ fn landing_fades_once_then_reverses() {
         };
         assert_eq!(alpha(), 255);
         assert!(f.restoring.is_some());
+        advance(&mut r, 12);
         advance(&mut r, 250);
         let f = r.flight.as_mut().unwrap();
         assert_eq!(alpha(), 255, "late restore must not skip the full handoff");
         assert!(f.restoring.is_none() && f.landed.is_some());
         assert!(f.tracks.iter().all(|t| t.last.get().unwrap().1 == 0));
-        f.landed = Some(frame_time() - Duration::from_millis(92));
+        f.landed = Some(frame_time() - Duration::from_millis(77));
         assert!(f.step());
         assert!((1..=170).contains(&alpha()));
         let index = r.rows.ids.iter().position(|id| *id == Some(original)).unwrap();
@@ -941,5 +942,55 @@ fn ordinary_restore_holds_the_source_through_transparency_and_a_dirty_child() {
     r.direct_tick(c.0);
     assert!(r.direct.is_some() && !b.marked() && !unsafe{IsIconic(b.0).as_bool()});
     r.cancel_direct();
+    scene.reset(r);
+}
+
+#[test]
+#[ignore = "private Stage, opaque thumbnail and a late Chromium-style content child"]
+fn rail_landing_waits_for_opaque_and_painted_content() {
+    use windows::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    let scene = Scene::new();
+    let mut r = scene.open();
+    let target = click_card(&mut r);
+    advance(&mut r, 22);
+    advance(&mut r, 330);
+    unsafe {
+        let style = GetWindowLongW(target.0, GWL_EXSTYLE);
+        SetWindowLongW(target.0, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as i32);
+        SetLayeredWindowAttributes(target.0, COLORREF(0), 0, LWA_ALPHA).unwrap();
+        advance(&mut r, 10);
+        let layer = r.flight.as_ref().unwrap().still.as_ref().unwrap().0;
+        let assert_covered = |r: &Rail| {
+            let f = r.flight.as_ref().unwrap();
+            let mut a = 0;
+            GetLayeredWindowAttributes(layer, None, Some(&mut a), None).unwrap();
+            assert!(f.landed.is_none() && f.restoring.is_some());
+            assert_eq!(a,255);
+            assert!(f.tracks.iter().all(|t| t.last.get().unwrap().1==0));
+        };
+        advance(&mut r, 70);
+        assert_covered(&r);
+        assert!(!IsIconic(target.0).as_bool());
+        SetLayeredWindowAttributes(target.0,COLORREF(0),255,LWA_ALPHA).unwrap();
+        let child = CreateWindowExW(WINDOW_EX_STYLE::default(),w!("STATIC"),w!("Renderer"),
+            WS_CHILD|WS_VISIBLE,0,0,940,530,target.0,None,GetModuleHandleW(None).unwrap(),None).unwrap();
+        pump();
+        for ms in [15, 50, 64] {
+            let _ = InvalidateRect(child, None, false);
+            assert!(GetUpdateRect(child, None, false).as_bool());
+            CLOCK.set(Some(frame_time() + Duration::from_millis(ms)));
+            r.motion_tick();
+            assert_covered(&r);
+        }
+        pump();
+        advance(&mut r,10);
+        assert_covered(&r);
+        for _ in 0..22 {advance(&mut r,17);}
+        assert!(!IsWindow(layer).as_bool());
+        DestroyWindow(child).unwrap();
+        SetWindowLongW(target.0,GWL_EXSTYLE,style);
+    }
+    check_active(&r, target);
     scene.reset(r);
 }

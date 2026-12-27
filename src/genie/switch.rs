@@ -128,15 +128,7 @@ fn client_bounds(h: HWND) -> Option<RECT> {
     }
 }
 
-// Browser renderers often submit a GPU surface separately from the native
-// frame. A clean parent update region alone cannot tell when that happened.
-fn composited_client(h: HWND) -> bool {
-    let mut class = [0; 48];
-    let n = unsafe { GetClassNameW(h, &mut class) } as usize;
-    ["Chrome_WidgetWin_", "MozillaWindowClass"]
-        .iter()
-        .any(|prefix| n >= prefix.len() && class[..prefix.len()].iter().copied().eq(prefix.encode_utf16()))
-}
+use crate::shell::composited_client;
 
 #[derive(Default)]
 pub(super) struct Landing {
