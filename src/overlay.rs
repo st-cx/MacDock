@@ -3,6 +3,27 @@
 use std::cell::RefCell;
 use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
+/// A freshly exposed STATIC control can repaint a desktop-sized image
+/// with its theme brush. Use a bare class for compositor surfaces instead.
+pub(crate) fn surface_class() -> Option<windows::core::PCWSTR> {
+    use windows::Win32::{Foundation::{LPARAM,LRESULT,WPARAM}, System::LibraryLoader::GetModuleHandleW};
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if m == WM_ERASEBKGND { return LRESULT(1); }
+        DefWindowProcW(h, m, w, l)
+    }
+    let class = windows::core::w!("MacDockMotionSurface");
+    let instance = unsafe {GetModuleHandleW(None)}.ok()?;
+    READY.get_or_init(|| unsafe {
+        RegisterClassW(&WNDCLASSW {
+            hInstance: instance.into(),
+            lpszClassName: class,
+            lpfnWndProc: Some(proc),
+            ..Default::default()
+        }) != 0
+    }).then_some(class)
+}
+
 thread_local! {
     static DOCKS:RefCell<Vec<HWND>>=const{RefCell::new(Vec::new())};
 }
@@ -13,6 +34,28 @@ pub(crate) fn set_docks(windows: impl Iterator<Item = HWND>) {
         docks.clear();
         docks.extend(windows.filter(|h| !h.is_invalid()));
     });
+}
+
+// Do not drag a second copy of the Dock along with a captured client.
+// The live DWM image continues to supply the narrow edge under the Dock.
+pub(crate) fn above_docks(mut rect: windows::Win32::Foundation::RECT) -> windows::Win32::Foundation::RECT {
+    use windows::Win32::Foundation::RECT;
+    DOCKS.with(|cell| {
+        if let Ok(docks) = cell.try_borrow() {
+            for &dock in docks.iter() {
+                let mut b = RECT::default();
+                if !unsafe { IsWindowVisible(dock).as_bool() && GetWindowRect(dock, &mut b).is_ok() }
+                    || b.left>=rect.right || b.right<=rect.left || b.top>=rect.bottom || b.bottom<=rect.top
+                {continue;}
+                let candidates = [RECT{right:b.left,..rect}, RECT{left:b.right,..rect},
+                    RECT{bottom:b.top,..rect}, RECT{top:b.bottom,..rect}];
+                rect=candidates.into_iter().max_by_key(|r| {
+                    i64::from((r.right-r.left).max(0))*i64::from((r.bottom-r.top).max(0))
+                }).unwrap_or_default();
+            }
+        }
+    });
+    rect
 }
 
 fn anchor(overlay: HWND) -> Option<HWND> {

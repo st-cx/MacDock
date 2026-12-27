@@ -1,7 +1,8 @@
-//! Show Desktop: let Explorer own the actual minimize/restore set. Only
-//! compositor thumbnails move. Idle desktop state holds geometry, never pixels.
+//! Show Desktop: Explorer owns the actual minimize/restore set. The animated
+//! view is temporary. Only window identities and geometry survive at idle.
 use crate::{display, shell};
-use std::{cell::RefCell,time::Instant};
+use std::{cell::RefCell,time::{Instant,Duration}};
+use crate::stage::{Submission, Landing};
 use windows::core::w;
 use windows::Win32::{Foundation::{HWND,RECT,POINT},Graphics::Dwm::*,
     System::LibraryLoader::GetModuleHandleW,UI::WindowsAndMessaging::*};
@@ -21,23 +22,29 @@ impl Drop for Hold {
 }
 impl Hold {
     fn take(r:RECT)->Option<Self>{
+        use windows::Win32::Graphics::Gdi::*;
+        Self::paint(r,|target,w,h|unsafe{
+            let screen=GetDC(HWND::default());
+            if screen.is_invalid(){return false;}
+            let ok=BitBlt(target,0,0,w,h,screen,r.left,r.top,SRCCOPY|CAPTUREBLT).is_ok();
+            ReleaseDC(HWND::default(),screen);
+            ok
+        })
+    }
+    fn paint(r:RECT, draw:impl FnOnce(windows::Win32::Graphics::Gdi::HDC,i32,i32)->bool)->Option<Self>{
         use windows::Win32::{Graphics::Gdi::*,Foundation::COLORREF};
         let (w,h)=(width(r),height(r));
         if w<=0 || h<=0 || w as i64*h as i64>10_000_000 {return None;}
         unsafe{
             let layer=Self(CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT|WS_EX_TOPMOST|WS_EX_LAYERED,
-                w!("STATIC"),w!("Dock transition"),WS_POPUP,r.left,r.top,w,h,HWND::default(),HMENU::default(),
+                crate::overlay::surface_class()?,w!("Dock transition"),WS_POPUP,r.left,r.top,w,h,HWND::default(),HMENU::default(),
                 GetModuleHandleW(None).ok()?,None).ok()?);
             SetLayeredWindowAttributes(layer.0,COLORREF(0),0,LWA_ALPHA).ok()?;
-            let _=ShowWindow(layer.0,SW_SHOWNOACTIVATE);
+            crate::overlay::show_below_dock(layer.0);
             let _=UpdateWindow(layer.0);
-            let screen=GetDC(HWND::default());
-            if screen.is_invalid(){return None;}
             let target=GetDC(layer.0);
-            let ok=!target.is_invalid() && BitBlt(target,0,0,w,h,screen,r.left,r.top,SRCCOPY|CAPTUREBLT).is_ok()
-                && GdiFlush().as_bool();
+            let ok=!target.is_invalid() && draw(target,w,h) && GdiFlush().as_bool();
             if !target.is_invalid(){ReleaseDC(layer.0,target);}
-            ReleaseDC(HWND::default(),screen);
             if !ok{return None;}
             SetLayeredWindowAttributes(layer.0,COLORREF(0),255,LWA_ALPHA).ok()?;
             Some(layer)
@@ -47,15 +54,100 @@ impl Hold {
         unsafe{let _=SetLayeredWindowAttributes(self.0,windows::Win32::Foundation::COLORREF(0),alpha,LWA_ALPHA);}
     }
 }
-struct Plane { hwnd:HWND, images:Vec<Image>, hold:Option<Hold> }
+// During Win+D Chromium and other GPU clients can replace their visible
+// pixels with a blank surface even before Explorer has minimized them.
+// Only the current foreground owns a travelling patch. It is a redirected
+// window, not a second CPU bitmap, and never survives an idle desktop.
+struct Departing { layer:Hold, route:Route, visible:RECT }
+impl Departing {
+    fn take(r:Route)->Option<Self>{
+        unsafe {
+            // Do not let a moving cover escape onto a neighbouring display.
+            if GetSystemMetrics(SM_CMONITORS)!=1 || GetForegroundWindow()!=r.hwnd ||
+                shell::window_pid(r.hwnd)!=r.pid || IsIconic(r.hwnd).as_bool() ||
+                !(IsZoomed(r.hwnd).as_bool() || shell::composited_client(r.hwnd)) ||
+                crate::game::protected(r.bounds) || crate::game::on_game_display(r.hwnd) {return None;}
+            let mut b=r.bounds;
+            let _=DwmGetWindowAttribute(r.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut b as *mut _ as *mut _,std::mem::size_of::<RECT>() as u32);
+            b.left=b.left.max(r.screen.left);
+            b.top=b.top.max(r.screen.top);
+            b.right=b.right.min(r.screen.right);
+            b.bottom=b.bottom.min(r.screen.bottom);
+            b=crate::overlay::above_docks(b);
+            if width(b)<96 || height(b)<64 {return None;}
+            let layer=Hold::take(b)?;
+            if GetForegroundWindow()!=r.hwnd || shell::window_pid(r.hwnd)!=r.pid{return None;}
+            Some(Self{layer,route:r,visible:b})
+        }
+    }
+    fn paint(&self,pos:f32){
+        let (x,y)=translated(self.route,self.visible,pos);
+        unsafe {let _=SetWindowPos(self.layer.0, HWND::default(), x,y,0,0,
+            SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER);}
+    }
+}
+fn translated(r:Route,visible:RECT,pos:f32)->(i32,i32){
+    let next=place(r,pos);
+    (visible.left+next.left+r.screen.left-r.bounds.left,
+     visible.top+next.top+r.screen.top-r.bounds.top)
+}
+
+struct Plane { hwnd:HWND, images:Vec<Image>, hold:Option<Hold>, departing:Option<Departing> }
 impl Drop for Plane {
     fn drop(&mut self){ self.images.clear(); unsafe{let _=DestroyWindow(self.hwnd);} }
 }
 struct Flight {
     planes:Vec<Plane>, pos:f32, outward:bool, last:Instant, began:Instant,
-    handoff:Option<Instant>, outgoing_start:bool, landed:bool, again:bool,
-    input:Option<u32>,
+    phase: Phase, outgoing_start:bool, again:bool, input:Option<u32>,
 }
+enum Phase {
+    Waiting(HWND,u32),
+    Prime(Submission, HWND),
+    Moving,
+    Endpoint(Submission),
+    Shield(Submission),
+    Restoring(Recovery),
+}
+
+struct Recovery {
+    at:Instant,
+    landing:Option<(Landing,RECT)>,
+    fade:Option<Instant>,
+}
+impl Recovery {
+    fn new()->Self{
+        let at=Instant::now();
+        let target=RETURN.with(|routes|{
+            let all=routes.borrow();
+            let route=FRONT.get().and_then(|c|all.iter().find(|r|r.hwnd==c.hwnd && r.pid==c.pid))
+                .or_else(||all.first())?;
+            Some((Landing::desktop(route.hwnd,route.pid),route.screen))
+        });
+        Self{at,landing:target,fade:None}
+    }
+
+    // Explorer may report activation before the first usable presentation.
+    // Start the entire fade *after* readiness, including on a late tick.
+    fn alpha(&mut self,now:Instant,desktop:bool)->Option<u8>{
+        let elapsed=now.saturating_duration_since(self.at);
+        if self.fade.is_none(){
+            let clean=!desktop && self.landing.as_mut().is_none_or(|(gate,screen)|gate.desktop_ready(*screen));
+            if !begin_fade(elapsed,clean){return Some(255);}
+            self.fade=Some(now);
+            self.landing=None;
+        }
+        opacity(now.saturating_duration_since(self.fade?))
+    }
+}
+fn begin_fade(elapsed:Duration,clean:bool)->bool{
+    (clean && elapsed>=Duration::from_millis(130)) || elapsed>=Duration::from_millis(900)
+}
+fn opacity(since:Duration)->Option<u8>{
+    let t=since.as_secs_f32()/0.092;
+    (t<1.).then(||((1.-t*t*(3.-2.*t))*255.).round() as u8)
+}
+
 thread_local! {
     static FRONT:std::cell::Cell<Option<Client>>=const{std::cell::Cell::new(None)};
     static FLIGHT:RefCell<Option<Flight>>=const{RefCell::new(None)};
@@ -165,9 +257,9 @@ impl Plane {
         if w<=0 || h<=0 || w as i64*h as i64>10_000_000 {return None;}
         unsafe {
             let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT|WS_EX_TOPMOST,
-                w!("STATIC"),w!("Dock desktop slide"),WS_POPUP,x,y,w,h,HWND::default(),HMENU::default(),
+                crate::overlay::surface_class()?,w!("Dock desktop slide"),WS_POPUP,x,y,w,h,HWND::default(),HMENU::default(),
                 GetModuleHandleW(None).ok()?,None).ok()?;
-            let mut plane=Self{hwnd,images:Vec::new(),hold:None};
+            let mut plane=Self{hwnd,images:Vec::new(),hold:None,departing:None};
             for &route in all.iter().rev().filter(|r|r.screen==screen) {
                 if shell::window_pid(route.hwnd)!=route.pid {continue;}
                 if let Ok(id)=DwmRegisterThumbnail(hwnd,route.hwnd) {plane.images.push(Image{id,route});}
@@ -208,6 +300,11 @@ impl Plane {
         r.right=r.right.min(s.right);r.bottom=r.bottom.min(s.bottom);
         if let Some(layer)=Hold::take(r){
             self.hold=Some(layer);
+        }
+    }
+    fn retire_live(&mut self){
+        self.departing=None;
+        if self.hold.is_some(){
             self.images.clear();
             unsafe{let _=ShowWindow(self.hwnd,SW_HIDE);}
         }
@@ -223,6 +320,7 @@ impl Plane {
 
 
     fn paint(&self,pos:f32){
+        if let Some(patch)=&self.departing{patch.paint(pos);}
         for item in &self.images {
             let r=place(item.route,pos);
             let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:13,rcDestination:r,opacity:255,
@@ -267,16 +365,26 @@ pub fn toggle(){
     LAST_SWITCH.set(Some(Instant::now()));
     let mut old=FLIGHT.take();
     if let Some(f)=old.as_mut(){
-        if f.handoff.is_none(){
-            f.outward=!f.outward;
-            f.landed=false;
-            f.last=Instant::now();
-            FLIGHT.set(old);
-            return;
+        match &f.phase {
+            // No system operation has been sent. A second press cancels it.
+            Phase::Waiting(..) | Phase::Prime(..)=>{forget_trip();return;}
+            Phase::Moving | Phase::Endpoint(_)=>{
+                f.outward=!f.outward;
+                f.phase=Phase::Moving;
+                f.last=Instant::now();
+            }
+            // Do not submit multiple Win+D commands while restoring.
+            Phase::Shield(_) | Phase::Restoring(_)=>f.again=!f.again,
         }
-        // Coalesce clicks arriving while Explorer is still restoring clients.
-        f.again=!f.again;
         FLIGHT.set(old);
+        return;
+    }
+    if let Some((h,pid))=crate::stage::desktop_target(){
+        let now=Instant::now();
+        FLIGHT.set(Some(Flight{
+            planes:Vec::new(),pos:0.,outward:true,last:now,began:now,phase:Phase::Waiting(h,pid),
+            outgoing_start:true,again:false,input:None,
+        }));
         return;
     }
     let foreground=unsafe{GetForegroundWindow()};
@@ -307,61 +415,114 @@ pub fn toggle(){
     let pos=if returning {1.}else{0.};
     for p in &planes {
         p.paint(pos);
-        unsafe{let _=ShowWindow(p.hwnd,SW_SHOWNOACTIVATE);}
+        crate::overlay::show_below_dock(p.hwnd);
+    }
+    if !returning {
+        for plane in &mut planes {
+            if let Some(r)=plane.images.iter().find(|i|i.route.hwnd==foreground).map(|i|i.route){
+                plane.departing=Departing::take(r);
+            }
+        }
     }
     RETURN.set(all);
-    if !returning || direct {crate::system_desktop();}
-    if direct && !returning {return;}
+    let phase=if direct || (!returning && !participant(foreground)) {
+        if !crate::system_desktop(){forget_trip();return;}
+        if !returning{return;}
+        Phase::Restoring(Recovery::new())
+    }else if returning {Phase::Moving}else{Phase::Prime(Submission::mark(),foreground)};
     let now=Instant::now();
-    FLIGHT.set(Some(Flight{planes,pos,outward:!returning,last:now,began:now,handoff:direct.then_some(now),
-        outgoing_start:!returning,landed:false,again:false,input:input_stamp()}));
+    FLIGHT.set(Some(Flight{planes,pos,outward:!returning,last:now,began:now,phase,
+        outgoing_start:!returning,again:false,input:input_stamp()}));
 }
+fn forget_trip(){
+    RETURN.take();
+    FRONT.take();
+}
+
 pub fn frame(interrupted:bool){
     let Some(mut f)=FLIGHT.take() else{return};
+    if interrupted {forget_trip();return;}
     let now=Instant::now();
-    let desktop=crate::is_desktop(unsafe{GetForegroundWindow()});
-    if let Some(at)=f.handoff {
-        let elapsed=now.duration_since(at).as_millis();
-        if interrupted || f.again || f.input!=input_stamp(){FRONT.take();}
-        if elapsed>=120 && !desktop && elapsed<350 && FRONT.get().is_some_and(|c|!unsafe{IsIconic(c.hwnd)}.as_bool()){
-            restore_selection(f.input);
-        }
-        if elapsed<210 {
-            if elapsed>=130 {
-                let a=((210-elapsed)*255/80) as u8;
-                for p in &f.planes {p.fade(a);}
+    let foreground=unsafe{GetForegroundWindow()};
+    let desktop=crate::is_desktop(foreground);
+    match &mut f.phase {
+        Phase::Waiting(h,pid)=>{
+            if now.saturating_duration_since(f.began)>Duration::from_millis(950)
+                || *pid==0 || shell::window_pid(*h)!=*pid {forget_trip();return;}
+            if crate::stage::desktop_target().is_none(){
+                if *h==foreground {toggle();}else{forget_trip();}
+                return;
             }
-            FLIGHT.set(Some(f));
-        }else{
-            FRONT.take();
-            RETURN.take();
-            if f.again && !desktop && !interrupted {drop(f);toggle();}
         }
-        return;
-    }
-    if interrupted || (!desktop && now.duration_since(f.began).as_millis()>300) {
-        RETURN.take();
-        FRONT.take();
-        return;
-    }
-    let dt=now.duration_since(f.last).as_secs_f32().min(0.045);
-    f.last=now;
-    f.pos=(f.pos+if f.outward {dt/0.365}else{-dt/0.345}).clamp(0.,1.);
-    for p in &f.planes {p.paint(f.pos);}
-    if f.outward && f.pos>=1. {return;}
-    if !f.outward && f.pos<=0. && desktop {
-        // Let DWM paint the endpoint. Explorer also coalesces back-to-back Win+D
-        // commands while it is still minimizing the previous set.
-        if !f.landed || (f.outgoing_start && now.duration_since(f.began).as_millis()<470) {
-            f.landed=true;
-            FLIGHT.set(Some(f));
-            return;
+        Phase::Prime(submission,original)=>{
+            if foreground!=*original || !participant(*original) {forget_trip();return;}
+            if submission.presented(){
+                if !crate::system_desktop(){forget_trip();return;}
+                f.last=Instant::now();
+                f.began=f.last;
+                f.phase=Phase::Moving;
+            }
         }
-
-        for plane in &mut f.planes {plane.bridge();}
-        crate::system_desktop();
-        f.input=input_stamp();
-        f.handoff=Some(Instant::now());
+        Phase::Moving=>{
+            // Wait for Explorer to cover the real windows before exposing
+            // the first strip behind the moving previews. Abort if a new
+            // application was opened instead.
+            if !desktop {
+                if !f.outgoing_start || now.saturating_duration_since(f.began)>Duration::from_millis(650)
+                    || (!foreground.is_invalid() && !participant(foreground) && now.saturating_duration_since(f.began)>Duration::from_millis(110)) {
+                    forget_trip();
+                    return;
+                }
+                f.last=now;
+            }else{
+                let dt=now.saturating_duration_since(f.last).as_secs_f32().min(0.045);
+                f.last=now;
+                f.pos=(f.pos+if f.outward {dt/0.365}else{-dt/0.345}).clamp(0.,1.);
+                for p in &f.planes {p.paint(f.pos);}
+                if f.outward && f.pos>=1. {return;}
+                if !f.outward && f.pos<=0. {
+                    f.phase=Phase::Endpoint(Submission::mark());
+                }
+            }
+        }
+        Phase::Endpoint(submission)=>{
+            if !desktop {forget_trip();return;}
+            if submission.presented() && (!f.outgoing_start ||
+                now.saturating_duration_since(f.began)>=Duration::from_millis(470)){
+                for plane in &mut f.planes {plane.bridge();}
+                f.phase=Phase::Shield(Submission::mark());
+            }
+        }
+        Phase::Shield(submission)=>{
+            if !desktop {forget_trip();return;}
+            if submission.presented(){
+                for p in &mut f.planes {p.retire_live();}
+                if !crate::system_desktop(){forget_trip();return;}
+                f.input=input_stamp();
+                f.phase=Phase::Restoring(Recovery::new());
+            }
+        }
+        Phase::Restoring(gate)=>{
+            if f.again || f.input!=input_stamp(){FRONT.take();}
+            if !desktop && !foreground.is_invalid() && !participant(foreground) && now.saturating_duration_since(gate.at)>Duration::from_millis(110){
+                forget_trip();
+                return;
+            }
+            let elapsed=now.saturating_duration_since(gate.at).as_millis();
+            if (120..350).contains(&elapsed) && !desktop &&
+                FRONT.get().is_some_and(|c|!unsafe{IsIconic(c.hwnd)}.as_bool()){
+                restore_selection(f.input);
+            }
+            match gate.alpha(now,desktop) {
+                Some(255)=>{}
+                Some(a)=>for p in &f.planes {p.fade(a);},
+                None=>{
+                    forget_trip();
+                    if f.again && !desktop {drop(f);toggle();}
+                    return;
+                }
+            }
+        }
     }
     FLIGHT.set(Some(f));
 }
@@ -426,5 +587,102 @@ fn slides_are_reversible_and_clear_each_monitor(){
                 assert_eq!(width(place(route,t)),width(r));
             }
         }
+    }
+}
+
+#[test]
+fn desktop_fade_has_a_clean_interval_and_a_deadline(){
+    let ms=Duration::from_millis;
+    for t in [0,22,129] {assert!(!begin_fade(ms(t),true));}
+    for t in [130,210,350,540,899] {
+        assert!(!begin_fade(ms(t),false));
+        assert!(begin_fade(ms(t),true));
+    }
+    assert!(begin_fade(ms(900),false));
+    let now=Instant::now();
+    let mut gate=Recovery{at:now,landing:None,fade:None};
+    for t in [45,125,220,650] {assert_eq!(gate.alpha(now+ms(t),true),Some(255));}
+    assert_eq!(gate.alpha(now+ms(670),false),Some(255));
+    let fades:Vec<_>=(0..92).map(|x|gate.alpha(now+ms(670+x),false).unwrap()).collect();
+    assert!(fades.windows(2).all(|p|p[0]>=p[1]));
+    assert_eq!(gate.alpha(now+ms(762),false),None);
+}
+
+#[test]
+fn rapid_desktop_clicks_cancel_or_reverse_without_double_dispatch(){
+    let now=Instant::now();
+    let make=|phase|Flight{
+        planes:vec![],pos:0.42,outward:true,last:now,began:now,phase,
+        outgoing_start:true,again:false,input:None,
+    };
+    FLIGHT.set(Some(make(Phase::Prime(Submission::mark(),HWND::default()))));
+    toggle();
+    assert!(!active());
+    for phase in [Phase::Moving,Phase::Endpoint(Submission::mark())] {
+        FLIGHT.set(Some(make(phase)));
+        toggle();
+        let f=FLIGHT.take().unwrap();
+        assert!(!f.outward && matches!(f.phase,Phase::Moving) && f.pos==0.42);
+    }
+    for phase in [Phase::Shield(Submission::mark()),Phase::Restoring(Recovery::new())] {
+        FLIGHT.set(Some(make(phase)));
+        toggle();
+        assert!(FLIGHT.with_borrow(|f|f.as_ref().unwrap().again));
+        toggle();
+        assert!(!FLIGHT.take().unwrap().again);
+    }
+    LAST_SWITCH.set(None);
+}
+
+#[test]
+fn desktop_frozen_patch_and_thumbnail_have_identical_translation(){
+    for origin in [-2560,0,2560] {
+        let screen=RECT{left:origin,top:0,right:origin+2560,bottom:1440};
+        let bounds=RECT{left:origin-10,top:26,right:origin+2570,bottom:1450};
+        let visible=RECT{left:origin,top:36,right:origin+2560,bottom:1240};
+        for i in 0..4 {
+            let (dx,dy)=vector(bounds,screen,i);
+            let route=Route{hwnd:HWND::default(),pid:0,screen,bounds,dx,dy};
+            for n in 0..=100 {
+                let t=n as f32/100.;
+                let b=place(route,t);
+                assert_eq!(translated(route,visible,t),(b.left+origin+10,b.top+10));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore="synthetic solid patch, private desktop, no screen capture or Win+D"]
+fn desktop_cover_survives_native_repaints_and_releases(){
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::Foundation::{COLORREF,WPARAM,LPARAM};
+    let _desk=crate::desktop_tests::Desktop::isolated();
+    unsafe {
+        let r=RECT{left:20,top:30,right:466,bottom:299};
+        let color=COLORREF(0x00994c17);
+        for _ in 0..12 {
+            let layer=Hold::paint(r,|dst,w,h|{
+                let brush=CreateSolidBrush(color);
+                let ok=FillRect(dst,&RECT{left:0,top:0,right:w,bottom:h},brush)!=0;
+                let _=DeleteObject(brush);
+                ok
+            }).unwrap();
+            let raw=layer.0;
+            for alpha in [255,236,182,40] {
+                layer.fade(alpha);
+                let dc=GetDC(raw);
+                assert!(!dc.is_invalid());
+                SendMessageW(raw,WM_ERASEBKGND,WPARAM(dc.0 as usize),LPARAM(0));
+                let _=InvalidateRect(raw,None,true);
+                let _=UpdateWindow(raw);
+                let value=GetPixel(dc,41,87);
+                ReleaseDC(raw,dc);
+                assert_eq!(value,color);
+            }
+            drop(layer);
+            assert!(!IsWindow(raw).as_bool());
+        }
+        assert!(Hold::paint(r,|_,_,_|false).is_none());
     }
 }

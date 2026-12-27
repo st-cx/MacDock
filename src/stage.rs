@@ -8,6 +8,8 @@ mod dock_switch;
 pub(crate) use dock_switch::{activate_direct, cancel_switch_for, dirty_client, reselecting, switching};
 mod handoff;
 use handoff::{Handoff,Still};
+pub(crate) use handoff::Submission;
+pub(crate) use dock_switch::Landing;
 #[cfg(test)] mod stress;
 pub(crate) use guard::recover_interrupted;
 use windows::core::w;
@@ -1619,6 +1621,16 @@ impl Rail {
         }
     }
 }
+/// Wait only for an actual foreground transfer, never for a card hover.
+pub(crate) fn desktop_target() -> Option<(HWND,u32)> {
+    RAILS.with(|v|v.try_borrow().ok()?.iter().filter(|r|!r.blocked)
+        .find_map(|r|r.pending().or_else(||{
+            r.flight.as_ref()?.restoring.as_ref()?;
+            Some(r.groups.first()?.first()?.id)
+        }))
+        .map(|id|(id.0,id.1)))
+}
+
 pub(crate) fn animating() -> bool {
     RAILS.with(|rails| rails.try_borrow().is_ok_and(|list|
         list.iter().any(|r| !r.blocked && (r.flight.is_some() || (r.open && r.reveal_pending) || r.direct.as_ref().is_some_and(|d|d.fading())))
@@ -1652,6 +1664,7 @@ pub fn event(h:HWND,msg:u32,wp:usize,p:Option<POINT>,genie:Option<&mut crate::ge
         std::mem::take(&mut r.claimed)
     });
     if accepted {
+        crate::desktop_slide::cancel();
         crate::genie::supersede_restore();
         if let Some(g)=genie {g.yield_to_stage();}
     }

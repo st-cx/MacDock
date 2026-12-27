@@ -160,14 +160,18 @@ thread_local! {
     static SHOW_DESKTOP: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
-fn toggle_desktop() {desktop_slide::toggle();}
-
-fn system_desktop() {
+fn system_desktop() -> bool {
+    // An animated handoff may reach this point a few frames after the click.
+    // In particular, never synthesize Win+Ctrl+D when Ctrl has since gone down.
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
     unsafe {
+        if [VK_SHIFT,VK_MENU,VK_CONTROL,VK_LWIN,VK_RWIN].iter()
+            .any(|k|GetAsyncKeyState(k.0 as i32)<0) {return false;}
         let restore=is_desktop(GetForegroundWindow()) && (desktop_raised() || SHOW_DESKTOP.get().is_some());
         SHOW_DESKTOP.set((!restore).then(std::time::Instant::now));
     }
     menubar::key(&[0x5b,b'D']);
+    true
 }
 
 #[test]
@@ -296,13 +300,31 @@ impl App {
     }
 
     fn switch_to(&mut self, target: HWND) {
+        desktop_slide::cancel();
         if let Some(g) = self.genie.as_mut() { g.yield_to_switch(target); }
         else { genie::supersede_restore(); }
     }
 
     /// Returns false to quit.
     fn act(&mut self, a: Act, source: HWND) -> bool {
+        if matches!(a,Act::DockClick{..}|Act::Minimize{..}|Act::Restore{..}|Act::RecallWeChat(_)) {
+            desktop_slide::cancel();
+        }
         match a {
+            Act::ShowDesktop => {
+                // The desktop must not inherit a pending restore, its cover,
+                // or a minimize that could be dispatched after the first frame.
+                if !desktop_slide::active() {
+                    genie::supersede_restore();
+                    if let Some(g)=self.genie.as_mut(){g.yield_to_stage();}
+                }
+                if self.fullscreen {
+                    desktop_slide::cancel();
+                    system_desktop();
+                }else{
+                    desktop_slide::toggle();
+                }
+            }
             Act::DockClick { front, wins, active } => {
                 // Respect a reversal before selection. Do not reverse a
                 // different window just because it belongs to the same app.
@@ -1115,6 +1137,11 @@ impl App {
             }
             Ev::StageTap(x,y,down)=>stage::tap(POINT{x,y},down),
             Ev::Genie(ge) => {
+                if genie::maintenance(&ge) && (self.defer_scans() || switcher::active() ||
+                    overview::awake() || overview::opening() || flyout::fading()) {
+                    // Both maintenance timers are periodic. Leave them armed.
+                    return true;
+                }
                 if let Some(g) = self.genie.as_mut() {
                     g.handle(ge);
                 }

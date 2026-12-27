@@ -7,7 +7,7 @@ pub(super) enum Button { Previous, PlayPause, Next, Desktop, Overview, Heart, Sn
 use Button::*;
 
 impl Button {
-    pub(super) fn run(self,media:Option<&crate::widget_data::Media>) {
+    pub(super) fn run(self,media:Option<&crate::widget_data::Media>)->Option<super::Act> {
         match self {
             Previous => crate::widget_data::music_cmd(0,media),
             PlayPause => crate::widget_data::music_cmd(1,media),
@@ -18,10 +18,10 @@ impl Button {
                 // Never turn Win+D into Win+Ctrl+D (new virtual desktop).
                 if [VK_SHIFT,VK_MENU,VK_CONTROL,VK_LWIN,VK_RWIN].iter()
                     .all(|k| unsafe {GetAsyncKeyState(k.0 as i32)>=0}) {
-                    crate::toggle_desktop();
+                    return Some(super::Act::ShowDesktop);
                 }
             }
-            Overview => crate::overview::open(),
+            Overview => {crate::desktop_slide::cancel();crate::overview::open();}
             Snip => crate::shell::launch("ms-screenclip:"),
             Lock => {
                 // Keep the modal prompt out of the dock's input handler.
@@ -35,6 +35,7 @@ impl Button {
                 });
             }
         }
+        None
     }
 }
 

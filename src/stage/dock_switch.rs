@@ -99,7 +99,7 @@ impl PaintGate {
 /// thumbnail tracks blank frames too. Keep the last opaque image until the
 /// actual client (including large children) has caught up. Rendering can be
 /// interrupted at any instant without posting another activation.
-pub(super) struct Landing {
+pub(crate) struct Landing {
     target: Id,
     start: Instant,
     probe: Option<Instant>,
@@ -118,10 +118,22 @@ impl Landing {
         }
     }
 
+    pub(crate) fn desktop(hwnd: HWND, pid: u32) -> Self {
+        Self::new(Id(hwnd,pid), false)
+    }
+
+    pub(crate) fn desktop_ready(&mut self, screen: RECT) -> bool {
+        self.complete_before(screen, LIMIT_TIME)
+    }
+
     pub(super) fn complete(&mut self, screen: RECT) -> bool {
+        self.complete_before(screen, Duration::from_millis(320))
+    }
+
+    fn complete_before(&mut self, screen: RECT, limit: Duration) -> bool {
         let now = frame_time();
         // Bounded even if a client closes, stops responding or draws forever.
-        if now.saturating_duration_since(self.start) >= Duration::from_millis(320) {
+        if now.saturating_duration_since(self.start) >= limit {
             return true;
         }
         if self.probe.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(6)) {

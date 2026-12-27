@@ -52,6 +52,38 @@ const WM_CAPTURED: u32 = WM_APP + 5;
 pub(crate) const WM_HOOK_DOWN: u32 = WM_APP + 6;
 const WM_DESKTOP_MENU:u32=WM_APP+8;
 pub(crate) const WM_STAGE_UP:u32=WM_APP+11;
+pub(crate) fn maintenance(event:&GenieEv)->bool {
+    matches!(event,GenieEv::Timer(TIMER_COOL | TIMER_CAPTURE))
+}
+
+// Only queried by the existing six-second maintenance timer. Under
+// pressure, cool durable frames sooner, without reducing live quality or
+// forcing Windows to page running code out of the working set.
+fn tight_memory(load:u32, available:u64, commit:u64)->bool{
+    load>=90 || available<(2u64<<30) || commit<(2u64<<30)
+}
+fn under_memory_pressure()->bool{
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut s=MEMORYSTATUSEX{dwLength:std::mem::size_of::<MEMORYSTATUSEX>() as u32,..Default::default()};
+    unsafe{GlobalMemoryStatusEx(&mut s)}.is_ok() && tight_memory(s.dwMemoryLoad,s.ullAvailPhys,s.ullAvailPageFile)
+}
+
+#[test]
+fn pressure_only_affects_cold_maintenance(){
+    let gb=1u64<<30;
+    assert!(!tight_memory(78,4*gb,9*gb));
+    assert!(tight_memory(91,4*gb,9*gb));
+    assert!(tight_memory(79,gb,9*gb));
+    assert!(tight_memory(54,8*gb,gb));
+    for id in [TIMER_COOL,TIMER_CAPTURE] {
+        assert!(maintenance(&GenieEv::Timer(id)));
+    }
+    for id in [TIMER_PRESS,TIMER_WARM,TIMER_PENDING] {
+        assert!(!maintenance(&GenieEv::Timer(id)));
+    }
+    assert!(!maintenance(&GenieEv::Captured(1)) && !maintenance(&GenieEv::Display));
+}
+
 pub enum GenieEv {
     Timer(usize),
     Captured(usize),
@@ -2603,12 +2635,15 @@ impl Genie {
                         self.gpu_area = None;
                         crate::gfx::release_idle_device();
                     }
+                    let pressure=under_memory_pressure();
                     // Keep the current foreground and recent full-resolution frames. Cold
                     // minimized frames retain a smaller in-memory copy even on disk failure.
                     self.snaps.retain(|&k,s| {
                         let win=hwnd_of(k);
-                        unsafe { IsWindow(win).as_bool() && ((!idle && win==h) || IsIconic(win).as_bool() ||
-                            s.at.elapsed()<Duration::from_secs(if idle { 3 } else { 6 })) }
+                        let ttl=if pressure { 2 } else if idle { 3 } else { 6 };
+                        s.pid!=0 && shell::window_pid(win)==s.pid &&
+                            ((!idle && win==h) || unsafe {IsIconic(win).as_bool()} ||
+                            s.at.elapsed()<Duration::from_secs(ttl))
                     });
                     // Revisit completed asynchronous writes even if no further
                     // windows have been minimized since the previous animation.
@@ -2616,7 +2651,7 @@ impl Genie {
                     // Only reduce a frame whose exact full-size PNG was published.
                     // Retain a fallback for external deletion or read failure.
                     for (&key,snap) in self.snaps.iter_mut() {
-                        if hwnd_of(key)==h || snap.cold || snap.at.elapsed().as_secs() < (if idle { 4 } else { 8 }) ||
+                        if hwnd_of(key)==h || snap.cold || snap.at.elapsed().as_secs() < (if pressure || idle { 4 } else { 8 }) ||
                             snap.img.data().len()<640*1024 || Arc::strong_count(&snap.img)!=1 {continue;}
                         let Ok(mut writes)=WRITES.try_lock() else {break};
                         if !writes.durable(key,&snap.img){continue;}

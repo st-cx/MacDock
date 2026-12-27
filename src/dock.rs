@@ -221,6 +221,7 @@ pub enum DockEv {
 /// What the dock wants done by the app around it.
 pub enum Act {
     Quit,
+    ShowDesktop,
     Resize(f64,bool),
     Fullscreen,
     DockClick { front: HWND, wins: Vec<HWND>, active: bool },
@@ -3057,7 +3058,9 @@ impl Dock {
         if let Some(button) = self.control_press.take() {
             if self.control_at(p)==Some(button) && (p.0-self.press_pt.0).hypot(p.1-self.press_pt.1)<8. {
                 self.panels.skip(button);
-                button.run(self.panels.media.as_ref());
+                let action=button.run(self.panels.media.as_ref());
+                self.wake();
+                return action;
             }
             self.wake();
             return None;

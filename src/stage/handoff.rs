@@ -198,11 +198,17 @@ fn abandoned_or_slow_captures_cannot_block_or_reach_a_new_flight() {
 // Retain only the composited destination pixels during this handoff.
 pub(super) struct Still(pub(super) HWND, std::cell::Cell<Option<u8>>, Submission);
 
-struct Submission {
+pub(crate) struct Submission {
     at: Instant,
     displayed: Option<u64>,
 }
 impl Submission {
+    pub(crate) fn mark() -> Self {
+        Self { at: frame_time(), displayed: dock_switch::composition() }
+    }
+    pub(crate) fn presented(&self) -> bool {
+        self.ready(frame_time(), dock_switch::composition())
+    }
     fn ready(&self, now: Instant, displayed: Option<u64>) -> bool {
         let elapsed = now.saturating_duration_since(self.at);
         // The clock is global. Two advances avoid counting a presentation
@@ -265,22 +271,8 @@ impl Still {
         // Use a redirected, uniform-alpha window throughout. Its class has
         // no background brush or STATIC control to erase the stored image.
         // UpdateLayeredWindow with a null source cannot change ULW_ALPHA.
-        let class = w!("MacDockStageStill");
+        let class = crate::overlay::surface_class()?;
         let instance = GetModuleHandleW(None).ok()?;
-        static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        unsafe extern "system" fn still_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-            DefWindowProcW(h, m, w, l)
-        }
-        if !*READY.get_or_init(|| {
-            RegisterClassW(&WNDCLASSW {
-                hInstance: instance.into(),
-                lpszClassName: class,
-                lpfnWndProc: Some(still_proc),
-                ..Default::default()
-            }) != 0
-        }) {
-            return None;
-        }
         let mut layer = Self(
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -336,7 +328,7 @@ impl Still {
         if rows != h || !GdiFlush().as_bool() || !layer.fade(255) {
             return None;
         }
-        layer.2 = Submission { at: frame_time(), displayed: dock_switch::composition() };
+        layer.2 = Submission::mark();
         Some(layer)
     }
 }
