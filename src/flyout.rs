@@ -197,6 +197,7 @@ pub enum FlyEv {
     Down(i32, i32),
     Up(i32, i32),
     CancelPress,
+    RightDown(i32, i32),
     RightUp(i32, i32),
     Wheel(i32),
     /// horizontal wheel: a sideways two-finger swipe on a touchpad (positive = towards the right)
@@ -221,8 +222,13 @@ pub enum ItemPointer {
 
 /// What a panel asks for after an input.
 pub enum Cmd {
+    ActivateWindow(isize,u32),
+    RenameFolder(String,String),
+    PinAt(String,i32,i32),
+    PreviewPin(i32,i32),
     TrayMenu(u32),
     TrayOrder(Vec<crate::tray::order::Token>),
+    TrayPins(Vec<crate::tray::order::Token>),
     NativeTray,
     None,
     Close,
@@ -849,6 +855,9 @@ pub trait Content {
     fn click(&mut self, _id: u32, _fx: f32) -> Cmd {
         Cmd::None
     }
+    fn right_press(&mut self, _id: Option<u32>) {}
+    /// Only the explicit tray search field needs text focus.
+    fn tray_search(&self) -> bool { false }
     fn right_click(&mut self, _id: u32) -> Cmd {
         Cmd::None
     }
@@ -859,6 +868,8 @@ pub trait Content {
     fn drag(&mut self, _id: u32, _fx: f32) {}
     fn release(&mut self, _id: u32, _fx: f32) {}
     fn drop_on(&mut self, _from:u32, _to:u32) {}
+    fn rename_folder(&mut self,_link:&str){}
+    fn pin_drag(&self,_id:u32)->Option<&str>{None}
     /// Mouse over a spot changed (the tray forwards it to the app).
     fn hover(&mut self, _id: Option<u32>) {}
     fn wheel(&mut self, _delta: i32) {}
@@ -933,6 +944,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
+        WM_MOUSEACTIVATE if GetWindowLongW(h,GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as i32 != 0 =>
+            return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => push(Ev::Fly(h.0 as isize, FlyEv::Move(x, y))),
         WM_MOUSELEAVE => push(Ev::Fly(h.0 as isize, FlyEv::Leave)),
         WM_LBUTTONDOWN => {
@@ -949,6 +962,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             push(Ev::Fly(h.0 as isize, FlyEv::CancelPress));
             return DefWindowProcW(h,msg,wp,lp);
         }
+        WM_RBUTTONDOWN => push(Ev::Fly(h.0 as isize, FlyEv::RightDown(x,y))),
         WM_RBUTTONUP => push(Ev::Fly(h.0 as isize, FlyEv::RightUp(x, y))),
         WM_MOUSEWHEEL => push(Ev::Fly(h.0 as isize, FlyEv::Wheel(((wp.0 >> 16) & 0xFFFF) as i16 as i32))),
         WM_MOUSEHWHEEL => {
@@ -1004,7 +1018,7 @@ fn feather_window_shadow(pm: &mut Pixmap, scale: f32) {
     }
 }
 
-fn create_window(window: bool) -> HWND {
+fn create_window(window: bool,passive:bool) -> HWND {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap();
         let wc = WNDCLASSW {
@@ -1022,6 +1036,7 @@ fn create_window(window: bool) -> HWND {
         } else {
             (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("MacDock Flyout"))
         };
+        let ex=if passive{ex|WS_EX_NOACTIVATE}else{ex};
         CreateWindowExW(ex, w!("MacDockFlyout"), title, WS_POPUP | WS_MINIMIZEBOX, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None)
         .unwrap()
     }
@@ -1114,6 +1129,7 @@ pub struct Flyout {
     tracking: bool,
     pub stay_open: bool,
     tray_menu: Option<crate::fly_tray::MenuWatch>,
+    passive: Option<crate::fly_tray::Passive>,
     /// a window panel: stays open, can be dragged, minimized and zoomed to fill the screen
     window: bool,
     /// where the user dragged the window to (screen px of its top-left), if anywhere
@@ -1177,17 +1193,20 @@ impl Flyout {
         let dpi=notice.map_or_else(||content.centered_work_area().map_or(dpi,|(_,scale)|scale),|v|v.1);
         let top_px=notice_area.map_or(top_px,|r|r.top+(10.*dpi) as i32);
         let window = kind.is_window();
+        // Destroying the retiring panel may release foreground to its owner.
+        // A passive successor must never watch the old panel's dead HWND.
+        let resume_ms=finish_exit(Some(kind));
         let prior=unsafe { GetForegroundWindow() };
         let origin=(!kind.centred() && !prior.0.is_null()).then(||(prior,crate::shell::window_pid(prior)));
-        let resume_ms=finish_exit(Some(kind));
-        let hwnd = create_window(window);
+        let passive=(kind==crate::menubar::Extra::Tray).then(||crate::fly_tray::Passive::new(prior));
+        let hwnd = create_window(window,passive.is_some());
         if matches!(kind, crate::menubar::Extra::Launchpad | crate::menubar::Extra::Spotlight) {
             crate::ime::inline::enable(hwnd);
         }
         let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
             hwnd, kind, content, notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
-            press: None, spots: Vec::new(), surface: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, window, moved: None,
+            press: None, spots: Vec::new(), surface: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, passive, window, moved: None,
             full: false, view: (dpi as f32, 0.0, 0.0), stage: false, resume_ms, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
             scroll: 0.0, overflow: 0.0,
         };
@@ -1196,9 +1215,14 @@ impl Flyout {
         f.born = std::time::Instant::now()-std::time::Duration::from_secs_f32(resume_ms/1000.);
         f.render();
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = SetFocus(hwnd);
+            if f.passive.is_some(){
+                let _=ShowWindow(hwnd,SW_SHOWNOACTIVATE);
+                SetTimer(hwnd,TIMER_TRAY_MENU,25,None);
+            }else{
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+            }
             if !f.kind.centred() { crate::backdrop::PanelFeed::arm(hwnd); }
             let p = f.content.period_ms();
             if p > 0 {
@@ -1206,6 +1230,37 @@ impl Flyout {
             }
         }
         f
+    }
+
+    fn sync_tray_focus(&mut self) {
+        if self.kind!=crate::menubar::Extra::Tray{return;}
+        let search=self.content.tray_search();
+        if self.passive.is_some()!=search{return;}
+        self.scroll=0.;
+        self.hot=None;
+        self.mouse=None;
+        self.tray_menu=None;
+        unsafe{
+            let style=GetWindowLongW(self.hwnd,GWL_EXSTYLE);
+            if search{
+                let previous=GetForegroundWindow();
+                if !previous.0.is_null() && previous!=self.hwnd {
+                    self.origin=Some((previous,crate::shell::window_pid(previous)));
+                }
+                self.passive=None;
+                let _=KillTimer(self.hwnd,TIMER_TRAY_MENU);
+                SetWindowLongW(self.hwnd,GWL_EXSTYLE,style & !(WS_EX_NOACTIVATE.0 as i32));
+                crate::ime::inline::enable(self.hwnd);
+                let _=SetForegroundWindow(self.hwnd);
+                let _=SetFocus(self.hwnd);
+            }else{
+                crate::ime::inline::disable(self.hwnd);
+                SetWindowLongW(self.hwnd,GWL_EXSTYLE,style|WS_EX_NOACTIVATE.0 as i32);
+                self.restore_focus();
+                self.passive=Some(crate::fly_tray::Passive::new(GetForegroundWindow()));
+                SetTimer(self.hwnd,TIMER_TRAY_MENU,25,None);
+            }
+        }
     }
 
     pub fn close(&mut self) {
@@ -1310,6 +1365,9 @@ impl Flyout {
                 self.mouse = Some(p);
                 if let Some(id) = self.press {
                     self.content.item_pointer(ItemPointer::Move(p));
+                    if self.content.pin_drag(id).is_some() && self.spot_at(p).is_none(){
+                        return Some(Cmd::PreviewPin(self.pos.0+x,self.pos.1+y));
+                    }
                     if let Some(s) = self.spots.iter().find(|s| s.id == id).copied() {
                         self.content.drag(id, Self::frac(&s, p));
                     }
@@ -1355,7 +1413,9 @@ impl Flyout {
                 }
                 if let Some(id) = self.press.take() {
                     let over = self.spot_at(p).map(|s| s.id);
-                    if let Some(action) = self.content.item_pointer(ItemPointer::Up(p, over)) {
+                    if let Some(spec)=self.content.pin_drag(id).filter(|_|over.is_none()){
+                        cmd=Cmd::PinAt(spec.to_owned(),self.pos.0+x,self.pos.1+y);
+                    }else if let Some(action) = self.content.item_pointer(ItemPointer::Up(p, over)) {
                         self.hot = None;
                         cmd = action;
                     } else {
@@ -1377,6 +1437,11 @@ impl Flyout {
             }
             FlyEv::CancelPress => {
                 if !self.cancel_item() { return None; }
+            }
+            FlyEv::RightDown(x,y)=>{
+                let id=self.spot_at(self.to_content(x,y)).map(|s|s.id);
+                self.content.right_press(id);
+                return None;
             }
             FlyEv::RightUp(..) | FlyEv::Key(0x1B) if self.cancel_item() => {}
             FlyEv::RightUp(x, y) => {
@@ -1416,6 +1481,7 @@ impl Flyout {
             FlyEv::MenuOutside => return Some(Cmd::Close),
             FlyEv::Deactivated => {
                 self.cancel_item();
+                if self.passive.is_some(){return None;}
                 // A native file picker runs a nested message loop. Its stale
                 // deactivation arrives here after focus has already returned.
                 let fg = unsafe { GetForegroundWindow() };
@@ -1430,8 +1496,14 @@ impl Flyout {
             }
             FlyEv::TrayCheck => {
                 // No redraw or focus stealing while another process runs its menu loop.
-                return self.tray_menu.as_mut()
-                    .and_then(|m| m.dismiss(self.hwnd).then_some(Cmd::Close));
+                if let Some(menu)=self.tray_menu.as_mut(){
+                    return menu.dismiss(self.hwnd).then_some(Cmd::Close);
+                }
+                let watch=self.passive.as_mut()?;
+                if watch.dismiss(self.hwnd){return Some(Cmd::Close);}
+                // Background SetCapture can lose button-up outside the
+                // non-activating window. Never keep a stale drag armed.
+                if self.press.is_none() || self.tracking || watch.left || !self.cancel_item(){return None;}
             }
             FlyEv::Glass => {
                 let sf = self.surface.as_ref()?;
@@ -1444,8 +1516,8 @@ impl Flyout {
             FlyEv::Data => self.content.data(),
         }
         match cmd {
-            Cmd::None => {}
-            cmd @ Cmd::TrayOrder(_) => {
+            Cmd::None => self.sync_tray_focus(),
+            cmd @ (Cmd::TrayOrder(_)|Cmd::TrayPins(_)|Cmd::RenameFolder(..)) => {
                 self.render();
                 return Some(cmd);
             }
@@ -1468,6 +1540,12 @@ impl Flyout {
         None
     }
 
+    pub fn rename_folder(&mut self,spec:&str){
+        self.content.rename_folder(spec);
+        self.hot=None;
+        self.press=None;
+        self.render();
+    }
     pub fn apps_changed(&mut self) {
         self.content.apps_changed();
         self.hot = None;
@@ -1753,8 +1831,8 @@ impl Flyout {
             Extra::Calendar=>420.,Extra::ControlCenter|Extra::Sound=>490.,Extra::Ai=>624.,_=>max_h+2.*MARGIN,
         };
         let mut rows=self.surface.as_ref().filter(|_|control).map_or((hint*s).ceil() as u32,|sf|sf.h).min(ph_max);
-        let (foreground,ch,mut spots)=if let Some(h)=self.content.fixed_height(){
-            (None,h,Vec::new())
+        let (foreground,ch,mut spots,field)=if let Some(h)=self.content.fixed_height(){
+            (None,h,Vec::new(),None)
         }else{loop {
             let Some(mut scratch)=Pixmap::new(pw,rows) else {return};
             let mut hits=Vec::new();
@@ -1765,7 +1843,8 @@ impl Flyout {
                 rows=ph_max;
                 continue;
             }
-            break ((!self.kind.centred()).then_some(scratch),ch,hits);
+            let field=ui.ime;
+            break ((!self.kind.centred()).then_some(scratch),ch,hits,field);
         }};
         // no taller than the room left between its top and the bottom of the work area (above the dock): at
         // 1080p and 150% the screen is 720 DIPs, so Settings is cut there and scrolls (issue #7)
@@ -1833,6 +1912,7 @@ impl Flyout {
                     let t=if motion() && self.moved.is_none() {(self.born.elapsed().as_secs_f32()*1000./PANEL_IN_MS).min(1.)} else {1.};
                     compose_panel(sf,glass,layer,s,t);
                     sf.present(self.hwnd,x,y);
+                    if let Some(caret)=field {crate::ime::place(self.hwnd,Some(caret));}
                     if t<1. && !self.content.animating() {self.opening_layer=foreground;}
                     return;
                 }
@@ -1873,7 +1953,7 @@ impl Flyout {
         }
         let oy = oy - self.scroll;
         let foreground=foreground.filter(|_|self.overflow==0.);
-        let mut caret=None;
+        let mut caret=field;
         if foreground.is_none() {
             spots.clear();
             let mut ui = Ui { ime: None, pm: pm.as_mut(), s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };

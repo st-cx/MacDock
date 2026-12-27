@@ -32,7 +32,7 @@ float4 ps(P p) : SV_TARGET {
     float inside = saturate(0.5 - d / edge);
     float3 c = tex.SampleBias(smp, saturate(p.uv), 1.70 * soft).rgb;
     float sh = 0.0;
-    if (shadow > 0.0) {
+    [branch] if (shadow > 0.0 && inside < 1.0) {
         float ds = box(px - half_ - float2(0.0, drop), half_, radius);
         sh = shadow * (0.5 - 0.5 * tanh(0.8 * ds / sigma)); // a blurred edge, about erfc
     }

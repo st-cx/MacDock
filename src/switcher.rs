@@ -47,7 +47,7 @@ const RADIUS: f32 = 26.0;
 const MARGIN: f32 = 40.0; // shadow room around the panel
 const SHOW_DELAY_MS: u32 = 68; // a quicker Alt+Tab tap switches without flashing the panel
 const FADE_MS: f32 = 110.0; // the panel fades in
-const SLIDE_MS: f32 = 105.0; // the selection glides to the next app
+const SLIDE_MS: f32 = 78.0; // keyboard only; pointer changes always snap
 const GLASS_WAIT: Duration = Duration::from_millis(8); // then the panel shows on plain glass rather than wait on
 const ICON_CACHE: usize = 48; // icons kept, apps no longer running included, before the cache is trimmed
 
@@ -62,6 +62,9 @@ static GLASS_JOBS: AtomicU32 = AtomicU32::new(0);
 const TIMER_POLL: usize = 2; // Alt released but its key-up missed (hook timed out, secure desktop): commit anyway
 
 mod shortcuts;
+mod redraw;
+#[cfg(test)]
+mod redraw_tests;
 mod companion;
 mod link;
 
@@ -72,6 +75,39 @@ use shortcuts::*;
 const WM_SW_ICON: u32 = WM_APP + 7;
 const WM_SW_FRAME: u32 = WM_APP + 8;
 static THIS_SCREEN: AtomicBool = AtomicBool::new(false);
+pub(crate) const WM_WINDOW_SEARCH:u32=WM_APP+49;
+pub(crate) const WM_STAGE_SWITCH:u32=WM_APP+50;
+static DOCK_HOST:AtomicIsize=AtomicIsize::new(0);
+static PICK:Mutex<Option<(isize,u32,Instant)>>=Mutex::new(None);
+
+// Stage groups belong to the UI thread. Let it consume the request once,
+// even when search is disabled, and never replay an obsolete Alt release.
+fn route_stage(h:HWND)->bool{
+    let pid=shell::window_pid(h);
+    let host=DOCK_HOST.load(Ordering::Acquire);
+    let mut slot=PICK.lock().unwrap_or_else(|e|e.into_inner());
+    *slot=None;
+    if host==0 || !crate::stage::marked_for_switch(h,pid){return false;}
+    let key=h.0 as isize;
+    *slot=Some((key,pid,Instant::now()));
+    if unsafe{PostMessageW(HWND(host as *mut _),WM_STAGE_SWITCH,WPARAM(key as usize),LPARAM(pid as isize))}.is_ok(){return true;}
+    *slot=None;
+    false
+}
+pub(crate) fn take_stage(key:isize,pid:u32)->bool{
+    let mut slot=PICK.lock().unwrap_or_else(|e|e.into_inner());
+    if !slot.is_some_and(|(k,p,_)|k==key && p==pid){return false;}
+    slot.take().is_some_and(|(_,_,at)|at.elapsed()<Duration::from_secs(1))
+}
+static SEARCH_HOST:AtomicIsize=AtomicIsize::new(0);
+const SEARCH_BUTTON:usize=usize::MAX;
+pub(crate) fn search_enabled()->bool{SEARCH_HOST.load(Ordering::Acquire)!=0}
+
+pub(crate) fn search_host(h:HWND,on:bool) {
+    DOCK_HOST.store(h.0 as isize,Ordering::Release);
+    SEARCH_HOST.store(if on {h.0 as isize}else{0},Ordering::Release);
+}
+
 static PER_WINDOW: AtomicBool = AtomicBool::new(false);
 static HWND_SW: AtomicIsize = AtomicIsize::new(0);
 // The hook and the panel run independently. Closing a slow previous session
@@ -277,6 +313,7 @@ struct Switcher {
     loader: Option<mpsc::Sender<IconJob>>,
     apps: Vec<App>,
     sel: usize,
+    search: bool,
     pressed: Option<(u32,usize,bool)>,
     shown: bool,
     s: f32,
@@ -286,7 +323,9 @@ struct Switcher {
     glass: Option<Pixmap>,
     glass_job: Option<mpsc::Receiver<Option<Pixmap>>>, // held Alt+Tab only
     surface: Option<Surface>,
-    label: Option<(String, u32, Option<Pixmap>)>, // the selected app's name: (app key, panel width, text)
+    labels: std::collections::VecDeque<(usize, u32, Option<Pixmap>)>,
+    frame: Option<redraw::Frame>,
+    pointer: Option<(i32,i32)>,
     shown_at: Option<Instant>,                    // fading in since
     slide: Option<(f32, Instant)>,                // the selection gliding from this x since
     vdm: Option<IVirtualDesktopManager>, // None if COM has no virtual desktops: every window is taken as on this one
@@ -434,8 +473,11 @@ fn icon_loader() -> mpsc::Sender<IconJob> {
         while let Ok(j) = rx.recv() {
             let pm = shell::icon(&j.src, j.px).or_else(|| j.exe.as_deref().and_then(|e| shell::icon(e, j.px)))
                 .map(|p| crate::tile::native(p, j.px));
-            LOADED.lock().unwrap_or_else(|e| e.into_inner()).push((j.key, j.px, pm));
-            post(WM_SW_ICON, 0);
+            let mut loaded=LOADED.lock().unwrap_or_else(|e|e.into_inner());
+            let notify=loaded.is_empty();
+            loaded.push((j.key,j.px,pm));
+            drop(loaded);
+            if notify{post(WM_SW_ICON,0);}
         }
     });
     tx
@@ -584,9 +626,10 @@ impl Switcher {
             if pm.is_some() {ic.pm=pm;}
             else if ic.pm.is_none(){ic.pm=gfx::monogram(&ic.name,px);}
             ic.px = px; // a failed load is not asked again at this size; an older icon stays
-            seen |= self.apps.iter().any(|a| a.icon == key);
+            seen |= self.apps.iter().skip(self.first).take(self.vis).any(|a| a.icon == key);
         }
-        if seen {
+        if seen && self.shown {
+            self.frame=None;
             self.render();
         }
     }
@@ -642,6 +685,16 @@ impl Switcher {
         })
     }
 
+    fn search_center(&self)->(f32,f32) {
+        let (x,y,w,_)=self.panel();
+        (x+w-20.*self.s,y+PAD*self.s+self.cell+NAME_H*self.s*0.5)
+    }
+
+    fn search_at(&self,x:f32,y:f32)->bool{
+        let (u,v)=self.search_center();
+        self.search && (x-u).hypot(y-v)<=13.*self.s
+    }
+
     fn close_circle(&self, i: usize) -> (f32, f32, f32) {
         let (x,y) = self.cell_origin(i);
         let r = (self.cell * 0.107).clamp(7.5*self.s, 10.*self.s);
@@ -686,21 +739,31 @@ impl Switcher {
     /// in must come out positive, and one that is not is a panic (`min > max`, 25 Nov 2026).
     fn ensure_label(&mut self) {
         let Some(a) = self.apps.get(self.sel) else {
-            self.label = None;
+            self.labels.clear();
             return;
         };
-        if self.label.as_ref().is_some_and(|(k, w, _)| *k == a.key && *w == self.size.0) {
+        if let Some(i) = self.labels.iter().position(|(k,w,_)| *k==self.sel && *w==self.size.0) {
+            if i!=0 { self.labels.swap(0,i); }
             return;
         }
         let (_, _, pw, _) = self.panel();
         let font = Font { face: gfx::ui_face(), px: (14.0 * self.s).round() as i32, weight: 600 };
         let name = if a.wins.len() > 1 { format!("{}  ·  {}", a.name, a.wins.len()) } else { a.name.clone() };
-        let (_, t) = fit_name(&name, font, (pw - 24.0 * self.s).max(1.0));
-        self.label = Some((a.key.clone(), self.size.0, t));
+        let reserved=if self.search {52.}else{24.};
+        let (_, t) = fit_name(&name, font, (pw - reserved * self.s).max(1.0));
+        // Keep a short, bounded history for quick back-and-forth sweeps. All
+        // titles and pixels are released together at the end of this chord.
+        self.labels.push_front((self.sel, self.size.0, t));
+        let mut bytes=0;
+        let n=self.labels.iter().take(24).take_while(|(_,_,p)|{
+            bytes+=p.as_ref().map_or(0,|p|p.data().len());
+            bytes<=768*1024
+        }).count();
+        self.labels.truncate(n.max(1));
     }
 
     /// Everything over the glass: the selection square, the icons, the selected app's name under the square.
-    fn draw(&self, pm: &mut PixmapMut, now: Instant) {
+    fn draw(&self, pm: &mut PixmapMut, now: Instant, damage:&redraw::Damage) {
         let s = self.s;
         let cell = self.cell;
         let inset = cell * CELL_PAD / (ICON + 2.0 * CELL_PAD);
@@ -713,6 +776,7 @@ impl Switcher {
         }
         for (i, a) in self.apps.iter().enumerate().skip(self.first).take(self.vis) {
             let (cx, cy) = self.cell_origin(i);
+            if !damage.cell(i,cx,cell){continue;}
             match self.icons.get(&a.icon).and_then(|ic| ic.pm.as_ref()) {
                 Some(ic) => {
                     let proximity=(1.-((cx-sx)/cell).abs()).max(0.);
@@ -750,11 +814,24 @@ impl Switcher {
                 }
             }
         }
-        if let Some((_, _, Some(t))) = &self.label {
-            let (px, _, pw, _) = self.panel();
-            let x = name_x(sx + cell / 2.0, t.width() as f32, px, pw, s);
-            let y = sy + cell + (NAME_H * s - t.height() as f32) / 2.0;
-            pm.draw_pixmap(x.round() as i32, y.round() as i32, t.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        if self.search && damage.full(){
+            let (x,y)=self.search_center();
+            if let Some(bg)=tiny_skia::PathBuilder::from_circle(x,y,12.*s) {
+                pm.fill_path(&bg,&paint((255,255,255),38),FillRule::Winding,Transform::identity(),None);
+            }
+            let stroke=tiny_skia::Stroke{width:1.7*s,..Default::default()};
+            if let Some(ring)=tiny_skia::PathBuilder::from_circle(x-s,y-s,5.*s) {
+                pm.stroke_path(&ring,&paint((255,255,255),235),&stroke,Transform::identity(),None);
+            }
+            let mut handle=tiny_skia::PathBuilder::new();
+            handle.move_to(x+2.5*s,y+2.5*s);
+            handle.line_to(x+6.*s,y+6.*s);
+            if let Some(p)=handle.finish(){
+                pm.stroke_path(&p,&paint((255,255,255),235),&stroke,Transform::identity(),None);
+            }
+        }
+        if let Some((t,r))=self.caption(sx) {
+            pm.draw_pixmap(r.left,r.top,t.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
         }
     }
 
@@ -768,14 +845,13 @@ impl Switcher {
             return; // built for another layout; show() and quit_selected() rebuild it with the layout
         }
         if self.surface.as_ref().is_none_or(|sf| (sf.w, sf.h) != self.size) {
+            self.frame=None;
             self.surface = Surface::new(self.size.0, self.size.1);
         }
         let Some(mut sf) = self.surface.take() else { return };
-        sf.bytes().copy_from_slice(glass.data());
         self.ensure_label();
         let now = Instant::now();
-        self.draw(&mut sf.pixmap(), now);
-        sf.present_alpha(self.hwnd, self.pos.0, self.pos.1, self.alpha(now));
+        self.paint_frame(&mut sf,now);
         self.surface = Some(sf);
         if self.animating(now) {
             if !ANIMATING.swap(true, Ordering::Relaxed) {
@@ -825,6 +901,7 @@ impl Switcher {
         self.want_icons();
         VISIBLE_PANELS.fetch_add(1,Ordering::Relaxed);
         self.shown = true;
+        self.pointer=self.local_pointer();
         self.shown_at = (fade && crate::flyout::motion()).then(Instant::now);
         self.slide = None;
         self.render();
@@ -855,7 +932,9 @@ impl Switcher {
         self.glass = None;
         self.glass_job = None;
         self.surface = None;
-        self.label = None;
+        self.labels.clear();
+        self.frame = None;
+        self.pointer = None;
         self.shown_at = None;
         self.slide = None;
         self.apps.clear();
@@ -863,6 +942,7 @@ impl Switcher {
 
     fn start(&mut self, back: bool) {
         self.this_screen = THIS_SCREEN.load(Ordering::Relaxed);
+        self.search=SEARCH_HOST.load(Ordering::Acquire)!=0;
         self.per_window = PER_WINDOW.load(Ordering::Relaxed);
         self.first = 0;
         self.mon = target_monitor();
@@ -910,6 +990,7 @@ impl Switcher {
             return;
         }
         let now = Instant::now();
+        if self.shown {self.pointer=self.local_pointer();}
         self.slide = (self.shown && crate::flyout::motion()).then(|| (self.highlight_x(now), now));
         self.sel = i;
         let before = self.first;
@@ -928,11 +1009,42 @@ impl Switcher {
         self.select(if back { (self.sel + n - 1) % n } else { (self.sel + 1) % n });
     }
 
+    fn open_search(&mut self) {
+        if !self.shown || !self.search {return;}
+        let host=SEARCH_HOST.load(Ordering::Acquire);
+        self.end();
+        if host!=0 {
+            unsafe {let _=PostMessageW(HWND(host as *mut _),WM_WINDOW_SEARCH,WPARAM(0),LPARAM(0));}
+        }
+    }
+
+    // A posted Alt-up can overtake the coalesced mouse move. Reconcile the
+    // latest position without painting a frame that would immediately vanish.
+    fn release_alt(&mut self) {
+        if self.shown {
+            let point=self.local_pointer();
+            if let Some((_,i,close))=self.pressed {
+                if i==SEARCH_BUTTON && point.is_some_and(|(x,y)|self.search_at(x as f32,y as f32)) {
+                    self.open_search();
+                    return;
+                }
+                if i==SEARCH_BUTTON || close {
+                    self.end(); // never close or activate on a half-completed click
+                    return;
+                }
+            }
+            if let Some(p)=point { self.point_to(p); }
+        }
+        self.commit();
+    }
+
     fn commit(&mut self) {
         if !self.shown&&!self.apps.is_empty(){QUICK.fetch_add(1,Ordering::Relaxed);}
         let wins = self.apps.get(self.sel).map(App::valid_windows).unwrap_or_default();
         self.end();
         let Some(&front) = wins.first() else { return };
+        crate::genie::supersede_restore();
+        if route_stage(front){return;}
         let hidden = crate::genie::take_hidden(&wins);
         if let Some(&first) = hidden.first() {
             crate::genie::restore_async(first, hidden);
@@ -1058,7 +1170,7 @@ impl Command {
                 3 => s.select(s.apps.len().saturating_sub(1)),
                 _ => s.step(self.arg == 0),
             },
-            WM_SW_COMMIT => s.commit(),
+            WM_SW_COMMIT => s.release_alt(),
             WM_SW_CANCEL => s.end(),
             WM_SW_CLOSE_ONE => s.close_one(s.sel),
             WM_SW_QUIT => s.quit_selected(),
@@ -1241,7 +1353,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_SW_FRAME => {
             FRAME_QUEUED.store(false, Ordering::Relaxed);
-            with(|s| s.render());
+            if ANIMATING.load(Ordering::Relaxed){with(|s| s.render());}
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_PREP => {
@@ -1261,7 +1373,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 match release_check(s.session, SESSION.load(Ordering::Acquire), owner, || down(VK_MENU.0 as i32)) {
                     ReleaseCheck::Commit => {
                         LOST_RELEASES.fetch_add(1, Ordering::Relaxed);
-                        s.commit();
+                        s.release_alt();
                     }
                     ReleaseCheck::Cancel => s.end(),
                     ReleaseCheck::Wait => (),
@@ -1271,21 +1383,19 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
-            let (x, y) = ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
-            with(|s| {
-                if let Some(i) = s.cell_at(x, y) {
-                    s.select(i);
-                }
-            });
+            let p=(lp.0 as i16 as i32, (lp.0>>16) as i16 as i32);
+            with(|s| {if s.point_to(p){s.render();}});
             return LRESULT(0);
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP => {
             let (x, y) = ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
             with(|s| {
+                if !s.shown {return;}
                 let down=matches!(msg,WM_LBUTTONDOWN|WM_MBUTTONDOWN);
                 let middle=matches!(msg,WM_MBUTTONDOWN|WM_MBUTTONUP);
                 let button=if middle{WM_MBUTTONDOWN}else{WM_LBUTTONDOWN};
-                let hit=s.cell_at(x,y).map(|i|(button,i,middle || s.close_at(x,y)==Some(i)));
+                let hit=if !middle && s.search_at(x,y){Some((button,SEARCH_BUTTON,false))}
+                    else{s.cell_at(x,y).map(|i|(button,i,middle || s.close_at(x,y)==Some(i)))};
                 if down {
                     s.pressed=hit;
                     let mut track=TRACKMOUSEEVENT{cbSize:std::mem::size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:h,..Default::default()};
@@ -1293,7 +1403,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     return;
                 }
                 let Some((_,i,close))=s.pressed.take().filter(|p|Some(*p)==hit) else{return};
-                if close{s.close_one(i);}else{s.sel=i;s.commit();}
+                if i==SEARCH_BUTTON{
+                    s.open_search();
+                }else if close{s.close_one(i);}else{s.sel=i;s.commit();}
             });
             return LRESULT(0);
         }
@@ -1348,8 +1460,8 @@ fn start() {
             session:0,
             hwnd, shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(), sel: 0,
             shown: false, s: 1.0, pos: (0, 0), size: (1, 1), cell: 1.0, glass: None, glass_job: None, surface: None,
-            label: None, shown_at: None, slide: None, vdm, mon: target_monitor(), this_screen: true,
-            per_window: false, vis: 0, first: 0, pressed: None,
+            labels: Default::default(), frame: None, pointer: None, shown_at: None, slide: None, vdm, mon: target_monitor(), this_screen: true,
+            per_window: false, vis: 0, first: 0, search:false, pressed: None,
         };
         STATE.with(|st| *st.borrow_mut() = Some(sw));
         hook_thread();
@@ -1428,13 +1540,13 @@ fn hook_thread() {
 mod tests {
     use super::*;
 
-    fn demo()->Switcher{
+    pub(super) fn demo()->Switcher{
         Switcher {
             session:0,
             hwnd: HWND::default(), shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(),
             sel: 0, shown: true, s: 1.0, pos: (0, 0), size: (1, 1), cell: 1.0, glass: None, glass_job: None, surface: None,
-            label: None, shown_at: None, slide: None, vdm: None, mon: target_monitor(), this_screen: true,
-            per_window: false, vis: 0, first: 0, pressed: None,
+            labels: Default::default(), frame: None, pointer: None, shown_at: None, slide: None, vdm: None, mon: target_monitor(), this_screen: true,
+            per_window: false, vis: 0, first: 0, search:false, pressed: None,
         }
     }
 
@@ -1551,7 +1663,7 @@ mod tests {
             sw.slide = slide;
             sw.ensure_label();
             let mut pm = sw.glass.clone().unwrap();
-            sw.draw(&mut pm.as_mut(), now);
+            sw.draw(&mut pm.as_mut(), now, &redraw::Damage::default());
             let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));
             assert!(gfx::save_png(&path, pm.width(), pm.height(), pm.data()));
         }

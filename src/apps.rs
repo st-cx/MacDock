@@ -6,7 +6,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use crate::flyout::{white, Cmd, Content, Ui, ACCENT, MARGIN};
+use crate::flyout::{white, Cmd, Content, ItemPointer, Ui, ACCENT, MARGIN};
 use crate::i18n::t;
 use crate::launchpad::{ease_out, refresh, App, BLINK_MS, CATALOG, NOTIFY, RESULTS_IN_MS};
 
@@ -206,6 +206,7 @@ fn load_categories() -> Option<Categories> {
 }
 
 pub enum MenuChange {
+    RenameFolder,
     TogglePin,
     Metadata,
     Dismissed,
@@ -214,6 +215,7 @@ pub enum MenuChange {
 pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usize, pinned: bool) -> MenuChange {
     use MenuChange::*;
     use crate::menu::{Entry, Anchor};
+    if folders::internal(spec){return folders::menu(owner,pinned);}
     let categories = load_categories();
     let writable = categories.is_some();
     let mut overrides = categories.unwrap_or_default();
@@ -316,7 +318,11 @@ const ALL_APPS:usize = 89;
 const ID_CHIP: u32 = 10; // 10.. the category chips
 const ID_APP: u32 = 100; // 100.. the cells drawn, an index into `cells`
 
+pub(crate) mod folders;
 pub struct Apps {
+    folder_pins:bool,
+    requested_folder:Option<String>,
+    pin_press:Option<(u32,String)>,
     work_area: Option<(windows::Win32::Foundation::RECT, f64)>,
     width: f32,
     height: f32, // content height, excluding padding
@@ -360,12 +366,7 @@ pub struct Apps {
 
 impl Apps {
     pub fn new(motion: bool) -> Apps {
-        let mut a = Apps::empty(Vec::new(), load_recents(), motion);
-        a.overrides = load_categories().unwrap_or_default();
-        a.favorites = crate::launchpad::list(crate::launchpad::FAVORITES);
-        if !a.favorites.is_empty() || a.overrides.values().any(|c|c.starts_with("folder:")) {a.cat=Some(MY_APPS);}
-        a.order=std::fs::read(categories_path().with_file_name("app-order.json")).ok()
-            .and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let mut a = Apps::with_preferences(motion);
         let (area, dpi) = crate::display::cursor_work_area();
         a.fit_work_area(area, dpi);
         a.pick_up();
@@ -373,8 +374,19 @@ impl Apps {
         a
     }
 
+    fn with_preferences(motion: bool) -> Apps {
+        let mut a = Apps::empty(Vec::new(), load_recents(), motion);
+        a.overrides = load_categories().unwrap_or_default();
+        a.favorites = crate::launchpad::list(crate::launchpad::FAVORITES);
+        if !a.favorites.is_empty() || a.overrides.values().any(|c|c.starts_with("folder:")) {a.cat=Some(MY_APPS);}
+        a.order=std::fs::read(categories_path().with_file_name("app-order.json")).ok()
+            .and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        a
+    }
+
     fn empty(apps: Vec<App>, recent_specs: Vec<String>, motion: bool) -> Apps {
         Apps {
+            folder_pins:false,requested_folder:None,pin_press:None,
             work_area: None, width: DEFAULT_W, height: DEFAULT_H, cols: COLS, dark: crate::sysctl::dark(), theme_checked: Instant::now(),
             apps, cat_of: Vec::new(), overrides: Categories::default(), favorites:Vec::new(), folders:vec![],naming:None,order:Default::default(), cats: Vec::new(), recent_specs, query: String::new(), cat: None, recent: Vec::new(),
             shown: Vec::new(), sel: 0, kb: false, scroll: 0.0, target: 0.0, max_scroll: 0.0, chip_scroll: 0.0,
@@ -412,6 +424,7 @@ impl Apps {
         self.apps = catalog.clone();
         drop(catalog);
         self.sort_out();
+        self.select_requested();
     }
 
     fn group_label(&self,c:usize)->&str {
@@ -419,13 +432,24 @@ impl Apps {
         if c==ALL_APPS {return t("All apps");}
         if c<CATS.len(){t(CATS[c].0)}else{self.folders.get(c-CATS.len()).map(String::as_str).unwrap_or("")}
     }
-    fn assign_group(&mut self,specs:Vec<String>,key:Option<String>){
-        let Some(mut data)=load_categories() else{return};
+    fn assign_group(&mut self,specs:&[String],key:Option<String>)->bool{
+        let Some(mut data)=load_categories() else{return false};
+        // The context menu may have changed membership during an edit.
+        // Never overwrite a changed source, or retarget half of a folder.
+        if specs.is_empty() || specs.iter().any(|s|data.get(s)!=self.overrides.get(s)){return false;}
+        if let Some(old)=self.overrides.get(&specs[0]).filter(|id|id.starts_with("folder:")){
+            if data.iter().any(|(s,id)|id==old && self.overrides.get(s)!=Some(id)){return false;}
+        }
         for spec in specs {
             match &key {
-                Some(key)=>{data.insert(spec,key.clone());}
-                None=>{data.remove(&spec);}
+                Some(key)=>{data.insert(spec.clone(),key.clone());}
+                None=>{data.remove(spec);}
             }
+        }
+        // Count the result, so renaming the 70th group is still allowed.
+        if key.as_deref().is_some_and(|key|key.starts_with("folder:"))
+            && data.values().filter_map(|s|s.strip_prefix("folder:")).collect::<std::collections::HashSet<_>>().len()>folders::LIMIT {
+            return false;
         }
         if serde_json::to_vec_pretty(&data).is_ok_and(|bytes|crate::config::write_file(&categories_path(),&bytes).is_ok()) {
             self.overrides=data;
@@ -433,7 +457,9 @@ impl Apps {
             self.chip_scroll=0.;
             self.sort_out();
             self.set_cat(Some(MY_APPS));
+            return true;
         }
+        false
     }
 
     /// A folder occupies a single home cell. Its first member gives it a
@@ -443,6 +469,8 @@ impl Apps {
         (self.query.is_empty() && self.cat==Some(MY_APPS) && category>=CATS.len()).then_some(category)
     }
     fn name_folder(&mut self,specs:Vec<String>) {
+        if specs.is_empty(){return;}
+        self.requested_folder=None;
         self.naming=Some(specs);
         self.query.clear();
         self.focus=true;
@@ -457,16 +485,28 @@ impl Apps {
         }
     }
     fn arrange(&mut self,from:usize,to:usize){
-        let mut order:Vec<_>=(0..self.apps.len()).collect();
-        order.sort_by_cached_key(|&i|self.order.get(&self.apps[i].spec).copied().unwrap_or(usize::MAX));
+        let mut order=self.shown.clone();
         let (Some(a),Some(b))=(order.iter().position(|i|*i==from),order.iter().position(|i|*i==to)) else{return};
+        // Only exchange visible slots. Unavailable apps and members of
+        // other folders keep their ranks, even during a partial scan.
+        let mut next=self.order.values().max().map_or(Some(0),|n|n.checked_add(1));
+        for app in &self.apps {
+            if !self.order.contains_key(&app.spec) {
+                let Some(rank)=next else{return};
+                self.order.insert(app.spec.clone(),rank);
+                next=rank.checked_add(1);
+            }
+        }
+        let slots:Vec<_>=order.iter().map(|&i|self.order[&self.apps[i].spec]).collect();
         order.remove(a);order.insert(b,from);
-        self.order=order.into_iter().enumerate().map(|(pos,i)|(self.apps[i].spec.clone(),pos)).collect();
+        for (i,rank) in order.into_iter().zip(slots){
+            self.order.insert(self.apps[i].spec.clone(),rank);
+        }
         self.filter();
     }
     fn sort_out(&mut self) {
         self.folders=self.overrides.values().filter_map(|v|v.strip_prefix("folder:").map(String::from)).collect();
-        self.folders.sort();self.folders.dedup();self.folders.truncate(70);
+        self.folders.sort();self.folders.dedup();self.folders.truncate(folders::LIMIT);
         self.cat_of = self.apps.iter().map(|a| self.overrides.get(&a.spec)
             .and_then(|key| CATS.iter().position(|c| c.0 == key).or_else(||{
                 let name=key.strip_prefix("folder:")?;
@@ -562,6 +602,7 @@ impl Apps {
     }
 
     fn set_query(&mut self, q: String) {
+        self.requested_folder=None;
         self.query = q;
         self.focus = true;
         self.kb = !self.query.is_empty();
@@ -571,6 +612,7 @@ impl Apps {
     }
 
     fn set_cat(&mut self, c: Option<usize>) {
+        self.requested_folder=None;
         self.cat = c;
         self.query.clear();
         self.kb = false;
@@ -917,14 +959,41 @@ impl Content for Apps {
         self.over_chips = id.is_some_and(|i| (ID_CHIP..ID_APP).contains(&i));
     }
 
+    fn rename_folder(&mut self,link:&str){
+        let Some(name)=folders::name(link) else{return};
+        if let Some(i)=self.folders.iter().position(|s|*s==name){
+            self.name_folder(self.folder_members(CATS.len()+i));
+        }
+    }
+
+    fn press(&mut self,id:u32,_:f32){
+        self.requested_folder=None;
+        self.pin_press=self.pin_target(id).map(|s|(id,s.to_owned()));
+    }
+    fn item_pointer(&mut self,event:ItemPointer)->Option<Cmd>{
+        match event{
+            ItemPointer::Cancel=>self.pin_press.take().map(|_|Cmd::None),
+            ItemPointer::Up(..)=>{
+                let (id,spec)=self.pin_press.take()?;
+                // A catalog refresh during the drag can put a different app
+                // under the same cell ID. Never launch or move its replacement.
+                (self.pin_target(id)!=Some(spec.as_str())).then_some(Cmd::None)
+            }
+            _=>None,
+        }
+    }
+    fn pin_drag(&self,id:u32)->Option<&str>{
+        let (key,spec)=self.pin_press.as_ref()?;
+        (*key==id && self.pin_target(id)==Some(spec.as_str())).then_some(spec.as_str())
+    }
+
     fn drop_on(&mut self,from:u32,to:u32){
         if self.naming.is_some(){return;}
         let Some(ai)=from.checked_sub(ID_APP).and_then(|i|self.app_of(i as usize)) else{return};
         let spec=self.apps[ai].spec.clone();
         if let Some(group)=self.folder_cell(ai) {
             if to==ID_SEARCH {
-                let members=self.apps.iter().zip(&self.cat_of).filter(|(_,c)|**c==group).map(|(a,_)|a.spec.clone()).collect();
-                self.name_folder(members);
+                self.name_folder(self.folder_members(group));
             }
             return;
         }
@@ -934,25 +1003,24 @@ impl Content for Apps {
             let c=(to-ID_CHIP) as usize;
             if !self.cats.contains(&c) {return;}
             if c==ALL_APPS {
-                if self.cat_of[ai]>=CATS.len() {self.assign_group(vec![spec],None);}
+                if self.cat_of[ai]>=CATS.len() {self.assign_group(&[spec],None);}
                 return;
             }
             if c==MY_APPS {
                 if crate::launchpad::set_member(crate::launchpad::FAVORITES,&spec,true) {
                     self.favorites=crate::launchpad::list(crate::launchpad::FAVORITES);
-                    if self.cat_of[ai]>=CATS.len() {self.assign_group(vec![spec],None);}
+                    if self.cat_of[ai]>=CATS.len() {self.assign_group(&[spec],None);}
                     self.set_cat(Some(MY_APPS));
                 }
                 return;
             }
             let key=if c<CATS.len(){CATS[c].0.to_owned()}else{format!("folder:{}",self.group_label(c))};
-            self.assign_group(vec![spec],Some(key));
-            if c<CATS.len() {self.set_cat(Some(c));}
+            if self.assign_group(&[spec],Some(key)) && c<CATS.len() {self.set_cat(Some(c));}
         }else if self.query.is_empty() && to>=ID_APP+self.recent.len() as u32{
             if let Some(bi)=self.app_of((to-ID_APP) as usize){
                 if ai==bi{return;}
                 if let Some(folder)=self.folder_cell(bi) {
-                    self.assign_group(vec![spec],Some(format!("folder:{}",self.group_label(folder))));
+                    self.assign_group(&[spec],Some(format!("folder:{}",self.group_label(folder))));
                     return;
                 }
                 if self.cat==Some(MY_APPS) {
@@ -968,6 +1036,7 @@ impl Content for Apps {
         }
     }
     fn click_at(&mut self,id:u32,fx:f32,owner:windows::Win32::Foundation::HWND,_anchor:(i32,i32))->Cmd {
+        if self.naming.is_some(){return Cmd::None;}
         if id!=ID_ADD {return self.click(id,fx);}
         if crate::launchpad::add_portable(owner)==Some(true) {
             self.favorites=crate::launchpad::list(crate::launchpad::FAVORITES);
@@ -999,11 +1068,14 @@ impl Content for Apps {
     }
 
     fn right_click(&mut self, id: u32) -> Cmd {
+        if self.naming.is_some(){return Cmd::None;}
         match id.checked_sub(ID_APP).filter(|_| id >= ID_APP).and_then(|i| self.app_of(i as usize)) {
             Some(ai) => {
                 if let Some(group)=self.folder_cell(ai) {
-                    let members=self.apps.iter().zip(&self.cat_of).filter(|(_,c)|**c==group).map(|(a,_)|a.spec.clone()).collect();
-                    self.name_folder(members);
+                    if self.folder_pins{
+                        return Cmd::Manage(folders::spec(self.group_label(group)),group);
+                    }
+                    self.name_folder(self.folder_members(group));
                     Cmd::None
                 } else if self.apps[ai].spec == "macdock:settings" {
                     Cmd::Settings
@@ -1034,12 +1106,7 @@ impl Content for Apps {
     fn char(&mut self, c: char) -> Cmd {
         if self.naming.is_some(){
             match c{
-                '\r' if !self.query.trim().is_empty()=>{
-                    let key=format!("folder:{}",self.query.trim());
-                    if self.folders.len()<70 || self.overrides.values().any(|s|s==&key){
-                        if let Some(specs)=self.naming.take(){self.assign_group(specs,Some(key));}
-                    }
-                }
+                '\r' if !self.query.trim().is_empty()=>return self.finish_naming(),
                 '\u{8}'=>{self.query.pop();}
                 c if !c.is_control() && self.query.chars().count()<16=>self.query.push(c),
                 _=>{}
@@ -1212,6 +1279,114 @@ pub(crate) mod tests {
         a.set_query("Writer".into());
         assert_eq!(a.shown,vec![2]);
         assert_eq!(a.folder_cell(2),None);
+    }
+
+    #[test]
+    fn folder_menu_pin_link_and_member_drop_are_explicit(){
+        let mut a=apps(&["Terminal","Paint","Writer"],&[]);
+        for i in [0,1]{a.overrides.insert(a.apps[i].spec.clone(),"folder:工具".into());}
+        a.sort_out();
+        a.set_cat(Some(MY_APPS));
+        a.folder_pins=true;
+        let link=folders::spec("工具");
+        assert!(matches!(a.right_click(ID_APP),Cmd::Manage(s,_) if s==link));
+        let mut a=a.dock_groups(true,Some("工具".to_owned()));
+        assert_eq!(a.title(),"工具");
+        assert_eq!(a.shown.len(),2);
+        assert!(a.pin_drag(ID_APP).is_none());
+        a.press(ID_APP,0.);
+        assert_eq!(a.pin_drag(ID_APP),Some(a.apps[a.shown[0]].spec.as_str()));
+        assert!(a.pin_drag(ID_APP+1).is_none());
+        a.rename_folder(&link);
+        assert_eq!(a.source_folder(a.naming.as_ref().unwrap()),Some(link));
+        assert!(a.pin_drag(ID_APP).is_none());
+    }
+
+
+    #[test]
+    fn folder_waits_for_a_member_but_does_not_interrupt_search() {
+        let build = || {
+            let mut a=apps(&["Terminal"],&[]);
+            a.overrides.insert("late.exe".into(),"folder:Work".into());
+            a.sort_out();
+            a.dock_groups(true,Some("Work".to_owned()))
+        };
+        for changed in [false,true] {
+            let mut a=build();
+            assert_eq!(a.cat,Some(MY_APPS));
+            if changed {a.set_query("Term".into());}
+            a.apps.push(App{name:"Editor".into(),spec:"late.exe".into(),icon:None});
+            a.sort_out();
+            a.select_requested();
+            if changed {
+                assert_eq!(a.query,"Term");
+                assert_eq!(a.shown,vec![0]);
+            } else {
+                assert_eq!(a.title(),"Work");
+                assert_eq!(a.shown,vec![1]);
+            }
+        }
+    }
+
+    #[test]
+    fn folder_drag_never_moves_replacement_or_unrelated_slots() {
+        let mut a=apps(&["Terminal","Music","Editor"],&[]);
+        let targets:Vec<_>=a.apps.iter().map(|a|a.spec.clone()).collect();
+        for i in [0,2] {a.overrides.insert(targets[i].clone(),"folder:Work".into());}
+        a.overrides.insert("absent.exe".into(),"folder:Work".into());
+        a.order=[(targets[0].clone(),0),("absent.exe".into(),1),(targets[1].clone(),2),(targets[2].clone(),3)].into();
+        a.sort_out();
+        let mut a=a.dock_groups(true,Some("Work".to_owned()));
+        a.press(ID_APP,0.);
+        a.arrange(0,2);
+        assert_eq!(a.shown,[2,0]);
+        assert_eq!(a.order["absent.exe"],1);
+        assert_eq!(a.order[&targets[1]],2);
+        assert!(a.pin_drag(ID_APP).is_none());
+        assert!(matches!(a.item_pointer(ItemPointer::Up((0.,0.),Some(ID_APP))),Some(Cmd::None)));
+        assert_eq!(a.source_folder(&[targets[0].clone(),targets[2].clone()]),None);
+        a.set_cat(Some(MY_APPS));
+        a.drop_on(ID_APP,ID_SEARCH);
+        assert_eq!(a.naming.as_ref().unwrap().len(),3);
+        assert!(matches!(a.right_click(ID_APP),Cmd::None));
+        a.escape();
+        a.set_cat(Some(CATS.len()));
+        a.folder_pins=false;
+        a.press(ID_APP,0.);
+        assert!(a.pin_drag(ID_APP).is_none());
+    }
+
+    #[test]
+    #[ignore="private desktop and process-local preferences only"]
+    fn folder_save_retry_and_limit() {
+        crate::desktop_tests::resource_test("apps::tests::folder_save_retry_and_limit",||{
+            let _desktop=crate::desktop_tests::Desktop::isolated();
+            let mut a=apps(&["Terminal","Editor"],&[]);
+            for i in 1..folders::LIMIT {a.overrides.insert(format!("other{i}.exe"),format!("folder:other{i}"));}
+            a.overrides.insert(a.apps[0].spec.clone(),"folder:Old".into());
+            a.sort_out();
+            a.set_cat(Some(MY_APPS));
+            a.rename_folder(&folders::spec("Old"));
+            a.char('新');
+            let path=categories_path();
+            crate::config::write_file(&path,b"{invalid").unwrap();
+            assert!(matches!(a.char('\r'),Cmd::None));
+            assert_eq!(std::fs::read(&path).unwrap(),b"{invalid");
+            assert!(a.naming.is_some() && a.query=="新");
+            let mut changed=a.overrides.clone();
+            changed.insert("another.exe".into(),"folder:Old".into());
+            crate::config::write_file(&path,&serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert!(matches!(a.char('\r'),Cmd::None));
+            assert_eq!(load_categories(),Some(changed));
+            crate::config::write_file(&path,&serde_json::to_vec(&a.overrides).unwrap()).unwrap();
+            assert!(matches!(a.char('\r'),Cmd::RenameFolder(old,new) if old==folders::spec("Old") && new==folders::spec("新")));
+            assert_eq!(a.folders.len(),folders::LIMIT);
+            a.name_folder(vec![a.apps[1].spec.clone()]);
+            a.char('多');
+            assert!(matches!(a.char('\r'),Cmd::None));
+            assert!(a.naming.is_some());
+            assert_eq!(load_categories(),Some(a.overrides));
+        });
     }
 
     #[test]

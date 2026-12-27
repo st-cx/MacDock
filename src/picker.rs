@@ -25,7 +25,20 @@ use crate::fan::Request;
 use crate::gfx::{self, Font, Surface};
 
 /// Posted to the dock when the picker closed a window: look at the app's windows again now.
+mod drag;
+mod pages;
+mod stills;
 pub const WM_DOCK_REFRESH: u32 = WM_APP + 41;
+pub const WM_DRAG_RAISE: u32 = WM_APP + 48;
+
+pub fn drag_open()->bool{is_open() && drag::OPEN_DRAG.load(Ordering::Acquire)}
+pub fn can_drag()->bool{running() && drag::READY.load(Ordering::Acquire)}
+pub fn raise_drag_target(h:HWND,pid:u32){
+    if pid==0 || !drag::held() || crate::shell::window_pid(h)!=pid ||
+        !unsafe{IsWindowVisible(h).as_bool()} || crate::game::on_game_display(h) || crate::fullscreen_rect(h).is_some(){return;}
+    if crate::stage::parked(h) && !crate::stage::reveal_for_drop(h,pid){return;}
+    crate::shell::bring_up(h);
+}
 const WM_PICK_SHOW: u32 = WM_APP + 1;
 const WM_PICK_HIDE: u32 = WM_APP + 2;
 
@@ -48,7 +61,7 @@ const RADIUS: f32 = 18.0;
 const CELL_R: f32 = 12.0;
 const CLOSE_R: f32 = 9.0; // the close button
 const RISE: f32 = 7.0; // it comes up this far as it fades in
-const MIN_SHRINK: f32 = 0.5; // cells shrink this far to fit a screen before windows are left out
+const MIN_SHRINK: f32 = 0.5; // stop shrinking here and use another page
 const OPEN_SECS: f32 = 0.145;
 const LINGER_SECS: f32 = 0.30; // off the picker this long and it closes
 const CHECK_SECS: f32 = 0.12; // how often the windows are looked at again (one closed? minimized?)
@@ -57,7 +70,7 @@ const CLOSING_SECS: f32 = 3.0; // a window asked to close stays dimmed this long
 static HWND_PICK: AtomicIsize = AtomicIsize::new(0);
 static OPEN: AtomicBool = AtomicBool::new(false);
 static KEY: Mutex<String> = Mutex::new(String::new());
-static PENDING: Mutex<Option<Request>> = Mutex::new(None);
+static PENDING: Mutex<Option<(Request,bool,Vec<pages::Choice>)>> = Mutex::new(None);
 
 fn post(msg: u32) {
     let h = HWND_PICK.load(Ordering::Relaxed);
@@ -100,12 +113,16 @@ impl Drop for Running {
 }
 
 /// Show this app's windows (replaces a picker already up).
-pub fn show(r: Request) {
+pub fn show(r: Request) {queue(r,false)}
+pub fn show_drag(r: Request) {queue(r,true)}
+fn queue(mut r:Request,dragging:bool) {
     if HWND_PICK.load(Ordering::Relaxed) == 0 {
         return;
     }
     *KEY.lock().unwrap() = r.key.clone();
-    *PENDING.lock().unwrap() = Some(r);
+    let wins=pages::choices(std::mem::take(&mut r.wins));
+    *PENDING.lock().unwrap() = Some((r,dragging,wins));
+    drag::OPEN_DRAG.store(dragging,Ordering::Release);
     OPEN.store(true, Ordering::Relaxed);
     post(WM_PICK_SHOW);
 }
@@ -128,6 +145,9 @@ pub fn open_for(key: &str) -> bool {
 
 struct Cell {
     hwnd: isize,
+    pid: u32,
+    iconic: bool,
+    grouped: bool,
     title: String,
     /// the title cut to the cell's width and rasterized (for the width it was last laid out at)
     text: Option<(u32, Pixmap)>,
@@ -153,6 +173,7 @@ struct Layout {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
+    Page(bool),
     Cell(usize),
     Close(usize),
 }
@@ -160,6 +181,9 @@ enum Hit {
 struct Picker {
     hwnd: HWND,
     cells: Vec<Cell>,
+    pages: pages::Pages,
+    stills: stills::Stills,
+    drag: Option<drag::Dwell>,
     icon: Option<Pixmap>,
     s: f32,
     pos: (i32, i32),  // the window at rest, screen px
@@ -195,7 +219,7 @@ thread_local! {
 }
 
 fn with<R>(f: impl FnOnce(&mut Picker) -> R) -> Option<R> {
-    STATE.with(|s| s.borrow_mut().as_mut().map(f))
+    STATE.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
 fn ease_out(x: f32) -> f32 {
@@ -316,7 +340,8 @@ fn still_for(pic: Pixmap, w: u32, h: u32, r: f32) -> Option<Pixmap> {
 impl Picker {
     fn cell_origin(&self, i: usize) -> (f32, f32) {
         let (px, py, _, _) = self.lay.panel;
-        (px + PANEL_PAD * self.s + i as f32 * self.lay.cell_w, py + PANEL_PAD * self.s)
+        let spare=self.pages.cap.saturating_sub(self.cells.len()) as f32*0.5;
+        (px + PANEL_PAD * self.s + (i as f32+spare) * self.lay.cell_w, py + PANEL_PAD * self.s)
     }
 
     /// The centre of cell i's close button, window px.
@@ -327,6 +352,7 @@ impl Picker {
 
     /// What is under a window point: a cell, or its close button.
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if let Some(hit)=self.page_hit(x,y){return Some(hit);}
         (0..self.cells.len()).find_map(|i| {
             let (cx, cy) = self.cell_origin(i);
             if x < cx || x >= cx + self.lay.cell_w || y < cy || y >= cy + self.lay.cell_h {
@@ -334,7 +360,7 @@ impl Picker {
             }
             let (bx, by) = self.close_centre(i);
             let r = (CLOSE_R + 2.0) * self.s;
-            Some(if (x - bx).powi(2) + (y - by).powi(2) <= r * r { Hit::Close(i) } else { Hit::Cell(i) })
+            Some(if self.drag.is_none() && (x - bx).powi(2) + (y - by).powi(2) <= r * r { Hit::Close(i) } else { Hit::Cell(i) })
         })
     }
 
@@ -349,7 +375,7 @@ impl Picker {
         self.thumbs_at = None;
     }
 
-    fn start(&mut self, r: Request) {
+    fn start(&mut self, r: Request, mut wins:Vec<pages::Choice>) {
         // one already up goes first, and off the screen: the glass is made from what is on screen under it
         let was_up = !self.cells.is_empty();
         self.drop_thumbs();
@@ -357,27 +383,27 @@ impl Picker {
         if was_up {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
-                let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                if self.drag.is_none() && crate::backdrop::PANEL_LIVE.load(Ordering::Relaxed){
+                    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                }
             }
         }
         let s = r.scale.max(0.5);
         (self.s, self.motion, self.dock, self.anchor, self.monitor, self.icon, self.side) = (s, r.motion, r.dock, r.anchor, r.monitor, r.icon, r.side);
-        let wins: Vec<(isize, String)> = r.wins.into_iter().filter(|(h, _)| unsafe { IsWindow(hwnd_of(*h)) }.as_bool()).collect();
+        wins.retain(pages::Choice::live);
         if wins.is_empty() {
             self.finish();
             return;
         }
-        let (n, pos, size, lay) = layout(wins.len(), s, self.anchor, self.monitor, self.side);
+        let (n, pos, size, lay) = pages::plan(wins.len(), s, self.anchor, self.monitor, self.side);
         (self.pos, self.size, self.lay) = (pos, size, lay);
-        self.under = gfx::capture_screen(pos.0, pos.1, size.0, size.1).map(|mut p| {
+        self.under = (self.drag.is_none() && crate::backdrop::PANEL_LIVE.load(Ordering::Relaxed))
+            .then(||gfx::capture_screen(pos.0,pos.1,size.0,size.1)).flatten().map(|mut p| {
             gfx::blur(&mut p, 30.0 * s);
             p
         });
-        self.cells = wins
-            .into_iter()
-            .take(n)
-            .map(|(hwnd, title)| Cell { hwnd, title, text: None, thumb: None, src: (0, 0), still: None, closing: None })
-            .collect();
+        self.stills=Default::default();
+        self.setup_page(wins,n);
         for i in 0..self.cells.len() {
             self.picture(i);
         }
@@ -400,7 +426,6 @@ impl Picker {
     /// when it was minimized (DWM has only the minimized window's title-bar stub to show for it).
     fn picture(&mut self, i: usize) {
         let h = hwnd_of(self.cells[i].hwnd);
-        let (_, _, bw, bh) = self.lay.thumb;
         let c = &mut self.cells[i];
         if let Some(t) = c.thumb.take() {
             unsafe {
@@ -409,10 +434,10 @@ impl Picker {
         }
         c.still = None;
         self.thumbs_at = None;
-        if unsafe { IsIconic(h) }.as_bool() {
-            c.still = crate::genie::window_picture(h, (bw.max(bh) as u32).saturating_mul(2)).and_then(|p| still_for(p, bw as u32, bh as u32, 5.0 * self.s));
-            return;
-        }
+        c.iconic=unsafe{IsIconic(h).as_bool()};
+        self.stills.invalidate();
+        self.stills.prepare(c,self.s);
+        if c.iconic {return;}
         unsafe {
             let Ok(t) = DwmRegisterThumbnail(self.hwnd, h) else { return };
             match DwmQueryThumbnailSourceSize(t) {
@@ -485,10 +510,18 @@ impl Picker {
         }
         self.drop_thumbs();
         self.cells.clear();
+        self.pages=Default::default();
+        self.stills=Default::default();
+        // The compositor retains a copy of a hidden layered window.
+        if self.surface.is_some() && !self.hwnd.is_invalid(){
+            if let Some(blank)=Surface::new(1,1){blank.present_alpha(self.hwnd, self.pos.0,self.pos.1,0);}
+        }
         (self.surface, self.glass, self.under, self.icon) = (None, None, None, None);
         self.closing = false;
+        self.drag=None;
         // a newer request may already be waiting to be shown
         if PENDING.lock().unwrap().is_none() {
+            drag::OPEN_DRAG.store(false,Ordering::Release);
             OPEN.store(false, Ordering::Relaxed);
         }
     }
@@ -526,7 +559,7 @@ impl Picker {
         let mut i = 0;
         while i < self.cells.len() {
             let h = hwnd_of(self.cells[i].hwnd);
-            if !unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() } {
+            if crate::shell::window_pid(h)!=self.cells[i].pid || !unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() } {
                 if let Some(t) = self.cells.remove(i).thumb {
                     unsafe {
                         let _ = DwmUnregisterThumbnail(t);
@@ -539,7 +572,7 @@ impl Picker {
                 changed = true;
             }
             let iconic = unsafe { IsIconic(h) }.as_bool();
-            if iconic == self.cells[i].thumb.is_some() {
+            if iconic != self.cells[i].iconic || (iconic && self.cells[i].grouped != crate::stage::marked_for_switch(h,self.cells[i].pid)) {
                 self.picture(i);
                 changed = true;
             }
@@ -557,10 +590,9 @@ impl Picker {
             unsafe {
                 let _ = PostMessageW(hwnd_of(self.dock), WM_DOCK_REFRESH, WPARAM(0), LPARAM(0));
             }
-            if self.cells.is_empty() {
-                self.finish();
-                return;
-            }
+            if self.pages.active(){self.turn(None);return;}
+            if self.cells.is_empty(){self.finish();return;}
+            self.reset_gesture(true);
             self.relayout();
         } else if changed {
             self.thumbs_at = None;
@@ -571,7 +603,7 @@ impl Picker {
     /// The row got shorter: the same cells in a narrower panel, in the same window (so the glass still has the
     /// screen behind it to show).
     fn relayout(&mut self) {
-        let (_, _, _, lay) = layout(self.cells.len(), self.s, self.anchor, self.monitor, self.side);
+        let (_, _, _, lay) = pages::plan(self.cells.len(), self.s, self.anchor, self.monitor, self.side);
         let m = (MARGIN * self.s).ceil();
         let ((wx, wy), _) = place(lay.panel.2, lay.panel.3, m, self.s, self.anchor, self.monitor, self.side);
         // the new panel, in the window as it stands
@@ -579,13 +611,14 @@ impl Picker {
         let fits = panel.0 >= 0.0 && panel.1 >= 0.0 && panel.0 + panel.2 <= self.size.0 as f32 && panel.1 + panel.3 <= self.size.1 as f32;
         if !fits || lay.cell_w != self.lay.cell_w {
             // cells that had been shrunk to fit grow back: a new window, with the screen behind it read again
-            let wins: Vec<(isize, String)> = self.cells.iter().map(|c| (c.hwnd, c.title.clone())).collect();
+            let wins = self.cells.iter().map(|c| pages::Choice{key:c.hwnd,pid:c.pid,title:c.title.clone()}).collect();
             let r = Request {
-                key: KEY.lock().unwrap().clone(), wins, icon: self.icon.take(), anchor: self.anchor, monitor: self.monitor,
+                key: KEY.lock().unwrap().clone(), wins:Vec::new(), icon: self.icon.take(), anchor: self.anchor, monitor: self.monitor,
                 scale: self.s, motion: false, dock: self.dock, side: self.side,
             };
             let motion = self.motion;
-            self.start(r);
+            self.start(r,wins);
+            self.reset_gesture(true);
             self.motion = motion;
             return;
         }
@@ -606,6 +639,7 @@ impl Picker {
         let dt = now.duration_since(self.last).as_secs_f32().min(0.05);
         self.last = now;
         let mut moving = false;
+        if !self.closing && self.stills.update(&mut self.cells,self.lay,self.s){self.drawn=false;}
         if self.closing {
             self.open = (self.open - dt / (OPEN_SECS * 0.7)).max(0.0);
             if self.open <= 0.0 {
@@ -640,6 +674,26 @@ impl Picker {
             }
         }
         let hover = if self.closing || self.open < 0.6 { None } else { self.hit((p.x - self.pos.0) as f32, (p.y - self.pos.1) as f32) };
+        let mut over=false;
+        if self.drag.is_some(){
+            if !drag::held(){self.finish();return;}
+            over=drag::inside() && self.unlocked(p);
+            if self.dwell_page(if over{hover}else{None},now){return;}
+        }
+        if let Some(drag)=self.drag.as_mut(){
+            let target=match hover{
+                Some(Hit::Cell(i)) if over=>self.cells.get(i).map(|c|(c.hwnd,c.pid)),
+                _=>None,
+            };
+            if let Some((raw,pid))=drag.poll(now,target){
+                let dock=self.dock;
+                self.finish();
+                if crate::shell::window_pid(hwnd_of(raw))==pid {
+                    unsafe{let _=PostMessageW(hwnd_of(dock),WM_DRAG_RAISE,WPARAM(raw as usize),LPARAM(pid as isize));}
+                }
+                return;
+            }
+        }
         if hover != self.hover {
             self.hover = hover;
             self.drawn = false;
@@ -684,6 +738,7 @@ impl Picker {
             None => pm.fill(Color::TRANSPARENT),
         }
         let id = Transform::identity();
+        self.draw_pages(pm);
         for (i, c) in self.cells.iter().enumerate() {
             let (cx, cy) = self.cell_origin(i);
             let hovered = matches!(self.hover, Some(Hit::Cell(h)) | Some(Hit::Close(h)) if h == i);
@@ -698,7 +753,12 @@ impl Picker {
                 let pp = PixmapPaint { opacity: fade, ..Default::default() };
                 pm.draw_pixmap((cx + (CELL_PAD + 3.0) * s).round() as i32, ty.round() as i32, t.as_ref(), &pp, id, None);
             }
-            if hovered {
+            if hovered && self.drag.is_some(){
+                if let Some(bar)=gfx::rrect(cx+5.*s,cy+2.*s,self.lay.cell_w-10.*s,3.*s,1.5*s){
+                    pm.fill_path(&bar,&paint_rgba(96,224,184,255),FillRule::Winding,id,None);
+                }
+            }
+            if hovered && self.drag.is_none() {
                 // the close button: red under the pointer, as in a title bar
                 let (bx, by) = self.close_centre(i);
                 let on = self.hover == Some(Hit::Close(i));
@@ -747,15 +807,27 @@ impl Picker {
                     }
                 }
             }
+            self.stills.badge(pm,c,(bx,by,tw,th),s,fade);
+        }
+    }
+
+    fn pointer(&mut self,x:f32,y:f32){
+        if self.closing || self.open<1. || self.cells.is_empty() || self.drag.is_some(){return;}
+        let hit=self.hit(x,y);
+        if hit!=self.hover{
+            self.hover=hit;
+            self.drawn=false;
+            self.render();
         }
     }
 
     /// A click (left: `close` false, wheel button: true) at a window point.
     fn click(&mut self, x: f32, y: f32, close: bool) {
-        if self.closing || self.cells.is_empty() {
+        if self.drag.is_some() || self.closing || self.cells.is_empty() {
             return;
         }
         match (self.hit(x, y), close) {
+            (Some(Hit::Page(next)),_)=>{if !close{self.turn(Some(next));}}
             (Some(Hit::Close(i)), _) | (Some(Hit::Cell(i)), true) => {
                 // WM_CLOSE, as its own close button sends: an app with unsaved work asks first, and then stays
                 crate::shell::close(hwnd_of(self.cells[i].hwnd));
@@ -764,7 +836,7 @@ impl Picker {
             }
             (Some(Hit::Cell(i)), false) => {
                 unsafe {
-                    let _ = PostMessageW(hwnd_of(self.dock), crate::fan::WM_FAN_PICK, WPARAM(self.cells[i].hwnd as usize), LPARAM(0));
+                    let _ = PostMessageW(hwnd_of(self.dock), crate::fan::WM_FAN_PICK, WPARAM(self.cells[i].hwnd as usize), LPARAM(self.cells[i].pid as isize));
                 }
                 self.close();
             }
@@ -778,8 +850,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_PICK_SHOW => {
             let r = PENDING.lock().unwrap().take();
-            if let Some(r) = r {
-                with(|p| p.start(r));
+            if let Some((r,dragging,wins)) = r {
+                with(|p| { p.drag=dragging.then(drag::Dwell::default);p.start(r,wins); });
             }
             return LRESULT(0);
         }
@@ -788,16 +860,22 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONUP => {
-            let (x, y) = at();
-            with(|p| p.click(x, y, false));
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP => {
+            let (x,y)=at();
+            let down=matches!(msg,WM_LBUTTONDOWN|WM_MBUTTONDOWN);
+            with(|p|p.button(down,x,y,matches!(msg,WM_MBUTTONDOWN|WM_MBUTTONUP)));
             return LRESULT(0);
         }
-        WM_MBUTTONUP => {
-            let (x, y) = at();
-            with(|p| p.click(x, y, true));
+        WM_MOUSEMOVE => {
+            let (x,y)=at();
+            with(|p|p.pointer(x,y));
             return LRESULT(0);
         }
+        WM_MOUSEWHEEL => {
+            with(|p|p.scroll_page((wp.0>>16) as i16 as i32));
+            return LRESULT(0);
+        }
+        WM_CANCELMODE | WM_CAPTURECHANGED => {with(|p|p.pages.pressed=None);}
         _ => {}
     }
     DefWindowProcW(h, msg, wp, lp)
@@ -807,7 +885,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 pub fn start() {
     let _ = std::thread::Builder::new().name("picker".into()).spawn(|| unsafe {
         // a minimized window's snapshot is decoded with WIC
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        let ole=drag::OleSession::new();
         let hinst = GetModuleHandleW(None).unwrap();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -826,11 +904,12 @@ pub fn start() {
         let now = Instant::now();
         STATE.with(|st| {
             *st.borrow_mut() = Some(Picker {
-                hwnd, cells: Vec::new(), icon: None, s: 1.0, pos: (0, 0), size: (1, 1), lay: Layout::default(), anchor: RECT::default(),
+                hwnd, pages:Default::default(), stills:Default::default(), drag:None,cells: Vec::new(), icon: None, s: 1.0, pos: (0, 0), size: (1, 1), lay: Layout::default(), anchor: RECT::default(),
                 monitor: RECT::default(), side: 0, under: None, glass: None, open: 0.0, closing: false, motion: true, hover: None, off_since: None,
                 last: now, checked: now, dock: 0, surface: None, drawn: false, thumbs_at: None, keep: None,
             })
         });
+        let _drag=ole.as_ref().and_then(|_|drag::Registration::new(hwnd));
         let _running = Running::new(hwnd); // until this thread ends, however it ends
         let open = || with(|p| !p.cells.is_empty()).unwrap_or(false);
         let mut msg = MSG::default();
@@ -931,7 +1010,7 @@ mod tests {
     }
 
     #[test]
-    fn many_windows_shrink_the_cells_and_then_drop_out() {
+    fn many_windows_shrink_until_the_paging_threshold() {
         let s = 1.5;
         // nine cells do not fit 1920 px at full size (9 x 312): they shrink, all nine stay
         let (n, pos, _, lay) = layout(9, s, icon_at(900), MON, 0);
@@ -940,7 +1019,7 @@ mod tests {
         assert!(pos.0 as f32 + lay.panel.0 + lay.panel.2 <= 1920.0);
         // the picture box shrinks with the cell
         assert!(lay.thumb.3 < THUMB_H * s);
-        // far too many: the cells stop at half size and the rest are left out
+        // far too many: the first row stops at half size and pages::plan paginates it
         let (n, _, _, lay) = layout(40, s, icon_at(900), MON, 0);
         assert!(n < 40 && n >= 10, "n {n}");
         assert!(lay.cell_w >= (CELL_W * s * MIN_SHRINK).floor());
@@ -976,7 +1055,7 @@ mod tests {
         assert_eq!(fit_box(1.0, 2.0, 200.0, 100.0, 0.0, 0.0), (1.0, 2.0, 200.0, 100.0));
     }
 
-    fn picker(n: usize, s: f32) -> Picker {
+    pub(super) fn picker(n: usize, s: f32) -> Picker {
         picker_at(n, s, icon_at(900), 0)
     }
 
@@ -984,10 +1063,10 @@ mod tests {
         let (_, pos, size, lay) = layout(n, s, anchor, MON, side);
         let now = Instant::now();
         let cells = (0..n)
-            .map(|i| Cell { hwnd: 0, title: format!("Window {} - a rather long title to cut short", i + 1), text: None, thumb: None, src: (0, 0), still: None, closing: None })
+            .map(|i| Cell { hwnd: 0, pid:0,iconic:false,grouped:false,title: format!("Window {} - a rather long title to cut short", i + 1), text: None, thumb: None, src: (0, 0), still: None, closing: None })
             .collect();
         Picker {
-            hwnd: HWND::default(), cells, icon: None, s, pos, size, lay, anchor, monitor: MON, side, under: None, glass: None,
+            hwnd: HWND::default(), pages:Default::default(), stills:Default::default(), drag:None,cells, icon: None, s, pos, size, lay, anchor, monitor: MON, side, under: None, glass: None,
             open: 1.0, closing: false, motion: true, hover: None, off_since: None, last: now, checked: now, dock: 0, surface: None,
             drawn: false, thumbs_at: None, keep: None,
         }
@@ -1031,6 +1110,17 @@ mod tests {
         assert!(p.pointer_near(at), "the picker would close under a resting pointer");
         // elsewhere outside the new panel is still away
         assert!(!p.pointer_near(POINT { x: 300, y: 1050 }));
+    }
+
+    #[test]
+    fn drop_preview_never_closes_or_activates_its_cell(){
+        let mut p=picker(2,1.);
+        let (x,y)=p.close_centre(0);
+        assert_eq!(p.hit(x,y),Some(Hit::Close(0)));
+        p.drag=Some(drag::Dwell::default());
+        assert_eq!(p.hit(x,y),Some(Hit::Cell(0)));
+        p.click(x,y,true);
+        assert!(p.cells[0].closing.is_none());
     }
 
     #[test]

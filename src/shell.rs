@@ -558,7 +558,7 @@ pub fn observe_placement(h: HWND) {
     }
 }
 
-fn maximized_on_restore(h: HWND) -> bool {
+pub(crate) fn maximized_on_restore(h: HWND) -> bool {
     let Some(wp) = placement(h) else {return false};
     let previous = ZOOMED.lock().unwrap_or_else(|e|e.into_inner()).remove(&(h.0 as isize));
     wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 ||
@@ -566,9 +566,14 @@ fn maximized_on_restore(h: HWND) -> bool {
 }
 
 pub fn minimize(h: HWND) {
+    let _ = try_minimize(h);
+}
+
+/// Return queue acceptance, not completion. The owner thread can be busy.
+pub(crate) fn try_minimize(h: HWND) -> bool {
     observe_placement(h);
     unsafe {
-        let _ = PostMessageW(h, WM_SYSCOMMAND, windows::Win32::Foundation::WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+        PostMessageW(h, WM_SYSCOMMAND, windows::Win32::Foundation::WPARAM(SC_MINIMIZE as usize), LPARAM(0)).is_ok()
     }
 }
 

@@ -181,12 +181,13 @@ struct View {
     cols: usize, cap: usize, began: Instant, moving: bool, preview: bool,
     names:std::collections::HashMap<GUID,String>, hover_space:Option<usize>, edit:Option<(usize,Vec<u16>)>,
     exiting:Option<Action>, controls: Vec<(RECT,Action)>,
+    search_down:bool, search_hot:bool,
     ids: Vec<GUID>, current: GUID, first:usize, layout:Vec<(GUID,HWND,u32)>,
     minis:Vec<(GUID,RECT,Option<Thumb>)>, ghost:Option<DragPreview>,
     drag:Option<(usize,i32,i32,bool)>, failed:bool,
 }
 #[derive(Clone,Copy)]
-enum Action { Remove(GUID,GUID), Dismiss, Space(usize), New, Scroll(i32), Pick(HWND,u32), Cancel, Keys(&'static [u8]), Page(i32) }
+enum Action { Search, Remove(GUID,GUID), Dismiss, Space(usize), New, Scroll(i32), Pick(HWND,u32), Cancel, Keys(&'static [u8]), Page(i32) }
 fn rect(x:i32,y:i32,w:i32,h:i32)->RECT { RECT{left:x,top:y,right:x+w,bottom:y+h} }
 fn width(r:RECT)->i32 { r.right-r.left }
 fn height(r:RECT)->i32 { r.bottom-r.top }
@@ -259,6 +260,21 @@ fn control_center(screen:RECT, u:i32) -> i32 {
     center
 }
 
+// Keep the shortcut legible on narrow displays without covering desktop
+// thumbnails, including the scroll arrows at each end of the strip.
+fn search_slot(room:i32,u:i32)->Option<(RECT,i32)> {
+    let (w,reserved)=match room {
+        650..=i32::MAX=>(132,304),
+        448..=649=>(52,144),
+        _=>return None,
+    };
+    Some((rect(16*u,32*u,w*u,38*u),reserved))
+}
+
+fn search_shortcut(key:usize, flags:isize, ctrl:bool, enabled:bool)->bool {
+    enabled && ctrl && key==0x46 && flags & ((1<<29)|(1<<30)) == 0
+}
+
 impl View {
     fn manage(&mut self,key:usize)->Option<Action>{
         let i=self.hover_space?;
@@ -309,7 +325,11 @@ impl View {
         self.controls.retain(|(_,a)|matches!(a,Action::Page(_)));
         let u=self.scale;
         let mid=control_center(self.screen,u);
-        let room=2*mid.min(width(self.screen)-mid)/u;
+        let mut room=2*mid.min(width(self.screen)-mid)/u;
+        if let Some((r,reserved))=search_slot(room,u).filter(|_|crate::switcher::search_enabled()){
+            self.controls.push((r,Action::Search));
+            room-=reserved;
+        }
         let n=self.ids.len();
         if n==0 {
             for (i,k) in [Action::Keys(&[0x5b,0x11,0x25]),Action::Cancel,Action::Keys(&[0x5b,0x11,0x27]),Action::New].into_iter().enumerate(){
@@ -489,6 +509,25 @@ impl View {
                     panel(&mut pm,rect(center-65*u,83*u,130*u,22*u),5.,[58,99,145,255]);
                 }
                 label(&mut pm,&title,center,94*u,12*u,126*u);
+            } else if matches!(action,Action::Search) {
+                let fill=match (self.search_down,self.search_hot) {
+                    (true,true)=>[53,128,217,225],
+                    (_,true)=>[128,188,255,118],
+                    _=>[164,209,255,54],
+                };
+                panel(&mut pm,*r,16.*u as f32,fill);
+                let caption=format!("{}  Ctrl+F",crate::i18n::t("Search windows"));
+                let font=gfx::Font{face:gfx::ui_face(),px:12*u,weight:500};
+                let limit=width(*r)-8*u;
+                let mid=(r.top+r.bottom)/2;
+                if width(*r)<100*u {
+                    label(&mut pm,"Ctrl+F",center,mid,12*u,limit);
+                } else if gfx::smooth_text_width(&caption,font)<=limit as f64 {
+                    label(&mut pm,&caption,center,mid,12*u,limit);
+                } else {
+                    label(&mut pm,crate::i18n::t("Search windows"),center,mid-7*u,12*u,limit);
+                    label(&mut pm,"Ctrl+F",center,mid+8*u,10*u,limit);
+                }
             } else {
                 let text=match action { Action::New=>"+",Action::Cancel=>"桌面",Action::Scroll(-1)|Action::Page(-1)|Action::Keys([_,_,0x25])=>"‹",_=>"›" };
                 panel(&mut pm,*r,15.*u as f32,if hot {[80,175,230,190]} else {[255,255,255,39]});
@@ -586,8 +625,15 @@ impl View {
             WM_CLOSE|WM_DISPLAYCHANGE|WM_DPICHANGED=>return Some(Action::Cancel),
             WM_ACTIVATE if wp&65535==0=>return Some(Action::Cancel),
             WM_CAPTURECHANGED|WM_CANCELMODE=>{
-                if self.drag.take().is_some(){self.ghost=None;unsafe{if msg==WM_CANCELMODE{let _=ReleaseCapture();}}self.draw();}
+                let cancel_search=std::mem::take(&mut self.search_down);
+                self.search_hot=false;
+                if self.drag.take().is_some() || cancel_search {
+                    self.ghost=None;
+                    if msg==WM_CANCELMODE {unsafe{let _=ReleaseCapture();}}
+                    self.draw();
+                }
             }
+            WM_MOUSEWHEEL | WM_RBUTTONUP if self.search_down=>{}
             WM_RBUTTONUP if self.drag.is_none() && self.edit.is_none()=>{
                 let (x,y)=(lp as i16 as i32,(lp>>16) as i16 as i32);
                 if self.preview {self.preview=false;}
@@ -610,6 +656,31 @@ impl View {
             }
             WM_LBUTTONDOWN|WM_MOUSEMOVE|WM_LBUTTONUP=>{
                 let (x,y)=(lp as i16 as i32,(lp>>16) as i16 as i32);
+                let hit=|v:&Self,x,y|v.controls.iter().position(|(r,_)|inside(*r,x,y));
+                let target=hit(self,x,y).map(|i|self.controls[i].1);
+                let previous_hot=self.search_hot;
+                // Match down and up, including capture loss. A release from
+                // another control must never open search or select a window.
+                if self.drag.is_none() {
+                    let over=matches!(target,Some(Action::Search));
+                    self.search_hot=over;
+                    if msg==WM_LBUTTONDOWN && over {
+                        self.search_down=true;
+                        self.hover_space=None;
+                        unsafe {let _=SetCapture(self.hwnd);}
+                        if !self.moving {self.draw();}
+                        return None;
+                    }
+                    if msg==WM_LBUTTONUP && (self.search_down || over) {
+                        let pressed=std::mem::take(&mut self.search_down);
+                        if pressed {unsafe{let _=ReleaseCapture();}}
+                        if pressed && over && crate::switcher::search_enabled(){return Some(Action::Search);}
+                        if !self.moving {self.draw();}
+                        return None;
+                    }
+                    if (self.preview || self.search_down) && previous_hot!=over && !self.moving {self.draw();}
+                    if self.search_down {return None;}
+                }
                 if let Some(r)=self.zoom(){
                     if msg==WM_LBUTTONUP {
                         if inside(r,x,y){return self.pick(self.selected);}
@@ -619,11 +690,12 @@ impl View {
                     return None;
                 }
                 let card=self.cards.iter().position(|c|inside(c.end,x,y));
-                let hit=|v:&Self,x,y|v.controls.iter().position(|(r,_)|inside(*r,x,y));
-                let target=hit(self,x,y).map(|i|self.controls[i].1);
                 if msg==WM_MOUSEMOVE && self.drag.is_none(){
                     let hover=if let Some(Action::Space(i))=target {Some(i)}else{None};
-                    if self.hover_space!=hover {self.hover_space=hover;if !self.moving{self.draw();}}
+                    if self.hover_space!=hover || self.search_hot!=previous_hot {
+                        self.hover_space=hover;
+                        if !self.moving && card.is_none_or(|i| self.selected==self.page*self.cap+i) { self.draw(); }
+                    }
                 }
                 if let Some((i,a,b,active))=self.drag {
                     if msg==WM_LBUTTONUP {
@@ -668,8 +740,11 @@ impl View {
                     } else if !self.moving {self.select(idx);}
                 }
             }
-            WM_KEYDOWN if self.drag.is_some() && wp!=27=>{}
+            WM_KEYDOWN if (self.drag.is_some() || self.search_down) && wp!=27=>{}
             WM_KEYDOWN=>{
+                if wp==0x46 && search_shortcut(wp,lp,
+                    unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(17)<0},
+                    crate::switcher::search_enabled()) {return Some(Action::Search);}
                 if (wp==32 || wp==27 && self.preview) && !self.cards.is_empty() {
                     if lp & (1<<30)==0 {
                         self.hover_space=None;
@@ -768,6 +843,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT {
             close();
             if let Some(id)=dest {let _=Spaces::read().and_then(|s|s.switch(id));}
             match action {
+                Action::Search=>crate::push(crate::Ev::WindowSearch),
                 Action::Pick(win,pid) if pid!=0 && shell::window_pid(win)==pid => crate::push(crate::Ev::OverviewPick(win,pid)),
                 Action::Remove(id,base) if id!=base=>{
                     if MessageBoxW(HWND::default(),w!("移除此桌面？其中的窗口将转到当前桌面。"),w!("桌面概览"),MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES {
@@ -822,7 +898,7 @@ pub fn open(){
             WS_POPUP,screen.left,screen.top,w,h,HWND::default(),HMENU::default(),inst,None) else{return};
         let mut v=View{hwnd,screen,scale:s,surface,wallpaper,windows,cards:vec![],selected:0,page:0,preview:false,cols:1,
             cap:((w/(270*s)).max(1)*((h-160*s)/(190*s)).max(1)).clamp(1,12) as usize,
-            began:Instant::now(),moving:crate::flyout::motion(),names:api.as_ref().map(Spaces::names).unwrap_or_default(),hover_space:None,edit:None,exiting:None,controls:vec![],ids,current,first,layout,minis:vec![],drag:None,ghost:None,failed:false};
+            began:Instant::now(),moving:crate::flyout::motion(),names:api.as_ref().map(Spaces::names).unwrap_or_default(),hover_space:None,edit:None,exiting:None,controls:vec![],search_down:false,search_hot:false,ids,current,first,layout,minis:vec![],drag:None,ghost:None,failed:false};
         v.load();
         // The main DWM-paced frame loop drives entry and exit.
         VIEW.with(|c| *c.borrow_mut()=Some(v));
@@ -976,6 +1052,87 @@ mod tests{
             let _=DestroyWindow(h);
         }
     }
+    #[test]
+    fn search_shortcut_requires_a_fresh_ctrl_f() {
+        assert!(search_shortcut(0x46,0,true,true));
+        assert!(!search_shortcut(0x46,1<<30,true,true));
+        assert!(!search_shortcut(0x46,1<<29,true,true));
+        assert!(!search_shortcut(0x46,0,false,true));
+        assert!(!search_shortcut(0x46,0,true,false));
+        for key in [0x57,0x51,0x09,0x1b] {
+            assert!(!search_shortcut(key,0,true,true));
+        }
+    }
+
+    #[test]
+    fn search_controls_fit_beside_virtual_desktops() {
+        for u in 1..=4 {
+            for room in [400,446,448,512,648,650,768,1024,1280,1920,3440] {
+                let Some((button,reserved))=search_slot(room,u) else {
+                    assert!(room<448);
+                    continue;
+                };
+                let mid=room*u/2;
+                let count=((room-reserved-112)/144).clamp(1,8);
+                let left_arrow=mid-(count*144+44)*u/2-34*u;
+                assert!(button.right<=left_arrow && button.right<=mid-144*u);
+                assert!(button.left>=0 && button.top>=0 && button.bottom<=108*u);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic hidden HWND on an isolated desktop, no real input"]
+    fn search_entry_requires_a_matching_click() {
+        let _desktop=crate::desktop_tests::Desktop::isolated();
+        let hwnd=unsafe {
+            CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW,w!("STATIC"),w!("搜索测试"),
+                WS_POPUP,0,0,768,600,HWND::default(),HMENU::default(),None,None).unwrap()
+        };
+        struct Cleanup(HWND);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::switcher::search_host(self.0,false);
+                unsafe { let _=DestroyWindow(self.0); }
+            }
+        }
+        let _cleanup=Cleanup(hwnd);
+        crate::switcher::search_host(hwnd,true);
+        let mut v=View {
+            hwnd,screen:rect(0,0,768,600),scale:1,surface:gfx::Surface::new(768,600).unwrap(),
+            wallpaper:None,windows:vec![],cards:vec![],selected:0,page:0,cols:1,cap:6,
+            began:Instant::now(),moving:false,preview:false,names:Default::default(),
+            hover_space:None,edit:None,exiting:None,controls:vec![],search_down:false,
+            search_hot:false,ids:vec![],current:GUID::zeroed(),first:0,layout:vec![],
+            minis:vec![],ghost:None,drag:None,failed:false,
+        };
+        v.strip();
+        let r=v.controls.iter().find(|(_,a)|matches!(a,Action::Search)).unwrap().0;
+        let pos=(r.left+10) as isize|(((r.top+10) as isize)<<16);
+        let out=400|(250<<16);
+        assert!(v.event(WM_LBUTTONUP,0,pos).is_none());
+        for msg in [WM_CANCELMODE,WM_CAPTURECHANGED] {
+            assert!(v.event(WM_LBUTTONDOWN,1,pos).is_none());
+            assert!(v.search_down);
+            v.event(msg,0,0);
+            assert!(!v.search_down);
+            assert!(v.event(WM_LBUTTONUP,0,pos).is_none());
+        }
+        v.event(WM_LBUTTONDOWN,1,pos);
+        v.event(WM_MOUSEMOVE,1,out);
+        assert!(!v.search_hot);
+        assert!(v.event(WM_LBUTTONUP,0,out).is_none());
+        v.event(WM_LBUTTONDOWN,1,pos);
+        assert!(matches!(v.event(WM_LBUTTONUP,0,pos),Some(Action::Search)));
+        assert!(!v.search_down);
+        v.event(WM_LBUTTONDOWN,1,pos);
+        crate::switcher::search_host(hwnd,false);
+        assert!(v.event(WM_LBUTTONUP,0,pos).is_none());
+        v.strip();
+        assert!(!v.controls.iter().any(|(_,a)|matches!(a,Action::Search)));
+        assert!(!unsafe{IsWindowVisible(hwnd)}.as_bool());
+    }
+
     #[test]
     fn overview_cards_fit_monitors(){
         for (w,h,u) in [(1920,1080,1),(1600,2560,2),(1280,720,1),(3840,2160,2)]{

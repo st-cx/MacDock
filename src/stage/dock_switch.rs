@@ -1,0 +1,435 @@
+//! Transfer a foreground selection without parking the source in the gap
+//! between ShowWindowAsync and the destination's first usable frames.
+//! All polling is bounded and stops when there is no selection in progress.
+use super::*;
+use std::time::Duration;
+use windows::Win32::Graphics::Gdi::GetUpdateRect;
+
+pub(super) const DIRECT: usize = 11;
+const LIMIT_TIME: Duration = Duration::from_millis(900);
+const VISIBLE_MIN: Duration = Duration::from_millis(34);
+const RESTORED_MIN: Duration = Duration::from_millis(115);
+
+thread_local! {
+    // WM_NULL is only a message-pump acknowledgement. It is not a paint
+    // notification. A sequence number never holds pointers into a Rail.
+    static ACKS: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+    static NEXT_ACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+unsafe extern "system" fn acknowledged(_: HWND, _: u32, key: usize, _: LRESULT) {
+    let _ = ACKS.try_with(|v| {
+        if let Ok(mut acks) = v.try_borrow_mut() {
+            if let Some(item) = acks.iter_mut().find(|(k, _)| *k == key) {
+                item.1 = true;
+            }
+        }
+    });
+}
+
+struct Ack(usize);
+impl Ack {
+    fn request(h: HWND) -> Option<Self> {
+        let key = NEXT_ACK.get().wrapping_add(1).max(1);
+        NEXT_ACK.set(key);
+        ACKS.with_borrow_mut(|a| a.push((key, false)));
+        let token = Self(key);
+        // SendMessageCallback returns immediately for a different GUI thread.
+        // The application and this thread keep pumping their messages.
+        unsafe { SendMessageCallbackW(h, WM_NULL, WPARAM(0), LPARAM(0), Some(acknowledged), key) }.ok()?;
+        Some(token)
+    }
+    fn ready(&self) -> bool {
+        ACKS.with_borrow(|a| a.iter().any(|&(k, ok)| k == self.0 && ok))
+    }
+}
+impl Drop for Ack {
+    fn drop(&mut self) {
+        let _ = ACKS.try_with(|v| v.borrow_mut().retain(|&(k, _)| k != self.0));
+    }
+}
+
+fn composition() -> Option<u64> {
+    let mut info = DWM_TIMING_INFO {
+        cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }.ok()?;
+    // vblank advances even if nothing new was composed. The global
+    // displayed-frame counter is still only a clock, never proof of a
+    // particular client's paint, so check its windows separately.
+    let stamp = info.cFrameDisplayed;
+    (stamp != 0).then_some(stamp)
+}
+
+#[derive(Default)]
+struct PaintGate {
+    bounds: Option<RECT>,
+    clean: Option<Instant>,
+    prior: Option<u64>,
+    samples: u8,
+}
+
+impl PaintGate {
+    fn sample(&mut self, now: Instant, bounds: RECT, dirty: bool, stamp: Option<u64>, restored: bool) -> bool {
+        if dirty || self.bounds != Some(bounds) {
+            *self = Self {
+                bounds: Some(bounds),
+                ..Default::default()
+            };
+        }
+        if dirty {
+            return false;
+        }
+        let from = *self.clean.get_or_insert(now);
+        if stamp.is_some() && stamp != self.prior {
+            self.prior = stamp;
+            self.samples = self.samples.saturating_add(1);
+        }
+        let elapsed = now.saturating_duration_since(from);
+        // Count distinct compositor ticks after the target pump has advanced.
+        // Some virtual displays report a frozen or missing DWM clock. Only
+        // fall back to elapsed time after a longer continuous clean interval.
+        let hold = if restored { RESTORED_MIN } else { VISIBLE_MIN };
+        elapsed >= hold && (self.samples >= 3 || elapsed >= Duration::from_millis(210))
+    }
+}
+
+pub(super) struct Direct {
+    pub(super) target: Id,
+    owned: bool,
+    restored: bool,
+    rescan: bool,
+    source: Option<Id>,
+    focus: bool,
+    start: Instant,
+    visible: Option<Instant>,
+    ack: Option<Ack>,
+    paint: PaintGate,
+    // Freeze the *existing* interrupted flight. Never allocate a new
+    // screenshot, make a second flight or run its old completion action.
+    cover: Option<Flight>,
+}
+
+impl Direct {
+    /// During a restore Explorer can report the old foreground again before
+    /// the actual target receives activation. A later user selection still
+    /// wins as soon as the target has taken over.
+    pub(super) fn prior_foreground(&self, h: HWND) -> bool {
+        self.visible.is_none() && self.source.is_some_and(|id| id.0 == h && id.valid())
+    }
+}
+
+fn presentable(h: HWND) -> bool {
+    unsafe {
+        if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0 {
+            let mut alpha = 255;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+            // Per-pixel UpdateLayeredWindow clients need not expose a global
+            // opacity. Do not assume failure means a transparent surface.
+            if GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                && flags.contains(LWA_ALPHA) && alpha < 224
+            {
+                return false;
+            }
+        }
+        let mut r = RECT::default();
+        GetClientRect(h, &mut r).is_ok() && width(r) > 0 && height(r) > 0
+    }
+}
+
+/// The top-level frame can be clean while the content HWND is still
+/// invalid. Look only at large, visible children and bound work even in a
+/// legacy UI with hundreds of controls. No messages to foreign WndProcs.
+pub(crate) fn dirty_client(h: HWND, area: RECT) -> bool {
+    struct Probe { left: u8, minimum: i64, dirty: bool }
+    unsafe extern "system" fn check(child: HWND, param: LPARAM) -> BOOL {
+        let p = &mut *(param.0 as *mut Probe);
+        p.left -= 1;
+        if IsWindowVisible(child).as_bool() && GetUpdateRect(child, None, false).as_bool() {
+            let mut r = RECT::default();
+            if GetClientRect(child, &mut r).is_ok() && i64::from(width(r)) * i64::from(height(r)) >= p.minimum {
+                p.dirty = true;
+            }
+        }
+        (!p.dirty && p.left > 0).into()
+    }
+    unsafe {
+        if !presentable(h) || GetUpdateRect(h, None, false).as_bool() {return true;}
+        if GetWindow(h, GW_CHILD).is_err() {return false;}
+        let mut p = Probe {left: 20, minimum: i64::from(width(area)) * i64::from(height(area)) / 6, dirty: false};
+        let _ = EnumChildWindows(h, Some(check), LPARAM(&mut p as *mut _ as isize));
+        p.dirty
+    }
+}
+
+fn ready(id: Id, screen: RECT) -> Option<RECT> {
+    if !id.valid() || id.marked() || !contains(screen, foreground_center(id.0)?) {
+        return None;
+    }
+    unsafe {
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(id.0, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok()
+            && cloaked != 0
+        {
+            return None;
+        }
+        let mut area = RECT::default();
+        GetWindowRect(id.0, &mut area).ok()?;
+        (width(area) >= 32 && height(area) >= 24).then_some(area)
+    }
+}
+
+pub(crate) fn switching() -> bool {
+    RAILS.with(|rails| {
+        rails
+            .try_borrow()
+            .is_ok_and(|r| r.iter().any(|v| v.direct.is_some()))
+    })
+}
+
+pub(crate) fn cancel_switch_for(h: HWND) {
+    with_rails_mut(|rail| {
+        if rail.direct.as_ref().is_some_and(|s| s.target.0 == h) {
+            rail.cancel_direct();
+        }
+    });
+}
+
+impl Rail {
+    pub(super) fn cancel_direct(&mut self) {
+        if self.direct.take().is_some() {
+            cancel(self.host, DIRECT);
+        }
+    }
+
+    fn direct_switch(&mut self, id: Id) -> bool {
+        self.begin_transfer(id, false)
+    }
+
+    /// Foreground changes without a Dock-owned restore (tray, app launch,
+    /// ordinary minimize, Alt+Tab) need the very same presentation gate.
+    pub(super) fn follow_transfer(&mut self, id: Id) {
+        if self.direct.is_none() {
+            self.begin_transfer(id, true);
+        }
+    }
+
+    fn begin_transfer(&mut self, id: Id, follow: bool) -> bool {
+        if self.blocked || !id.valid() {
+            return false;
+        }
+        if let Some(s) = self
+            .direct
+            .as_ref()
+            .filter(|s| s.target == id && frame_time().saturating_duration_since(s.start) < LIMIT_TIME)
+        {
+            return s.owned;
+        }
+        let known = self.groups.iter().flatten().any(|e| e.id == id);
+        let parked = known && id.marked();
+        if (parked || !known) && !unsafe { eligible(id.0) } {
+            return false;
+        }
+        if self.pair.as_ref().is_some_and(|p| p.contains(id.0)) {
+            return false;
+        }
+        let source=self.groups.first().and_then(|g|g.first()).map(|entry|entry.id);
+        let rescan=follow || !known || !self.engaged;
+        let restored=rescan || parked || unsafe { IsIconic(id.0).as_bool() };
+        let previous = self.direct.as_mut().and_then(|d| d.cover.take());
+        self.cancel_direct();
+        self.follow = None;
+        for t in [FOLLOW, RETURN, START, MOTION] {
+            cancel(self.host, t);
+        }
+        let mut old = self.flight.take().or(previous);
+        self.spare = None;
+        self.release_idle_surfaces();
+        if self.pair.is_some() {
+            self.end_pair(false);
+        }
+
+        // A sidebar flight may already have parked the source. On interruption,
+        // put its last real owner back under the cover if there is no visible
+        // application left. Ignore unrelated manually minimized windows.
+        if let Some(source) = old.as_ref().and_then(|f| f.outgoing) {
+            if source != id
+                && source.marked()
+                && !self.groups.iter().flatten().any(|e| {
+                    e.id.valid()
+                        && !e.id.marked()
+                        && unsafe { IsWindowVisible(e.id.0).as_bool() && !IsIconic(e.id.0).as_bool() }
+                })
+            {
+                if let Some(previous) = self.groups.iter().flatten().find(|e| e.id == source) {
+                    previous.restore();
+                }
+            }
+        }
+        if parked {
+            if let Some(group) = self.groups.iter().find(|g| g.iter().any(|e| e.id == id)) {
+                for entry in group.iter().rev() {
+                    entry.restore();
+                }
+            }
+        }
+
+        // Returning false delegates the actual restore to Genie or the
+        // shell. Keep the handoff alive independently: their first
+        // foreground event is often earlier than their first painted frame.
+        self.peek = None;
+        self.hot = None;
+        self.direct = Some(Direct {
+            target: id,
+            owned: parked,
+            restored,
+            rescan,
+            source,
+            focus: parked && !follow,
+            start: frame_time(),
+            visible: None,
+            ack: None,
+            paint: PaintGate::default(),
+            cover: old.take(),
+        });
+        self.direct_tick(unsafe { GetForegroundWindow() });
+        parked
+    }
+
+    pub(super) fn direct_tick(&mut self, mut foreground: HWND) {
+        let Some(mut s) = self.direct.take() else {
+            return;
+        };
+        cancel(self.host, DIRECT);
+        let now = frame_time();
+        let id = s.target;
+        if self.blocked || !id.valid() || now.saturating_duration_since(s.start) >= LIMIT_TIME {
+            // The foreground must never be parked on a timeout.
+            return;
+        }
+        let area = ready(id, self.screen);
+        if area.is_some() && s.focus {
+            s.focus = false;
+            #[cfg(test)]
+            let allowed = !stress::TESTING.get();
+            #[cfg(not(test))]
+            let allowed = true;
+            if allowed && foreground != id.0 {
+                shell::focus_window(id.0);
+                foreground = unsafe { GetForegroundWindow() };
+            }
+        }
+        if let Some(bounds) = area.filter(|_| foreground == id.0) {
+            if s.visible.is_none() {
+                s.visible = Some(now);
+                s.ack = Ack::request(id.0);
+            }
+            // Never trust IsIconic/foreground alone. On restoration, both
+            // can change before the first WM_PAINT or swap-chain present.
+            let dirty = s.ack.as_ref().is_some_and(|a| !a.ready())
+                || dirty_client(id.0, bounds);
+            if s.paint.sample(now, bounds, dirty, (!dirty).then(composition).flatten(), s.restored) {
+                // Only a cold activation needs to rebuild the inventory.
+                // Recheck focus after enumeration; the user may have picked
+                // a different group while obtaining window identities.
+                if s.rescan { self.scan(); }
+                #[cfg(test)]
+                let synthetic = stress::TESTING.get();
+                #[cfg(not(test))]
+                let synthetic = false;
+                if !synthetic && unsafe { GetForegroundWindow() } != id.0 { return; }
+                if !id.valid() || !select(&mut self.groups, id, false) {return;}
+                self.apply(false);
+                self.sync_sidebar();
+                return;
+            }
+        } else {
+            if s.visible.is_some() && foreground != id.0 {
+                return;
+            }
+            s.visible = None;
+            s.ack = None;
+            s.paint = PaintGate::default();
+        }
+        if unsafe { SetTimer(self.host, DIRECT, 13, None) } != 0 {
+            self.direct = Some(s);
+        }
+    }
+}
+
+/// true only for a Stage-owned restoration. Ordinary activation and
+/// application-initiated minimize/restore stay with the Dock and Genie.
+pub(crate) fn activate_from_dock(h: HWND) -> bool {
+    RAILS.with(|rails| {
+        let Ok(mut rails) = rails.try_borrow_mut() else {
+            return false;
+        };
+        if rails.is_empty() {
+            return false;
+        }
+        let id = Id(h, shell::window_pid(h));
+        if !id.valid() {
+            return false;
+        }
+        let owner = rails
+            .iter()
+            .position(|r| r.groups.iter().flatten().any(|e| e.id == id))
+            .or_else(|| {
+                use windows::Win32::Graphics::Gdi::{
+                    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
+                };
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONULL), &mut info) }
+                    .ok()
+                    .ok()?;
+                rails.iter().position(|r| r.screen == info.rcMonitor)
+            });
+        owner.is_some_and(|i| rails[i].direct_switch(id))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_and_elapsed_time_alone_cannot_park_the_source() {
+        let mut gate = PaintGate::default();
+        let base = Instant::now();
+        let a = rect(80, 120, 1200, 760);
+        let b = rect(0, 32, 2558, 1406);
+        let mut sample = |ms, area, dirty, frame| {
+            gate.sample(base + Duration::from_millis(ms), area, dirty, Some(frame), true)
+        };
+        for t in [0, 24, 40, 90, 140, 250] {
+            assert!(!sample(t, a, true, t));
+        }
+        assert!(!sample(260, a, false, 1));
+        assert!(!sample(310, a, false, 2));
+        // A maximize or a late invalidation restarts the settled interval.
+        assert!(!sample(420, b, false, 3));
+        assert!(!sample(540, b, false, 3));
+        assert!(!sample(550, b, false, 4));
+        assert!(sample(560, b, false, 5));
+        assert!(!sample(570, b, true, 6));
+        assert!(!sample(580, b, false, 7));
+    }
+    #[test]
+    fn slow_virtual_compositor_can_settle_but_never_with_a_dirty_window() {
+        let mut gate = PaintGate::default();
+        let t = Instant::now();
+        let b = rect(-1250, -23, 940, 832);
+        assert!(!gate.sample(t, b, false, Some(2), false));
+        assert!(!gate.sample(t + Duration::from_millis(199), b, false, Some(2), false));
+        assert!(gate.sample(t + Duration::from_millis(240), b, false, Some(2), false));
+        assert!(!gate.sample(t + Duration::from_millis(541), b, true, None, false));
+        for n in [550,568,586,604,622] {
+            assert!(!gate.sample(t + Duration::from_millis(n), b, false, None, false));
+        }
+        assert!(gate.sample(t + Duration::from_millis(765), b, false, None, false));
+    }
+}

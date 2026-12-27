@@ -3,11 +3,12 @@
 //! Shell_TrayWnd on top of Explorer's and broadcast TaskbarCreated: every app re-adds its icon to us through
 //! Shell_NotifyIcon (WM_COPYDATA). AppBar messages that land on our window are passed on to Explorer.
 //!
-//! Only while the flyout is open: a foreign Shell_TrayWnd makes Windows App SDK report the shell as unsupported
+//! Only while the flyout is open or briefly collecting opt-in favorites: a foreign Shell_TrayWnd makes Windows App SDK report the shell as unsupported
 //! (AppWindow.IsShownInSwitchers throws E_NOTIMPL) and WinUI apps that set it at startup crash. Stopping destroys
 //! the window and broadcasts TaskbarCreated again, so every icon goes back to Explorer.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
@@ -18,6 +19,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(crate) mod grid;
+pub(crate) mod pins;
 pub(crate) mod order;
 #[cfg(test)]
 mod desktop;
@@ -35,11 +37,14 @@ pub struct Icon {
     /// Only known single-menu hosts share slots. Other applications can
     /// legitimately show several accounts or services at the same time.
     menu_pid: u32,
-    preference: order::Token,
+    owner_pid: u32,
+    generation: u64,
+    pub(crate) pin_allowed: bool,
+    pub(crate) preference: order::Token,
     hidden: bool,
     deleted: bool,
     withdrawn_at: Option<Instant>,
-    pub image: Option<Pixmap>,
+    pub image: Option<Rc<Pixmap>>,
     /// screen rect of its cell, for apps that anchor popups to the icon
     pub place: RECT,
 }
@@ -57,7 +62,25 @@ impl Icon {
     }
 
     pub(crate) fn owner_matches(&self) -> bool {
-        self.menu_pid == 0 || crate::shell::window_pid(HWND(self.hwnd as usize as *mut _)) == self.menu_pid
+        self.owner_pid != 0
+            && (self.menu_pid == 0 || self.menu_pid == self.owner_pid)
+            && crate::shell::window_pid(hwnd(self.hwnd)) == self.owner_pid
+    }
+
+    pub(crate) fn actionable(&self) -> bool {
+        self.active() && callback_allowed(self.callback) && self.owner_matches()
+    }
+
+    fn shortcut(&self) -> Option<Shortcut> {
+        if !self.actionable() {
+            return None;
+        }
+        Some(Shortcut {
+            window: hwnd(self.hwnd),
+            pid: self.owner_pid,
+            image: self.image.clone()?,
+            icon: Some(Receiver::of(self)),
+        })
     }
 
     fn update_withdrawal(&mut self, was_visible: bool, now: Instant) {
@@ -78,9 +101,58 @@ struct Host {
 }
 
 thread_local! {
+    static NEXT: std::cell::Cell<u64> = const {std::cell::Cell::new(1)};
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+    // Preserve delayed Steam/Wallpaper placeholders if the user opens
+    // the panel during the short startup collection.
+    static WARM_SLOTS: RefCell<Vec<(u32,order::Token)>> = const { RefCell::new(Vec::new()) };
     static INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RECENT: RefCell<Vec<Shortcut>> = const { RefCell::new(Vec::new()) };
+}
+
+// Keep the callback identity separate from pictures and transient tooltips.
+// Every NIM_ADD gets a new generation, even if Windows recycled all the IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Receiver {
+    pub(crate) hwnd: u32,
+    pub(crate) pid: u32,
+    pub(crate) uid: u32,
+    pub(crate) guid: Option<GUID>,
+    pub(crate) callback: u32,
+    pub(crate) version: u32,
+    pub(crate) generation: u64,
+    pub(crate) preference: order::Token,
+}
+
+impl Receiver {
+    pub(crate) fn of(ic: &Icon) -> Self {
+        Self {
+            hwnd: ic.hwnd,
+            pid: ic.owner_pid,
+            uid: ic.uid,
+            guid: ic.guid,
+            callback: ic.callback,
+            version: ic.version,
+            generation: ic.generation,
+            preference: ic.preference,
+        }
+    }
+}
+
+fn hwnd(raw: u32) -> HWND {
+    HWND(raw as usize as *mut _)
+}
+
+// Application-defined, including RegisterWindowMessage callbacks. Never route a
+// system message such as WM_CLOSE or WM_COMMAND from a notification record.
+fn callback_allowed(cb: u32) -> bool {
+    (WM_USER..=0xFFFF).contains(&cb)
+}
+
+fn next_generation() -> u64 {
+    let id = NEXT.get();
+    NEXT.set(id.wrapping_add(1).max(1));
+    id
 }
 
 /// Shortcuts only. A permanent replacement Shell_TrayWnd breaks some WinUI
@@ -89,28 +161,68 @@ thread_local! {
 pub struct Shortcut {
     pub window: HWND,
     pub pid: u32,
-    pub image: std::rc::Rc<Pixmap>,
-    pub icon: Option<std::rc::Rc<Icon>>,
+    pub image: Rc<Pixmap>,
+    pub(crate) icon: Option<Receiver>,
 }
 impl Shortcut {
     pub fn valid(&self) -> bool {
-        self.pid!=0 && crate::shell::window_pid(self.window)==self.pid
+        self.pid != 0 && crate::shell::window_pid(self.window) == self.pid
     }
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        (self.pid, self.window, self.icon) == (other.pid, other.window, other.icon)
+    }
+
     pub fn invoke(&self, right: bool) {
-        if !self.valid() {return;}
-        if let Some(ic)=&self.icon {crate::fly_tray::invoke_icon(ic,right);}
-        else if !right {crate::shell::activate(self.window);}
+        if !self.valid() {
+            return;
+        }
+        // A new host may have replaced this exact slot between paint and
+        // release. Never let a cached receiver override its live registration.
+        if let Some(receiver) = self.icon {
+            if !shortcuts().iter().any(|s| s.same_target(self)) {
+                return;
+            }
+            if running()
+                && !with_icons(|icons| {
+                    icons.is_some_and(|v| {
+                        presented(v, Instant::now())
+                            .into_iter()
+                            .any(|i| Receiver::of(&v[i]) == receiver && v[i].actionable())
+                    })
+                })
+            {
+                return;
+            }
+        }
+        if let Some(ic) = &self.icon {
+            crate::fly_tray::invoke_icon(ic, right);
+        } else if !right {
+            crate::shell::activate(self.window);
+        }
     }
 }
 
-pub fn inline(on:bool){
+pub fn inline(on: bool) {
     INLINE.set(on);
-    if !on { RECENT.with(|r| r.borrow_mut().clear()); }
+    if !on {
+        RECENT.with(|r| r.borrow_mut().clear());
+    }
 }
 
-pub fn shortcuts()->Vec<Shortcut> {
+pub fn shortcuts() -> Vec<Shortcut> {
+    if !INLINE.get() {
+        return Vec::new();
+    }
+    if running() && pins::configured() {
+        return with_icons(|icons| {
+            icons.map_or_else(Vec::new, |v| {
+                let cells = presented(v, Instant::now());
+                pins::choose(&pins::selected(), &cells, v).into_iter().filter_map(|i| v[i].shortcut()).collect()
+            })
+        });
+    }
     RECENT.with(|r| {
-        let mut icons=r.borrow_mut();
+        let mut icons = r.borrow_mut();
         icons.retain(Shortcut::valid);
         icons.clone()
     })
@@ -118,6 +230,30 @@ pub fn shortcuts()->Vec<Shortcut> {
 
 const TIMER_TOP: usize = 1;
 const TIMER_BATCH: usize = 2;
+const TIMER_FAVORITES: usize = 3;
+
+// A short, one-time collection for opt-in pins. A real flyout takes over
+// immediately if opened while waiting. No permanent Explorer replacement.
+pub(crate) fn refresh_favorites() {
+    if running() || !pins::configured() || crate::game::active() {
+        return;
+    }
+    let mut grid = grid::Grid::new(&[]);
+    if start(0, &mut grid) {
+        let armed = HOST.with(|host| {
+            host.borrow().as_ref().is_some_and(|h| unsafe { SetTimer(h.hwnd, TIMER_FAVORITES, 1550, None) != 0 })
+        });
+        if !armed {
+            stop(&[]);
+        }
+    }
+}
+pub(crate) fn finish_refresh() {
+    let warm = HOST.with(|host| host.try_borrow().ok().is_some_and(|h| h.as_ref().is_some_and(|h| h.notify == 0)));
+    if warm {
+        stop(&[]);
+    }
+}
 
 fn taskbar_created() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
@@ -179,23 +315,56 @@ pub fn owns_window(hwnd: HWND) -> bool {
 /// Wake the flyout after each batch of notification messages.
 pub fn start(notify: isize, grid: &mut grid::Grid) -> bool {
     if running() {
-        grid.prime(Vec::new());
-        HOST.with(|h| {
-            if let Ok(mut h) = h.try_borrow_mut() {
-                if let Some(h) = h.as_mut() {
-                    h.notify = notify;
+        let takeover = HOST.with(|h| {
+            let Ok(mut host) = h.try_borrow_mut() else {
+                return false;
+            };
+            let Some(host) = host.as_mut() else {
+                return false;
+            };
+            if host.notify == 0 && notify != 0 {
+                unsafe {
+                    let _ = KillTimer(host.hwnd, TIMER_FAVORITES);
                 }
             }
+            host.notify = notify;
+            if notify != 0 && !host.icons.is_empty() {
+                unsafe {
+                    let _ = PostMessageW(HWND(notify as *mut _), crate::flyout::WM_FLY_DATA, WPARAM(0), LPARAM(0));
+                }
+            }
+            true
         });
-        return true;
+        if takeover {
+            grid.prime(WARM_SLOTS.take());
+        }
+        return takeover;
     }
     unsafe {
-        if crate::taskbar::explorer_taskbar().is_none() { return false; }
+        if crate::taskbar::explorer_taskbar().is_none() {
+            return false;
+        }
         let hinst = GetModuleHandleW(None).unwrap();
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: w!("Shell_TrayWnd"),
+            ..Default::default()
+        };
         RegisterClassW(&wc);
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("Shell_TrayWnd"), w!(""), WS_POPUP, 0, 0, 0, 0, HWND::default(), HMENU::default(), hinst, None,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            w!("Shell_TrayWnd"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            HMENU::default(),
+            hinst,
+            None,
         ) else {
             return false;
         };
@@ -203,32 +372,36 @@ pub fn start(notify: isize, grid: &mut grid::Grid) -> bool {
         HOST.with(|h| *h.borrow_mut() = Some(Host { hwnd, icons: Vec::new(), notify, pending: false, delivered: false }));
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetTimer(hwnd, TIMER_TOP, 500, None);
-        grid.prime(broadcast(true));
+        let expected = broadcast(true);
+        if notify == 0 {
+            WARM_SLOTS.replace(expected);
+        } else {
+            grid.prime(expected);
+        }
     }
     true
 }
 
-pub fn stop(shown: &[(u32, u32)]) {
-    let host = HOST.with(|h| h.borrow_mut().take());
-    if let Some(mut h) = host {
+pub fn stop(shown: &[(u32, u32, Option<GUID>)]) {
+    let host = HOST.with(|h| h.try_borrow_mut().ok().and_then(|mut s| s.take()));
+    if host.is_some() {
+        WARM_SLOTS.take();
+    }
+    if let Some(h) = host {
         if INLINE.get() {
             let mut cells = presented(&h.icons, Instant::now());
-            // Inline shortcuts follow the first four real cells in the flyout.
-            // Never reuse the previous host's receivers.
-            cells.sort_by_key(|&idx| {
-                let ic = &h.icons[idx];
-                shown.iter().position(|s| *s == (ic.hwnd, ic.uid)).unwrap_or(usize::MAX)
-            });
-            let cached = cells.into_iter().filter_map(|i| {
-                let ic = &mut h.icons[i];
-                if !ic.active() || ic.callback == 0 { return None; }
-                let window = HWND(ic.hwnd as usize as *mut _);
-                let pid = crate::shell::window_pid(window);
-                if pid == 0 { return None; }
-                let image = std::rc::Rc::new(ic.image.take()?);
-                Some(Shortcut { window, pid, image, icon: Some(std::rc::Rc::new(ic.clone())) })
-            }).take(4).collect();
-            RECENT.with(|r| *r.borrow_mut()=cached);
+            let favorite = pins::selected();
+            if favorite.is_empty() {
+                // Legacy automatic mode follows the first four live cells.
+                cells.sort_by_key(|&idx| {
+                    let ic = &h.icons[idx];
+                    shown.iter().position(|s| *s == (ic.hwnd, ic.uid, ic.guid)).unwrap_or(usize::MAX)
+                });
+            } else {
+                cells = pins::choose(&favorite, &cells, &h.icons);
+            }
+            let cached = cells.into_iter().filter_map(|i| h.icons[i].shortcut()).take(pins::MAX).collect();
+            RECENT.with(|r| *r.borrow_mut() = cached);
         }
         unsafe {
             let _ = DestroyWindow(h.hwnd);
@@ -273,7 +446,7 @@ fn single_menu(exe: &str) -> bool {
         || name.eq_ignore_ascii_case("steam.exe")
 }
 
-fn app_owner(hwnd: u32, uid: u32, guid: Option<GUID>) -> (String, u32, order::Token) {
+fn app_owner(hwnd: u32, uid: u32, guid: Option<GUID>) -> (String, u32, u32, order::Token, bool) {
     let window = HWND(hwnd as usize as *mut _);
     let pid = crate::shell::window_pid(window);
     let (exe, package) = crate::shell::Shell::default().process_info(pid);
@@ -283,8 +456,12 @@ fn app_owner(hwnd: u32, uid: u32, guid: Option<GUID>) -> (String, u32, order::To
     let class = String::from_utf16_lossy(&buf[..n]);
     let app = order::app_id(exe.as_deref(), package.as_deref(), &class);
     let key = order::token(app, guid, uid, &class, grouped);
+    // A generic class such as "Qt" cannot identify an inaccessible
+    // application's shortcut after restart. Grid layout remains independent.
+    let pin_allowed =
+        guid.is_some() || exe.as_ref().is_some_and(|s| !s.is_empty()) || package.as_ref().is_some_and(|s| !s.is_empty());
     let name = exe.map(|e| crate::shell::friendly_name(Some(&e), None, "")).unwrap_or_default();
-    (name, if grouped { pid } else { 0 }, key)
+    (name, pid, if grouped { pid } else { 0 }, key, pin_allowed)
 }
 
 /// Keep original (HWND, uID, GUID) registrations for modify, delete, hit
@@ -293,13 +470,15 @@ fn app_owner(hwnd: u32, uid: u32, guid: Option<GUID>) -> (String, u32, order::To
 pub(crate) fn presented(icons: &[Icon], now: Instant) -> Vec<usize> {
     let mut slots: Vec<usize> = Vec::new();
     for (index, item) in icons.iter().enumerate().filter(|(_, icon)| icon.visible(now)) {
+        if !item.owner_matches() {
+            continue;
+        }
         if item.menu_pid != 0 {
-            if !item.owner_matches() {
-                continue;
-            }
             if let Some(slot) = slots.iter_mut().find(|s| icons[**s].menu_pid == item.menu_pid) {
-                let rank = |i: &Icon| (i.active(), i.callback >= WM_USER);
-                if rank(item) >= rank(&icons[*slot]) { *slot = index; }
+                let rank = |i: &Icon| (i.active(), callback_allowed(i.callback), i.generation);
+                if rank(item) >= rank(&icons[*slot]) {
+                    *slot = index;
+                }
                 continue;
             }
         }
@@ -308,19 +487,47 @@ pub(crate) fn presented(icons: &[Icon], now: Instant) -> Vec<usize> {
     slots
 }
 
+// A GUID is the authoritative key when supplied. Without one, accept
+// legacy updates to a GUID icon only if the endpoint is unambiguous.
+fn registration(icons: &[Icon], hwnd: u32, uid: u32, guid: Option<GUID>) -> Result<Option<usize>, ()> {
+    if let Some(guid) = guid {
+        return Ok(icons.iter().position(|i| i.guid == Some(guid)));
+    }
+    let mut found = None;
+    for (index, ic) in icons.iter().enumerate().filter(|(_, i)| i.hwnd == hwnd && i.uid == uid) {
+        if ic.guid.is_none() {
+            return Ok(Some(index));
+        }
+        if found.is_some() {
+            return Err(());
+        }
+        found = Some(index);
+    }
+    Ok(found)
+}
+
 /// Shell_NotifyIcon arriving as WM_COPYDATA (dwData 1): SHELLTRAYDATA { signature, message, NOTIFYICONDATA32 }.
-fn on_notify(host: &mut Host, b: &[u8]) -> bool {
+/// None rejects the message, Some(false) acknowledges a no-op without
+/// forcing the flyout to reblur and paint the whole grid.
+fn apply_notify(host: &mut Host, b: &[u8]) -> Option<bool> {
     if b.len() < 8 + 24 {
-        return false;
+        return None;
     }
     let msg = u32_at(b, 4);
     let n = &b[8..];
     let (hwnd, uid, flags) = (u32_at(n, 4), u32_at(n, 8), u32_at(n, 12));
     let guid = if flags & 0x20 != 0 { guid_at(n, 936) } else { None };
-    let pos = host.icons.iter().position(|i| match (guid, i.guid) {
-        (Some(g), Some(ig)) => g == ig,
-        _ => i.hwnd == hwnd && i.uid == uid,
-    });
+    if flags & 0x20 != 0 && guid.is_none() {
+        return None;
+    }
+    let Ok(pos) = registration(&host.icons, hwnd, uid, guid) else {
+        return None;
+    };
+    // Ignore a delayed delete/modify from the old receiver of a reused
+    // GUID. A GUID-only operation can legitimately omit HWND.
+    if msg != 0 && hwnd != 0 && pos.is_some_and(|i| host.icons[i].hwnd != hwnd) {
+        return None;
+    }
     let now = Instant::now();
     match msg {
         0 | 1 => {
@@ -328,37 +535,57 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             let i = match pos {
                 Some(p) => p,
                 None => {
-                    let (name, menu_pid, preference) = app_owner(hwnd, uid, guid);
+                    // A broken app can otherwise retain unbounded registrations
+                    // for as long as the panel is open.
+                    if host.icons.len() >= 512 {
+                        return None;
+                    }
+                    let (name, owner_pid, menu_pid, preference, pin_allowed) = app_owner(hwnd, uid, guid);
                     host.icons.push(Icon {
-                        hwnd, uid, guid, callback: 0, version: 0, tip: String::new(), name, menu_pid, preference, hidden: false, deleted: false, withdrawn_at: None, image: None, place: RECT::default(),
+                        hwnd,
+                        uid,
+                        guid,
+                        callback: 0,
+                        version: 0,
+                        tip: String::new(),
+                        name,
+                        menu_pid,
+                        owner_pid,
+                        generation: next_generation(),
+                        preference,
+                        pin_allowed,
+                        hidden: false,
+                        deleted: false,
+                        withdrawn_at: None,
+                        image: None,
+                        place: RECT::default(),
                     });
                     host.icons.len() - 1
                 }
             };
             let ic = &mut host.icons[i];
             let was_visible = ic.visible(now);
-            if ic.deleted {
-                if msg != 0 { return false; }
+            let old_state = (ic.callback, ic.hidden);
+            let mut changed = msg == 0 || pos.is_none();
+            if ic.deleted && msg != 0 {
+                return None;
+            }
+            if msg == 0 && pos.is_some() {
+                // A short delete/re-add of the same live endpoint can keep
+                // its pixels until the application's next refresh, never a
+                // stale callback, tooltip, hidden state or version.
+                if ic.hwnd != hwnd || ic.uid != uid || ic.guid != guid || (ic.owner_pid != 0 && !ic.owner_matches()) {
+                    ic.image = None;
+                    ic.place = RECT::default();
+                }
                 ic.deleted = false;
                 ic.hidden = false;
+                ic.withdrawn_at = None;
                 ic.callback = 0;
                 ic.version = 0;
                 ic.tip.clear();
-            }
-            if msg == 0 {
-                // A new receiver can register a previous GUID without a
-                // matching delete. Only the cell position survives that change.
-                if ic.hwnd != hwnd || ic.uid != uid {
-                    ic.hidden = false;
-                    ic.withdrawn_at = None;
-                    ic.image = None;
-                    ic.callback = 0;
-                    ic.version = 0;
-                    ic.tip.clear();
-                }
-                if pos.is_some() {
-                    (ic.name, ic.menu_pid, ic.preference) = app_owner(hwnd, uid, guid);
-                }
+                (ic.name, ic.owner_pid, ic.menu_pid, ic.preference, ic.pin_allowed) = app_owner(hwnd, uid, guid);
+                ic.generation = next_generation();
                 ic.hwnd = hwnd;
                 ic.uid = uid;
                 ic.guid = guid;
@@ -371,11 +598,20 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
                 // NIF_ICON is a refresh, including when a recycled handle has
                 // a different badge. Retain the last image if a source exits.
                 if let Some(image) = crate::gfx::tray_icon(HICON(hicon as usize as *mut _)) {
-                    ic.image = Some(image);
+                    if ic.image.as_ref().is_none_or(|old| {
+                        old.width() != image.width() || old.height() != image.height() || old.data() != image.data()
+                    }) {
+                        ic.image = Some(Rc::new(image));
+                        changed = true;
+                    }
                 }
             }
             if flags & 4 != 0 {
-                ic.tip = wstr(n, 24, 128);
+                let tip = wstr(n, 24, 128);
+                if tip != ic.tip {
+                    ic.tip = tip;
+                    changed = true;
+                }
             }
             if flags & 8 != 0 {
                 let (state, mask) = (u32_at(n, 280), u32_at(n, 284));
@@ -385,49 +621,50 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             }
             // Portable apps sometimes supply only a tooltip and callback
             // until their next icon refresh. Keep a clickable fallback cell.
-            if ic.active() && ic.image.is_none() && ic.callback >= WM_USER
-                && unsafe { IsWindow(HWND(ic.hwnd as usize as *mut _)).as_bool() }
-            {
-                let label=if ic.name.is_empty(){&ic.tip}else{&ic.name};
-                ic.image=crate::gfx::monogram(label,32);
+            if ic.image.is_none() && ic.actionable() {
+                let label = if ic.name.is_empty() { &ic.tip } else { &ic.name };
+                ic.image = crate::gfx::monogram(label, 32).map(Rc::new);
+                changed |= ic.image.is_some();
             }
             ic.update_withdrawal(was_visible, now);
-            true
+            Some(changed || old_state != (ic.callback, ic.hidden))
         }
         2 => {
             // NIM_DELETE
-            if let Some(p) = pos {
-                let ic = &mut host.icons[p];
-                let was_visible = ic.visible(now);
-                ic.deleted = true;
-                ic.update_withdrawal(was_visible, now);
-                true
-            } else {
-                false
-            }
+            let ic = &mut host.icons[pos?];
+            let was_visible = ic.visible(now);
+            let changed = !ic.deleted;
+            ic.deleted = true;
+            ic.update_withdrawal(was_visible, now);
+            Some(changed)
         }
         4 => {
             // NIM_SETVERSION
-            if let Some(p) = pos {
-                host.icons[p].version = u32_at(n, 800);
-                true
-            } else {
-                false
-            }
+            let ic = &mut host.icons[pos?];
+            let version = u32_at(n, 800);
+            let changed = ic.version != version;
+            ic.version = version;
+            Some(changed)
         }
-        _ => pos.is_some(),
+        _ => pos.map(|_| false),
     }
+}
+
+#[cfg(test)]
+fn on_notify(host: &mut Host, b: &[u8]) -> bool {
+    apply_notify(host, b).is_some()
 }
 
 /// Shell_NotifyIconGetRect (dwData 3): WINNOTIFYICONIDENTIFIER { magic, message, cbSize, pad, hWnd, uID, guid }.
 fn on_identify(host: &Host, b: &[u8]) -> isize {
     let (msg, hwnd, uid, guid) = (u32_at(b, 4), u32_at(b, 16), u32_at(b, 20), guid_at(b, 24));
-    let Some(ic) = host.icons.iter().find(|i| match (guid, i.guid) {
-        (Some(g), Some(ig)) => g == ig,
-        _ => i.hwnd == hwnd && i.uid == uid,
-    }) else {
+    let Ok(Some(i)) = registration(&host.icons, hwnd, uid, guid) else {
         return 0;
     };
+    let ic = &host.icons[i];
+    if !ic.active() || !ic.owner_matches() {
+        return 0;
+    }
     let r = ic.place;
     let mk = |x: i32, y: i32| ((x & 0xFFFF) | ((y & 0xFFFF) << 16)) as isize;
     match msg {
@@ -440,17 +677,25 @@ fn on_identify(host: &Host, b: &[u8]) -> isize {
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => {
-            if lp.0 == 0 {return LRESULT(0);}
+            if lp.0 == 0 {
+                return LRESULT(0);
+            }
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
-            if cds.cbData > 1024*1024 {return LRESULT(0);}
-            let bytes = if cds.lpData.is_null() { &[][..] } else { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
+            if cds.cbData > 1024 * 1024 {
+                return LRESULT(0);
+            }
+            let bytes = if cds.lpData.is_null() {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
+            };
             let r = HOST.with(|host| {
                 let Ok(mut g) = host.try_borrow_mut() else { return None };
                 let host = g.as_mut()?;
                 match cds.dwData {
                     1 => {
-                        let ok = on_notify(host, bytes);
-                        if ok && !host.pending {
+                        let result = apply_notify(host, bytes);
+                        if result == Some(true) && host.notify != 0 && !host.pending {
                             // Do not redraw and reblur the entire grid once per
                             // TaskbarCreated reply. Keep the deadline of the
                             // first reply even if other apps keep sending data.
@@ -458,10 +703,17 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             host.pending = SetTimer(h, TIMER_BATCH, ms, None) != 0;
                             if !host.pending {
                                 host.delivered = true;
-                                let _ = PostMessageW(HWND(host.notify as *mut _), crate::flyout::WM_FLY_DATA, WPARAM(0), LPARAM(0));
+                                if host.notify != 0 {
+                                    let _ = PostMessageW(
+                                        HWND(host.notify as *mut _),
+                                        crate::flyout::WM_FLY_DATA,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
                             }
                         }
-                        Some(LRESULT(ok as isize))
+                        Some(LRESULT(result.is_some() as isize))
                     }
                     3 => Some(LRESULT(on_identify(host, bytes))),
                     _ => {
@@ -481,24 +733,43 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             });
             return r.unwrap_or(LRESULT(0));
         }
+        WM_TIMER if wp.0 == TIMER_FAVORITES => {
+            // If a synchronous WM_COPYDATA nested a message loop while
+            // mutably borrowing HOST, keep the deadline armed for retry.
+            let state = HOST.with(|s| {
+                s.try_borrow().ok().map(|slot| slot.as_ref().is_some_and(|host| host.hwnd == h && host.notify == 0))
+            });
+            if let Some(warm) = state {
+                let _ = KillTimer(h, TIMER_FAVORITES);
+                if warm {
+                    stop(&[]);
+                }
+            }
+            return LRESULT(0);
+        }
         WM_TIMER if wp.0 == TIMER_BATCH => {
-            let _ = KillTimer(h, TIMER_BATCH);
             HOST.with(|cell| {
                 if let Ok(mut slot) = cell.try_borrow_mut() {
+                    // A nested message loop can encounter a busy HOST.
+                    // Leave its timer armed until pending can be cleared.
+                    let _ = KillTimer(h, TIMER_BATCH);
                     if let Some(host) = slot.as_mut().filter(|s| s.hwnd == h && s.pending) {
                         host.pending = false;
                         host.delivered = true;
-                        let _ = PostMessageW(HWND(host.notify as *mut _), crate::flyout::WM_FLY_DATA, WPARAM(0), LPARAM(0));
+                        if host.notify != 0 {
+                            let _ =
+                                PostMessageW(HWND(host.notify as *mut _), crate::flyout::WM_FLY_DATA, WPARAM(0), LPARAM(0));
+                        }
                     }
                 }
             });
         }
-        WM_TIMER => {
+        WM_TIMER if wp.0 == TIMER_TOP => {
             let now = Instant::now();
             HOST.with(|cell| {
                 if let Ok(mut host) = cell.try_borrow_mut() {
-                    if let Some(host) = host.as_mut() {
-                        host.icons.retain(|ic| !ic.deleted || ic.visible(now));
+                    if let Some(host) = host.as_mut().filter(|s| s.hwnd == h) {
+                        host.icons.retain(|ic| ic.owner_matches() && (!ic.deleted || ic.visible(now)));
                     }
                 }
             });
@@ -529,42 +800,49 @@ thread_local! {
 /// own notification message, ID and version rather than guessing any Qt constants.
 pub fn invoke_registered(receiver: HWND, pid: u32) -> bool {
     let hwnd = receiver.0 as usize as u32;
-    if pid == 0 || crate::shell::window_pid(receiver) != pid { return false; }
+    if pid == 0 || crate::shell::window_pid(receiver) != pid {
+        return false;
+    }
     let registration = with_icons(|icons| {
         if let Some(icons) = icons {
-            let mut candidates = icons.iter().filter(|ic| ic.hwnd == hwnd && ic.active() && ic.callback >= WM_USER);
+            let mut candidates = icons.iter().filter(|ic| ic.hwnd == hwnd && ic.owner_pid == pid && ic.actionable());
             let icon = candidates.next()?;
-            if candidates.next().is_some() { return None; }
+            if candidates.next().is_some() {
+                return None;
+            }
             Some(Registration { pid, hwnd, uid: icon.uid, callback: icon.callback, version: icon.version })
         } else {
             LAST_RESTORE.with(|slot| slot.take()).filter(|r| r.pid == pid && r.hwnd == hwnd)
         }
     });
     let Some(r) = registration else { return false };
-    let ok = notify_mouse(r.hwnd, r.uid, r.callback, r.version, WM_LBUTTONDBLCLK);
+    let ok = notify_mouse(r.hwnd, r.pid, r.uid, r.callback, r.version, WM_LBUTTONDBLCLK);
     if ok {
-        let _ = notify_mouse(r.hwnd, r.uid, r.callback, r.version, WM_LBUTTONUP);
+        let _ = notify_mouse(r.hwnd, r.pid, r.uid, r.callback, r.version, WM_LBUTTONUP);
         LAST_RESTORE.with(|slot| slot.set(Some(r)));
     }
     ok
 }
 
 /// Mouse input for an icon, the way Explorer delivers it (NOTIFYICON_VERSION_4 packs the cursor into wParam).
-pub fn send_mouse(ic: &Icon, mouse_msg: u32) {
-    let _ = notify_mouse(ic.hwnd, ic.uid, ic.callback, ic.version, mouse_msg);
+pub(crate) fn send_mouse(ic: &Receiver, mouse_msg: u32) {
+    let _ = notify_mouse(ic.hwnd, ic.pid, ic.uid, ic.callback, ic.version, mouse_msg);
 }
 
-fn notify_mouse(hwnd: u32, uid: u32, callback: u32, version: u32, mouse_msg: u32) -> bool {
-    if callback == 0 { return false; }
+fn notify_mouse(hwnd: u32, owner: u32, uid: u32, callback: u32, version: u32, mouse_msg: u32) -> bool {
+    if !callback_allowed(callback) || owner == 0 {
+        return false;
+    }
     let mut p = windows::Win32::Foundation::POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut p);
         let target = HWND(hwnd as usize as *mut _);
         let mut pid = 0u32;
         GetWindowThreadProcessId(target, Some(&mut pid));
-        if pid != 0 {
-            let _ = AllowSetForegroundWindow(pid);
+        if pid != owner {
+            return false;
         }
+        let _ = AllowSetForegroundWindow(pid);
         let (wp, lp) = if version >= 4 {
             (((p.x & 0xFFFF) | ((p.y & 0xFFFF) << 16)) as usize, ((mouse_msg & 0xFFFF) | ((uid & 0xFFFF) << 16)) as isize)
         } else {
@@ -650,7 +928,7 @@ mod tests {
                 packet[4] = 1; // NIM_MODIFY
                 let start = unsafe { GetGuiResources(-1, 0) };
                 for _ in 0..32 {
-                    host.icons[0].image = Pixmap::new(1, 1); // simulate recycled handle
+                    host.icons[0].image = Pixmap::new(1, 1).map(Rc::new); // simulate recycled handle
                     assert!(on_notify(&mut host, &packet));
                     let image = host.icons[0].image.as_ref().unwrap();
                     assert_eq!((image.width(), image.height()), (size as u32, size as u32));
@@ -669,7 +947,7 @@ mod tests {
         let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0, pending: false, delivered: false };
         let mut packet = [0u8; 296];
         assert!(on_notify(&mut host, &packet)); // add
-        host.icons[0].image = Pixmap::new(1, 1);
+        host.icons[0].image = Pixmap::new(1, 1).map(Rc::new);
         packet[4] = 1; // modify with an unusable HICON
         packet[20] = 2;
         assert!(on_notify(&mut host, &packet));
@@ -744,7 +1022,7 @@ mod tests {
         packet[944] = 7;
         packet[24..28].copy_from_slice(&(WM_APP + 12).to_le_bytes());
         assert!(on_notify(&mut host, &packet));
-        host.icons[0].image = Pixmap::new(1, 1);
+        host.icons[0].image = Pixmap::new(1, 1).map(Rc::new);
         packet[16] = 2; // same GUID, new uID, no callback yet
         packet[20] = 0x20;
         assert!(on_notify(&mut host, &packet));
@@ -799,10 +1077,70 @@ mod tests {
         assert_eq!(presented(&host.icons, Instant::now()), [0, 1, 4]);
         host.icons[2].callback = WM_APP + 23;
         unsafe { DestroyWindow(second).unwrap(); }
-        assert_eq!(presented(&host.icons, Instant::now()), [0, 1, 4]);
+        assert_eq!(presented(&host.icons, Instant::now()), [0, 1]);
         assert_eq!(host.icons.len(), 6);
         unsafe { DestroyWindow(first).unwrap(); }
-        assert_eq!(presented(&host.icons, Instant::now()), [1, 4]);
+        assert!(presented(&host.icons, Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn only_application_callbacks_are_routable() {
+        for callback in [0, WM_CLOSE, WM_COMMAND, WM_USER - 1, 0x10000, u32::MAX] {
+            assert!(!callback_allowed(callback));
+        }
+        for callback in [WM_USER, WM_USER + 22, WM_APP, WM_APP + 1200, 0xc000, 0xffff] {
+            assert!(callback_allowed(callback));
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_late_updates_cannot_change_the_wrong_callback() {
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0, pending: false, delivered: false };
+        let mut packet = [0u8; 960];
+        packet[16] = 42;
+        packet[20] = 0x21;
+        packet[24..28].copy_from_slice(&(WM_APP + 33).to_le_bytes());
+        for g in [10, 11] {
+            packet[944] = g;
+            assert!(on_notify(&mut host, &packet));
+        }
+        assert_eq!(host.icons.len(), 2);
+        packet[4] = 2;
+        packet[20] = 0;
+        assert!(!on_notify(&mut host, &packet));
+        packet[20] = 0x20;
+        assert!(!on_notify(&mut host, &packet[..40]));
+        packet[12] = 1;
+        assert!(!on_notify(&mut host, &packet));
+        assert!(host.icons.iter().all(Icon::active));
+        packet[12] = 0;
+        packet[4] = 0;
+        let before = host.icons[1].generation;
+        assert!(on_notify(&mut host, &packet));
+        assert_eq!(host.icons[1].callback, 0);
+        assert_ne!(host.icons[1].generation, before);
+        assert_eq!(host.icons[0].callback, WM_APP + 33);
+    }
+
+    #[test]
+    fn renewed_registration_drops_hidden_state_and_stale_tooltip() {
+        let mut host = Host { hwnd: HWND::default(), icons: vec![], notify: 0, pending: false, delivered: false };
+        let mut msg = [0u8; 296];
+        msg[20] = 4 | 8;
+        msg[32] = b'A';
+        msg[288] = 1;
+        msg[292] = 1;
+        assert_eq!(apply_notify(&mut host, &msg), Some(true));
+        assert!(!host.icons[0].active());
+        assert_eq!(host.icons[0].tip, "A");
+        msg[4] = 1;
+        assert_eq!(apply_notify(&mut host, &msg), Some(false));
+        msg[4] = 0;
+        msg[20] = 0;
+        assert_eq!(apply_notify(&mut host, &msg), Some(true));
+        assert!(host.icons[0].active());
+        assert!(host.icons[0].tip.is_empty());
+        assert_eq!(host.icons.len(), 1);
     }
 
     #[test]

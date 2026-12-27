@@ -77,6 +77,21 @@ impl Grid {
 
     pub(crate) fn prime(&mut self, expected: Vec<(u32, Token)>) {
         self.slots = LAST.with_borrow(|v| v.iter().map(|&(k, t)| Slot::empty(k, t)).collect());
+        // On a Steam/Wallpaper restart its old slot and new PID used to
+        // reserve two cells. Reuse only an obsolete reservation for the
+        // same menu. A reservation has no callback or live icon index.
+        for &(pid, preference) in &expected {
+            if self.slots.iter().any(|s| s.key == Key::Menu(pid)) {
+                continue;
+            }
+            if let Some(old) = self.slots.iter_mut().find(|slot| {
+                slot.preference == preference
+                    && matches!(slot.key, Key::Menu(previous)
+                        if !expected.iter().any(|&(running, _)| running == previous))
+            }) {
+                old.key = Key::Menu(pid);
+            }
+        }
         self.expected = expected;
         self.first = true;
         self.dirty = true;
@@ -302,6 +317,38 @@ mod tests {
         for i in 0..32 {
             assert_eq!(next.index(i), Some(31 - i));
         }
+        LAST.with_borrow_mut(Vec::clear);
+    }
+
+    #[test]
+    fn restarted_menu_uses_one_empty_slot_until_the_new_process_registers() {
+        let steam = [701, 0, 1];
+        let other = (Key::Endpoint(40, 1), [901, 0, 5], 6);
+        LAST.with_borrow_mut(|v| *v = vec![(Key::Menu(12), steam), (other.0, other.1)]);
+        let mut grid = Grid::default();
+        grid.prime(vec![(17, steam)]);
+        grid.fill([other].into_iter(), 85);
+        assert_eq!(grid.len(), 2);
+        assert_eq!((grid.index(0), grid.index(1)), (None, Some(6)));
+        grid.fill([other, (Key::Menu(17), steam, 7)].into_iter(), 460);
+        assert_eq!((grid.index(0), grid.index(1)), (Some(7), Some(6)));
+        grid.fill([other, (Key::Menu(17), steam, 7)].into_iter(), HOLD_MS);
+        assert_eq!(
+            (grid.len(), grid.index(0), grid.index(1)),
+            (2, Some(7), Some(6))
+        );
+
+        // Simultaneous legitimate endpoints remain two separate receivers.
+        let mut both = Grid::default();
+        both.prime(vec![(12, steam), (17, steam)]);
+        both.fill(
+            [other, (Key::Menu(17), steam, 7), (Key::Menu(12), steam, 8)].into_iter(),
+            150,
+        );
+        assert_eq!(
+            (both.index(0), both.index(1), both.index(2)),
+            (Some(8), Some(6), Some(7))
+        );
         LAST.with_borrow_mut(Vec::clear);
     }
 

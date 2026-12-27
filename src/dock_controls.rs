@@ -169,6 +169,7 @@ struct Key {
 #[derive(Default)]
 pub(super) struct Panels {
     layers:[Option<(Key,Pixmap,[bool;4],bool)>;2],
+    sampled: bool,
     caption:Option<Pixmap>,
     outgoing:Option<Pixmap>,
     detail:Option<(usize,Pixmap)>,
@@ -229,9 +230,11 @@ fn palette(art:Option<&Pixmap>)->[u8;3] {
     rgb.map(|v|(24+(v as u64*220/peak as u64)) as u8)
 }
 
-// Work on the cached BGRA glass only. Leave the rim dense and let the
-// compositor transmit a fraction of the live scene through the middle.
-pub(super) fn transmit(p:&mut Pixmap) {
+// Wallpaper-only glass lets some of the actual window through. A live lens
+// already contains the scene at its resting coordinates. Lowering its alpha
+// again would add a second, moving sample of the unblurred desktop in DWM.
+pub(super) fn transmit(p:&mut Pixmap, sampled: bool) {
+    if sampled { return; }
     let (w,h)=(p.width() as usize,p.height() as usize);
     for (j,row) in p.data_mut().chunks_exact_mut(w*4).enumerate() {
         let v=(j.min(h-1-j) as f32/h as f32*6.).min(1.);
@@ -472,12 +475,26 @@ impl Panels {
 
     pub fn ready(&self)->bool { self.motion.controls>0.48 }
 
+    pub fn discard_material(&mut self) {
+        self.layers = [None, None];
+        self.last_composite = None;
+    }
+
+    pub fn scene_mode(&mut self, sampled: bool) {
+        if self.sampled != sampled {
+            self.discard_material();
+            self.sampled = sampled;
+        }
+    }
+
     pub fn clear(&mut self) {self.caption_key=None;self.mini=None;self.layers=[None,None];self.caption=None;self.outgoing=None;self.previous=None;self.detail=None;}
 
     pub fn draw(&mut self, layout:Layout, pm:&mut PixmapMut, base:Transform, dpi:f32,
                 scene:Option<(&Pixmap,f32,f32)>, generation:u64,tint:Tint) {
-        self.prepare(layout,base,dpi,scene,generation,tint);
-        self.composite(layout,pm,dpi,2);
+        // Auto-hide changes placement, never the sample coordinates. Keep
+        // the material cache anchored to the same screen strip as the Dock.
+        self.prepare(layout,Transform::from_scale(dpi,dpi),dpi,scene,generation,tint);
+        self.composite_at(layout,pm,dpi,2,(base.tx.round() as i32,base.ty.round() as i32));
         self.last_composite=Some(self.revision);
     }
 
@@ -514,7 +531,7 @@ impl Panels {
                 }
                 let Some(mut p)=panel else{continue};
                 gfx::finish_dock(&mut p,0.,key.h as f32);
-                if scene.is_some() {transmit(&mut p);}
+                if scene.is_some() {transmit(&mut p,self.sampled);}
                 if let Some((r,g,b,a))=tint {
                     ink.set_color(Color::from_rgba8(b,g,r,a));
                     p.fill_path(&shape,&ink,FillRule::Winding,tf,None);
@@ -586,13 +603,18 @@ impl Panels {
     }
 
     fn composite(&mut self,layout:Layout,pm:&mut PixmapMut,dpi:f32,count:usize){
+        self.composite_at(layout,pm,dpi,count,(0,0));
+    }
+
+    fn composite_at(&mut self,layout:Layout,pm:&mut PixmapMut,dpi:f32,count:usize,shift:(i32,i32)){
         let h=layout.height as f32;
         for (idx,(_,buttons)) in layout.groups().into_iter().take(count).enumerate() {
             if !layout.enabled(idx) { self.layers[idx] = None; continue; }
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
-            let Some((k,p,colors,label_dark))=&self.layers[idx] else{continue};
+            let Some((rest,p,colors,label_dark))=&self.layers[idx] else{continue};
+            let k=Key{x:rest.x+shift.0,y:rest.y+shift.1,..*rest};
 
             gfx::blit_over(pm,p,k.x,k.y);
             let tf=Transform::from_row(dpi,0.,0.,dpi,k.x as f32,k.y as f32);
@@ -609,7 +631,7 @@ impl Panels {
             if intensity>0. {
                 let (ox,oy)=(k.x as f32,k.y as f32);
                 gfx::moving_lens(pm,p,(k.x,k.y),(ox+x*dpi,oy+y*dpi),
-                    (ox,oy,k.w as f32,k.h as f32),dpi,intensity);
+                    (ox,oy,k.w as f32,k.h as f32),dpi,intensity*0.45);
                 gfx::glass_light(pm,tf,rect,radius,(x,y),88.,(213,235,255,(24.*intensity) as u8),(118.*intensity) as u8);
             }
             if pull>0. {
@@ -1175,7 +1197,7 @@ fn glass_pull_keeps_original_rim() {
 fn optical_layers_preserve_alpha_and_clip_offscreen() {
     let mut scene=Pixmap::new(400,60).unwrap();
     scene.fill(Color::from_rgba8(120,84,69,255));
-    transmit(&mut scene);
+    transmit(&mut scene, false);
     let base=scene.clone();
     spill(&mut scene.as_mut(),(0,0,400,60),[24,128,255,120]);
     assert!(scene.data()[0]>base.data()[0]);
@@ -1398,5 +1420,60 @@ fn left_and_right_groups_have_independent_hit_and_paint_areas() {
             assert_eq!(visible(true), music);
             assert_eq!(visible(false), quick);
         }
+    }
+}
+
+#[test]
+fn live_groups_do_not_reblend_the_desktop_or_reuse_a_previous_opening() {
+    let mut panels = Panels::default();
+    let layout = Layout::new(900., 40., 58., 300.).unwrap();
+    let mut bg = Pixmap::new(900, 100).unwrap();
+    let sample = |panels: &Panels, i: usize| {
+        let p = &panels.layers[i].as_ref().unwrap().1;
+        let n = (p.height() / 2 * p.width() + p.width() / 2) as usize;
+        p.data().as_chunks::<4>().0[n]
+    };
+    let prepare = |panels: &mut Panels, bg: &Pixmap| {
+        panels.prepare(layout, Transform::identity(), 1., Some((bg, 0., 0.)), 7, None);
+    };
+    bg.fill(Color::from_rgba8(20, 21, 22, 255));
+    panels.scene_mode(true);
+    prepare(&mut panels, &bg);
+    for i in 0..2 {
+        let p = sample(&panels, i);
+        assert_eq!(p[3], 255);
+        assert!(p[0] < 32);
+    }
+    panels.discard_material();
+    bg.fill(Color::from_rgba8(230, 231, 232, 255));
+    prepare(&mut panels, &bg);
+    for i in 0..2 { assert!(sample(&panels, i)[0] > 220); }
+    panels.scene_mode(false);
+    prepare(&mut panels, &bg);
+    for i in 0..2 { assert!(sample(&panels, i)[3] < 230); }
+}
+
+#[test]
+fn sliding_panels_reuse_the_resting_scene_and_release_hidden_groups() {
+    let mut panels=Panels::default();
+    let layout=Layout::new(900.,40.,58.,300.).unwrap();
+    let mut bg=Pixmap::new(900,150).unwrap();
+    for (i,p) in bg.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let y=(i/900) as u8;
+        *p=[y,y,255-y,255];
+    }
+    let paint=|panels:&mut Panels,l,slide:f32| {
+        let mut frame=Pixmap::new(900,150).unwrap();
+        panels.draw(l,&mut frame.as_mut(),Transform::from_translate(0.,slide),1.,Some((&bg,0.,0.)),7,None);
+        frame
+    };
+    let rest=paint(&mut panels,layout,0.);
+    let pointer=panels.layers[0].as_ref().unwrap().1.data().as_ptr();
+    let moved=paint(&mut panels,layout,25.);
+    assert_eq!(panels.layers[0].as_ref().unwrap().1.data().as_ptr(),pointer);
+    assert_eq!(&moved.data()[900*4*25..],&rest.data()[..900*4*125]);
+    for (music,quick) in [(true,false),(false,true),(true,true),(false,false)] {
+        paint(&mut panels,layout.music_controls(music).quick_actions(quick),0.);
+        assert_eq!(panels.layers.each_ref().map(Option::is_some),[music,quick]);
     }
 }

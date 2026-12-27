@@ -70,6 +70,7 @@ pub enum Key {
     DockTintStrength,
     /// the gap between the dock and the screen edge it sits on, in DIPs
     DockGap,
+    IconSpacing,
     /// 0 left, 1 bottom, 2 right
     DockPosition,
     /// 0 auto, 1 English, 2 Indonesian, 3 Simplified Chinese
@@ -99,6 +100,20 @@ pub enum Key {
     BarAutoHide,
     InputState,
     ClockFormat,
+    DragWindows,
+    FolderPins,
+    DragDownloads,
+    StagePair,
+    TrayFavorites,
+    PausePerScreen,
+    DropShelf,
+    WindowSearch,
+    OverlapHide,
+    DockOverflow,
+    GuardPins,
+    TaskbarGuard,
+    SimpleZoom,
+    FollowMotion,
 }
 
 pub enum Change {
@@ -244,6 +259,10 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             c.dock_tint = "color".into(); // picking a colour is asking for it
             return changed;
         }
+        Key::IconSpacing => {
+            let next = v.round().clamp(config::ICON_SPACING.0, config::ICON_SPACING.1);
+            return std::mem::replace(&mut c.icon_spacing,next)!=next;
+        }
         Key::DockGap => {
             c.dock_gap = v.round().clamp(config::DOCK_GAP.0, config::DOCK_GAP.1);
             None
@@ -270,7 +289,10 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::WheelVolume => Some(&mut c.wheel_volume),
         Key::ShowVolume => Some(&mut c.show_volume),
         Key::NetSpeed => Some(&mut c.net_speed),
-        Key::InlineTray => Some(&mut c.inline_tray),
+        Key::InlineTray => {
+            if c.inline_tray != on { c.tray_auto_shown = false; }
+            Some(&mut c.inline_tray)
+        }
         Key::MenuLogo => {
             let name = config::LOGOS[(v.round() as usize).min(config::LOGOS.len() - 1)];
             let changed = c.menu_logo != name;
@@ -308,6 +330,20 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::MenuBarSolid => Some(&mut c.menu_bar_solid),
         Key::Genie => Some(&mut c.genie),
         Key::ReduceMotion => Some(&mut c.reduce_motion),
+        Key::DragWindows => Some(&mut c.drag_windows),
+        Key::FolderPins => Some(&mut c.folder_pins),
+        Key::DragDownloads => Some(&mut c.drag_downloads),
+        Key::StagePair => Some(&mut c.stage_pair),
+        Key::TrayFavorites => Some(&mut c.tray_favorites),
+        Key::PausePerScreen => Some(&mut c.pause_per_screen),
+        Key::DropShelf => Some(&mut c.drop_shelf),
+        Key::WindowSearch => Some(&mut c.window_search),
+        Key::OverlapHide => Some(&mut c.overlap_hide),
+        Key::DockOverflow => Some(&mut c.dock_overflow),
+        Key::GuardPins => Some(&mut c.guard_pins),
+        Key::TaskbarGuard => Some(&mut c.taskbar_guard),
+        Key::SimpleZoom => Some(&mut c.simple_zoom),
+        Key::FollowMotion => Some(&mut c.follow_motion),
         Key::LiveGlass => Some(&mut c.live_glass),
         Key::LaunchBounce => Some(&mut c.launch_bounce),
         Key::BounceUntilOpened => Some(&mut c.attention_repeat),
@@ -331,6 +367,8 @@ pub fn reset_animations(c: &mut Config) {
     c.hide_delay_ms = d.hide_delay_ms;
     c.hide_speed = d.hide_speed;
     c.reduce_motion = d.reduce_motion;
+    c.simple_zoom=d.simple_zoom;
+    c.follow_motion=d.follow_motion;
     c.launch_bounce = d.launch_bounce;
     c.attention_repeat = d.attention_repeat;
 }
@@ -434,11 +472,11 @@ const INSET: f32 = 16.0;
 const TITLE_H: f32 = 22.0;
 
 /// Navigation order and localized titles.
-const PANES: [&str; 9] = ["Dock", "Menu Bar", "Desktop", "General", "Appearance", "Apps & pins", "Motion", "Material", "Clock & input"];
-const NAV: [usize; PANES.len()] = [0, 4, 7, 6, 1, 8, 5, 2, 3];
+const PANES: [&str; 11] = ["Dock", "Menu Bar", "Desktop", "General", "Appearance", "Apps & pins", "Motion", "Material", "Clock & input", "Drag and drop", "Window switching"];
+const NAV: [usize; PANES.len()] = [0, 4, 7, 6, 9, 5, 1, 8, 2, 10, 3];
 const ID_PANE: u32 = 120; // 120 + page
 const SIDE_W: f32 = 170.0;
-/// Reserve enough space for all twelve Dock switches at the same window height.
+/// Keep a fixed canvas when switching pages, including on compact desktops.
 const PANE_H: f32 = 606.0;
 
 fn claude_login_present()->bool{
@@ -455,15 +493,12 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
         0 => {
             v.push(("Dock behavior",vec![
                 S(AutoHide,"Hide even outside full screen"),
+                S(OverlapHide,"Hide only when a window overlaps the Dock"),
+                Row::Note("Takes priority over hiding outside full screen. The full-screen options stay separate."),
                 S(FullscreenReveal,"Reveal Dock at the edge in full screen"),
                 S(SecondaryDocks,"Bottom dock on every monitor"),
-                S(WindowFan,"Preview windows on hover"),
-                S(ClickCycles,"Click cycles through an app's windows"),
+                S(PausePerScreen,"Pause visual effects on the full-screen display"),
                 S(WheelVolume,"Scroll over the Dock to change volume"),
-            ]));
-            v.push(("Dock items",vec![
-                S(Recents,"Show recent apps"), S(Downloads,"Show Downloads stack"),
-                S(Batteries,"Show battery when a supported device connects"), S(Badges,"Notification badges"),
             ]));
             v.push(("Shortcuts", vec![
                 S(MusicControls, "Show left-side music controls"),
@@ -478,6 +513,8 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 bar.push(S(BarAutoHide,"Auto-hide the menu bar"));
                 bar.push(S(TrayIcons,"Background apps button"));
                 bar.push(S(InlineTray,"Show background app icons"));
+                bar.push(S(TrayFavorites,"Allow pinning up to four icons to the menu bar"));
+                if c.tray_favorites {bar.push(Row::Note("Use the pin control in Background Apps. Enable background app icons to show pins."));}
                 if c.menu_auto_hide {
                     bar.push(Row::Note("Move to the top edge to reveal the menu bar without moving windows."));
                 }
@@ -488,13 +525,17 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 if !c.menu_auto_hide {look.push(S(MenuBarSolid, "Solid bar over maximized windows"));}
                 v.push(("Menu appearance",look));
             }
-            v.push(("Windows taskbar",vec![S(HideTaskbar,"Hide the Windows taskbar")]));
+            v.push(("Windows taskbar",vec![S(HideTaskbar,"Hide the Windows taskbar"),
+                S(TaskbarGuard,"Recover the taskbar if MacDock exits unexpectedly"),
+                Row::Note("Uses a separate, non-elevated process only while hiding the Windows taskbar.")]));
         }
         2 => {
             let mut group=vec![S(Stage,"Stage Manager")];
             if c.stage_manager {
                 group.push(S(StageSidebar,"Show recent apps on the left"));
                 group.push(S(StageIconsOnly,"Use icons and titles instead of live previews"));
+                group.push(S(StagePair,"Temporarily place two windows side by side"));
+                if c.stage_pair {group.push(Row::Note("Ctrl-click a card to tile. Repeat to undo. Shift-click to group."));}
                 group.push(Row::Note(if c.stage_sidebar{"The sidebar steps aside for overlapping windows. Scroll to browse groups."}else{"Move to the middle of the left edge to reveal window groups."}));
             }
             v.push(("Window groups",group));
@@ -506,11 +547,15 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             v.push(("Size and position", vec![
                 Row::Slider(IconSize, "Icon size", config::ICON_SIZE.0, config::ICON_SIZE.1),
                 Row::Slider(Magnify, "Magnification", config::MAGNIFY.0, config::MAGNIFY.1),
+                Row::Slider(IconSpacing, "Icon spacing", config::ICON_SPACING.0, config::ICON_SPACING.1),
                 Row::Slider(DockGap, "Distance from screen edge", 0., config::DOCK_GAP.1),
                 Row::Menu(DockPosition, "Position on screen", &POS_NAMES),
-                Row::Note("Hold Ctrl and scroll over the Dock to resize the icons."),
             ]));
             v.push(("Icons",vec![S(Tiles,"Use rounded icon tiles"),S(Reflections,"Reflect icons on the Dock")]));
+            v.push(("Auto-hide",vec![
+                Row::Slider(HideDelay, "Delay before hiding", 0., config::HIDE_DELAY_MS.1),
+                Row::Slider(HideSpeed, "Slide speed", config::SPEED.0, config::SPEED.1),
+            ]));
         }
         7 => {
             let mut rows=vec![Row::Choice(DockMaterial,"Background",&MATERIAL_NAMES),
@@ -553,21 +598,36 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
         6 => {
             v.push(("Animation",vec![
                 S(Genie,"Animate minimize and restore"),
+                S(SimpleZoom,"Use a simple zoom instead of the Genie effect"),
+                S(FollowMotion,"Follow Windows animation settings"),
                 Row::Slider(GenieMs,"Minimize duration", config::GENIE_MS.0, config::GENIE_MS.1),
                 Row::Slider(RestoreMs,"Restore duration",config::GENIE_MS.0,config::GENIE_MS.1),
                 S(BounceUntilOpened,"Bounce until opened"),
                 Row::Slider(MagnifySpeed,"Magnification speed", config::SPEED.0, config::SPEED.1),
                 S(LaunchBounce,"Bounce icons while apps open"), S(ReduceMotion,"Reduce motion"),
             ]));
-            v.push(("Auto-hide",vec![
-                Row::Slider(HideDelay, "Delay before hiding", 0., config::HIDE_DELAY_MS.1),
-                Row::Slider(HideSpeed, "Slide speed", config::SPEED.0, config::SPEED.1),
-                Row::Note("By default the Dock stays visible except in full screen. Adjust hiding in Dock."),
-            ]));
         }
-        _ => {
+        3 => {
             v.push(("",vec![Row::Dropdown(Language), S(UpdateCheck,"Automatically check GitHub for updates")]));
             v.push(("Search",vec![S(WinSpotlight,"Windows key opens Spotlight"),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
+            v.push(("Window search",vec![S(WindowSearch,"Search open windows by title or pinyin"),Row::Note("Use Search on the switcher or open Spotlight and type / followed by a title.")]));
+        }
+        9 => {
+            v.push(("Drag and drop",vec![
+                S(GuardPins,"Require Shift to drag a pinned icon off the Dock"),S(DragWindows,"Choose a window while dragging files"),Row::Note("Drag to an app and wait. Choose a preview, then drop inside the real window."),S(DropShelf,"Show a temporary file shelf while dragging"),Row::Note("Only local file paths are kept until exit. Clear removes references only.")]));
+            v.push(("Dock items",vec![
+                S(DockOverflow,"Page through icons when the Dock gets crowded"),
+                S(DragDownloads,"Drag files out of Downloads and folder menus"),
+                S(FolderPins,"Allow pinning My Apps folders to the Dock"),
+                S(Recents,"Show recent apps"), S(Downloads,"Show Downloads stack"),
+                S(Batteries,"Show battery when a supported device connects"), S(Badges,"Notification badges"),
+            ]));
+        }
+        10 => {
+            v.push(("Window previews",vec![
+                S(WindowFan,"Preview windows on hover"),
+                S(ClickCycles,"Click cycles through an app's windows"),
+            ]));
             let mut tab=vec![S(Switcher,"Mac-style Alt+Tab")];
             if c.app_switcher {
                 tab.push(S(ThisScreen,"Alt+Tab: windows on this screen only"));
@@ -579,6 +639,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             }
             v.push(("Window switching",tab));
         }
+        _ => {}
     }
     v
 }
@@ -765,17 +826,18 @@ impl Settings {
             Key::GenieMs | Key::RestoreMs | Key::HideDelay => crate::i18n::fmt!("{:.2} s", "{:.2} 秒", v / 1000.0),
             Key::MagnifySpeed | Key::HideSpeed => format!("{v:.2}×"),
             Key::DockTintStrength | Key::PlateOpacity => format!("{:.0}%", v * 100.0),
-            Key::WidgetFrost => format!("{v:.0}%"),
+            Key::WidgetFrost | Key::IconSpacing => format!("{v:.0}%"),
             _ => String::new(),
         }
     }
 
     /// A slider's min and max as drawn; None for switches and choices.
     fn range(k: Key) -> Option<(f64, f64)> {
-        // This is on the pointer-move path. Do not allocate all seven pages on each tick.
+        // This is on the pointer-move path. Do not allocate the settings pages on each tick.
         Some(match k {
             Key::IconSize => config::ICON_SIZE,
             Key::Magnify => config::MAGNIFY,
+            Key::IconSpacing => config::ICON_SPACING,
             Key::DockGap => config::DOCK_GAP,
             Key::WidgetFrost => (0., 100.),
             Key::DockTintStrength | Key::PlateOpacity => (0., 1.),
@@ -1029,6 +1091,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         // a #RRGGBB from config.json highlights none of the named ones
         Key::DockTintColor => config::TINT_COLORS.iter().position(|(n, _)| n.eq_ignore_ascii_case(&c.dock_tint_color)).map_or(TINT_CUSTOM as f64, |i| i as f64),
         Key::DockTintStrength => c.dock_tint_strength,
+        Key::IconSpacing => c.icon_spacing,
         Key::DockGap => c.dock_gap,
         Key::Snow => EFFECTS.iter().position(|x| *x == c.precipitation).unwrap_or(0) as f64,
         Key::StageSidebar => b(c.stage_sidebar),
@@ -1068,6 +1131,20 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::MenuBarSolid => b(c.menu_bar_solid),
         Key::Genie => b(c.genie),
         Key::ReduceMotion => b(c.reduce_motion),
+        Key::DragWindows => b(c.drag_windows),
+        Key::FolderPins => b(c.folder_pins),
+        Key::DragDownloads => b(c.drag_downloads),
+        Key::StagePair => b(c.stage_pair),
+        Key::TrayFavorites => b(c.tray_favorites),
+        Key::PausePerScreen => b(c.pause_per_screen),
+        Key::DropShelf => b(c.drop_shelf),
+        Key::WindowSearch => b(c.window_search),
+        Key::OverlapHide => b(c.overlap_hide),
+        Key::DockOverflow => b(c.dock_overflow),
+        Key::GuardPins => b(c.guard_pins),
+        Key::TaskbarGuard => b(c.taskbar_guard),
+        Key::SimpleZoom => b(c.simple_zoom),
+        Key::FollowMotion => b(c.follow_motion),
         Key::LiveGlass => b(c.live_glass),
         Key::LaunchBounce => b(c.launch_bounce),
         Key::BounceUntilOpened => b(c.attention_repeat),
@@ -1079,7 +1156,8 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 70] = [
+const ALL: [Key; 85] = [
+    Key::DragWindows, Key::StagePair, Key::GuardPins, Key::DockOverflow, Key::TaskbarGuard, Key::FolderPins, Key::DragDownloads, Key::TrayFavorites, Key::PausePerScreen, Key::DropShelf, Key::WindowSearch, Key::OverlapHide, Key::SimpleZoom, Key::FollowMotion,
     Key::BarAutoHide, Key::InputState, Key::ShowTrash, Key::ConfirmClose, Key::Reflections,
     Key::PlateOpacity, Key::DockMaterial, Key::ClockFormat, Key::RestoreMs,
     Key::QuickActions, Key::WheelVolume, Key::MenuLogo, Key::ShowVolume, Key::NetSpeed, Key::InlineTray, Key::WidgetFrost,
@@ -1090,7 +1168,7 @@ const ALL: [Key; 70] = [
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::SwitcherElevated, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
-    Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
+    Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::IconSpacing, Key::DockPosition, Key::MenuBarSolid,
     Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck, Key::MusicControls,
 ];
 
@@ -1222,11 +1300,13 @@ fn miniature(ui:&mut Ui,x:f32,y:f32,c:&Config,pane:usize){
     else{
         let scale=(c.icon_size as f32/38.).sqrt().clamp(0.62,1.34);
         let offset=y+h-2.-(c.dock_gap as f32*0.42)-16.*scale;
-        let left=x+(w-93.*scale)*0.5;
-        ui.fill(left,offset,93.*scale,16.*scale,7.*scale,white(103));
-        ui.outline(left,offset,93.*scale,16.*scale,7.*scale,0.8,white(162));
+        let pitch=10.+2.2*(c.icon_spacing as f32*0.01);
+        let width=19.8+6.*pitch;
+        let left=x+(w-width*scale)*0.5;
+        ui.fill(left,offset,width*scale,16.*scale,7.*scale,white(103));
+        ui.outline(left,offset,width*scale,16.*scale,7.*scale,0.8,white(162));
         for (i,(r,g,b)) in [(38,150,255),(255,252,250),(102,87,229),(255,114,104),(76,209,136),(254,182,63),(73,124,240)].into_iter().enumerate(){
-            let a=left+(5.+12.2*i as f32)*scale;
+            let a=left+(5.+pitch*i as f32)*scale;
             let z=if pane==4 && i==3 {(c.magnify as f32).min(1.8)}else{1.};
             let d=10.*scale*z;
             let (ix,iy)=(a+5.*scale-d*0.5,offset+13.*scale-d);
@@ -1306,19 +1386,20 @@ impl Content for Settings {
         miniature(ui,(SIDE_W-139.)/2.,53.,&self.cfg,self.pane);
         let brand="MacDock";
         ui.text_mid((SIDE_W-ui.text_w(brand,18.,650))*0.5,160.,brand,18.,650,white(252),SIDE_W);
-        let mut sy=186.;
+        let mut sy=176.;
+        let nav_h = 33.;
         for i in NAV {
             let name = PANES[i];
             let current=i==self.pane;
-            let hot=ui.hit(ID_PANE+i as u32,0.,sy,SIDE_W,38.);
+            let hot=ui.hit(ID_PANE+i as u32,0.,sy,SIDE_W,nav_h);
             if current{
-                if let Some(path)=crate::gfx::rrect(0.,sy,SIDE_W,38.,12.){
-                    ui.gradient(&path,(0.,sy),(SIDE_W,sy+38.),&[(0.,(36,142,255,244)),(1.,(40,103,234,240))]);
+                if let Some(path)=crate::gfx::rrect(0.,sy,SIDE_W,nav_h,12.){
+                    ui.gradient(&path,(0.,sy),(SIDE_W,sy+nav_h),&[(0.,(36,142,255,244)),(1.,(40,103,234,240))]);
                 }
-                ui.outline(0.,sy,SIDE_W,38.,12.,0.8,white(59));
-            }else if hot{ui.fill(0.,sy,SIDE_W,38.,12.,white(22));}
+                ui.outline(0.,sy,SIDE_W,nav_h,12.,0.8,white(59));
+            }else if hot{ui.fill(0.,sy,SIDE_W,nav_h,12.,white(22));}
             let col=if current{white(255)}else{(185,206,244,255)};
-            let cy=sy+19.;
+            let cy=sy+nav_h*0.5;
             match i{
                 0=>{
                     ui.outline(11.,cy-6.,20.,12.,4.,1.4,col);
@@ -1338,12 +1419,14 @@ impl Content for Settings {
                 5=>ui.glyph(21.,cy,'\u{E71D}',17.,col),
                 7=>ui.glyph(21.,cy,'\u{E81E}',17.,col),
                 8=>ui.glyph(21.,cy,'\u{E917}',17.,col),
+                9=>ui.glyph(21.,cy,'\u{E8DE}',17.,col),
+                10=>ui.glyph(21.,cy,'\u{E7C4}',17.,col),
                 6=>ui.glyph(21.,cy,'\u{E916}',17.,col),
                 _=>ui.glyph(21.,cy,'\u{E713}',18.,col),
             }
             ui.text_mid(42.,cy,t(name),14.,if current{600}else{450},white(if current{255}else{225}),SIDE_W-48.);
             if i==3 && crate::update::available(){ui.circle(SIDE_W-15.,cy,4.,(255,168,86,255));}
-            sy+=39.;
+            sy+=nav_h+1.;
         }
         if due {
             let msg = t("Restart Dock to apply the marked settings.");
@@ -1356,7 +1439,8 @@ impl Content for Settings {
         let x=SIDE_W+COL_GAP;
         let pw=cw-x;
         let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts",
-            "Preview size, magnification and glass", "Choose apps and window previews", "Tune animation and auto-hide timing", "Glass, colour and transparency", "Time, language and status items"];
+            "Hold Ctrl and scroll over the Dock to resize the icons.", "Choose apps and window previews", "Tune animation and auto-hide timing", "Glass, colour and transparency", "Time, language and status items",
+            "Drag files, protect pins and choose Dock items", "Previews, shortcuts and administrator windows"];
         if self.pane==3 && !self.updates {
             let label=if crate::update::available(){"Update available"}else{"Check for updates"};
             let width=(ui.text_w(t(label),13.,500)+72.).clamp(166.,pw*0.49);
@@ -1378,10 +1462,7 @@ impl Content for Settings {
             if rows.iter().any(|row|matches!(row,Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
                 rows.push(Row::Note("no Claude Code login"));
             }
-            // Thirteen switches on the Dock page need room for the final
-            // hit target. Keep full-size rows and tighten only the two gaps.
-            let gap = if self.pane == 0 { 10.0 } else { 18.0 };
-            y = self.group(ui, x, y, pw, title, &rows) + gap;
+            y = self.group(ui, x, y, pw, title, &rows) + 12.;
             if matches!(rows.first(),Some(Row::Switch(Key::Widgets,_))) && self.cfg.desktop_widgets && self.started[1] {
                 action(ui,ID_WIDGETS,x,y-10.,pw,'\u{E70F}',"Edit Widgets…",false);
                 y+=48.;
@@ -1776,7 +1857,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [13,7,4,8,2,4,4,1,4].into_iter().enumerate(){
+        for (page,count) in [9,9,5,4,2,4,6,1,4,10,7].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1794,7 +1875,8 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),47);
+        assert_eq!(seen.len(),61);
+        assert!(seen.contains(&Key::DragDownloads) && seen.contains(&Key::FolderPins));
         assert!(seen.contains(&Key::MusicControls) && seen.contains(&Key::QuickActions));
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
@@ -1910,12 +1992,13 @@ mod tests {
         for lang in ["zh-CN","en","id"]{
             crate::i18n::set(lang);
             let mut c=Config::default();
+            c.stage_manager=true;c.desktop_widgets=true;
             c.menu_bar=true;c.menu_auto_hide=true;c.dock_tint="color".into();
             c.clock_format="custom".into();c.clock_pattern="yyyy年MM月dd日 ddd HH:mm:ss".into();
             c.ai_usage=true;c.claude_usage_oauth=true;c.app_switcher=true;
             let mut s=Settings::new(&c);
             s.claude_login=false;
-            for page in [0,1,5,7,8]{
+            for page in 0..PANES.len() as u32{
                 s.click(ID_PANE+page,0.);
                 if page==8{s.click(ID_PATTERN,0.);}
                 for scale in [1.,1.25,1.5,1.75,2.]{

@@ -11,10 +11,15 @@ pub struct Config {
     pub dock_order: Vec<u64>,
     /// Opaque presentation keys only. Never used for launching or input.
     pub tray_order: Vec<[u64; 3]>,
+    pub tray_pins: Vec<[u64; 3]>,
+    // Remember whether pinning, rather than a user setting, revealed the icons.
+    pub(crate) tray_auto_shown: bool,
     pub icon_size: f64,
     pub magnify: f64,
     /// Gap between the dock and the screen edge it sits on, in DIPs (0: the plate touches the edge).
     pub dock_gap: f64,
+    /// Percent of the existing per-edge spacing. Independent of screen inset.
+    pub icon_spacing: f64,
     /// Which screen edge the dock sits on: "left", "bottom" or "right".
     pub dock_position: String,
     pub hide_taskbar: bool,
@@ -108,6 +113,20 @@ pub struct Config {
     pub hide_speed: f64,
     /// Snap instead of animating: magnification, auto-hide and a very short minimize.
     pub reduce_motion: bool,
+    pub drag_windows: bool,
+    pub folder_pins: bool,
+    pub drag_downloads: bool,
+    pub stage_pair: bool,
+    pub tray_favorites: bool,
+    pub pause_per_screen: bool,
+    pub drop_shelf: bool,
+    pub window_search: bool,
+    pub overlap_hide: bool,
+    pub dock_overflow: bool,
+    pub guard_pins: bool,
+    pub taskbar_guard: bool,
+    pub simple_zoom: bool,
+    pub follow_motion: bool,
     /// The dock's glass shows the app windows behind it, captured live (backdrop.rs). Off: the wallpaper only,
     /// for GPUs or drivers that struggle with window capture.
     pub live_glass: bool,
@@ -166,6 +185,7 @@ pub const HIDE_DELAY_MS: (f64, f64) = (0.0, 2000.0);
 pub const SPEED: (f64, f64) = (0.25, 4.0);
 /// Settings slider range for the gap under the dock, in DIPs
 pub const DOCK_GAP: (f64, f64) = (0.0, 24.0);
+pub const ICON_SPACING: (f64, f64) = (50.0, 200.0);
 
 /// `DockPosition` values, in the order Settings shows them.
 pub const LOGOS: [&str; 3] = ["windows", "apple", "custom"];
@@ -234,10 +254,42 @@ pub fn icon_cross(edge: DockEdge, outer: f64, pad: f64, size: f64, bounce: f64) 
     }
 }
 
+static WINDOWS_MOTION:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(true);
+
+pub fn refresh_motion()->bool{
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::Win32::Foundation::BOOL;
+    let mut on=BOOL(1);
+    if unsafe{SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,Some((&mut on as *mut BOOL).cast()),SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))}.is_err(){return false;}
+    WINDOWS_MOTION.swap(on.as_bool(),std::sync::atomic::Ordering::Relaxed)!=on.as_bool()
+}
+
 impl Config {
+    pub(crate) fn set_tray_pins(&mut self, pins: Vec<[u64; 3]>) {
+        if self.tray_pins.is_empty() && !pins.is_empty() && !self.inline_tray {
+            self.inline_tray = true;
+            self.tray_auto_shown = true;
+        } else if pins.is_empty() && self.tray_auto_shown {
+            self.inline_tray = false;
+            self.tray_auto_shown = false;
+        }
+        self.tray_pins = pins;
+    }
+
+    pub(crate) fn show_inline_tray(&self) -> bool {
+        self.inline_tray && (!self.tray_auto_shown || self.tray_favorites)
+    }
+
+    /// Resolution is runtime only. Never copy Windows preferences into the user's profile.
+    pub fn system_motion_off(&self)->bool{
+        self.follow_motion && !WINDOWS_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn motion_reduced(&self)->bool{self.reduce_motion || self.system_motion_off()}
+    pub fn play_transitions(&self)->bool{self.genie && !self.system_motion_off()}
+
     /// Per-frame smoothing factor for a rate (1/s) scaled by a speed setting; 1 = jump there now.
     pub fn ease(&self, dt: f64, rate: f64, speed: f64) -> f64 {
-        if self.reduce_motion {
+        if self.motion_reduced() {
             1.0
         } else {
             1.0 - (-dt * rate * speed).exp()
@@ -256,11 +308,11 @@ impl Config {
 
     /// Resolved mode shared by all displays.
     pub fn snowing(&self) -> bool {
-        !self.reduce_motion && crate::snow::snowing()
+        !self.motion_reduced() && crate::snow::snowing()
     }
 
     pub fn genie_secs(&self, restore: bool) -> f64 {
-        if self.reduce_motion { 0.15 } else if restore {self.restore_ms / 1000.} else { self.genie_ms / 1000.0 }
+        if self.motion_reduced() { 0.15 } else if restore {self.restore_ms / 1000.} else { self.genie_ms / 1000.0 }
     }
 }
 
@@ -361,9 +413,12 @@ impl Default for Config {
             .collect(),
             dock_order: Vec::new(),
             tray_order: Vec::new(),
+            tray_pins: Vec::new(),
+            tray_auto_shown: false,
             icon_size: 38.0,
             magnify: 1.55,
             dock_gap: 5.0,
+            icon_spacing: 100.,
             dock_position: "bottom".into(),
             hide_taskbar: true,
             menu_bar: true,
@@ -422,6 +477,20 @@ impl Default for Config {
             hide_delay_ms: 350.0,
             hide_speed: 1.0,
             reduce_motion: false,
+            drag_windows: true,
+            folder_pins: true,
+            drag_downloads: true,
+            stage_pair: true,
+            tray_favorites: true,
+            pause_per_screen: true,
+            drop_shelf: false,
+            window_search: true,
+            overlap_hide: false,
+            dock_overflow: false,
+            guard_pins: false,
+            taskbar_guard: false,
+            simple_zoom: false,
+            follow_motion: false,
             live_glass: true,
             launch_bounce: true,
             attention_repeat: false,
@@ -520,6 +589,7 @@ impl Config {
         b("ShowVolume", &mut c.show_volume);
         b("NetSpeed", &mut c.net_speed);
         b("InlineTray", &mut c.inline_tray);
+        b("TrayPinsAutoShown", &mut c.tray_auto_shown);
         b("Badges", &mut c.badges);
         b("TrayIcons", &mut c.tray_icons);
         b("MenuBarSolidWhenMaximized", &mut c.menu_bar_solid);
@@ -545,6 +615,20 @@ impl Config {
         b("SwitcherPerWindow", &mut c.switcher_per_window);
         b("AltBacktick", &mut c.alt_backtick);
         b("ReduceMotion", &mut c.reduce_motion);
+        b("DragWindows", &mut c.drag_windows);
+        b("FolderPins", &mut c.folder_pins);
+        b("DragDownloads", &mut c.drag_downloads);
+        b("StagePair", &mut c.stage_pair);
+        b("TrayFavorites", &mut c.tray_favorites);
+        b("PausePerScreen", &mut c.pause_per_screen);
+        b("DropShelf", &mut c.drop_shelf);
+        b("WindowSearch", &mut c.window_search);
+        b("OverlapHide", &mut c.overlap_hide);
+        b("DockOverflow", &mut c.dock_overflow);
+        b("GuardPins", &mut c.guard_pins);
+        b("TaskbarGuard", &mut c.taskbar_guard);
+        b("SimpleZoom", &mut c.simple_zoom);
+        b("FollowMotion", &mut c.follow_motion);
         // "DockLiquidGlass" is the name people guessed for it (#12); LiveGlass wins when both are there
         b("DockLiquidGlass", &mut c.live_glass);
         b("LiveGlass", &mut c.live_glass);
@@ -628,6 +712,15 @@ impl Config {
         if let Some(Value::Object(o)) = v.remove("IconOverrides") {
             c.icon_overrides = o;
         }
+        if let Some(Value::Array(pins))=v.remove("TrayPins"){
+            for item in pins.into_iter().take(ORDER_LIMIT){
+                if let Ok(token)=serde_json::from_value::<[u64;3]>(item) {
+                    if crate::tray::pins::valid(token) && !c.tray_pins.contains(&token){c.tray_pins.push(token);}
+                    if c.tray_pins.len()==crate::tray::pins::MAX{break;}
+                }
+            }
+        }
+        c.tray_auto_shown &= c.inline_tray && !c.tray_pins.is_empty();
         if let Some(Value::Array(order)) = v.remove("TrayOrder") {
             for value in order.into_iter().take(ORDER_LIMIT) {
                 if let Ok(key) = serde_json::from_value::<[u64; 3]>(value) {
@@ -650,6 +743,9 @@ impl Config {
         }
         if let Some(x) = v.remove("Magnify").and_then(|x| x.as_f64()) {
             c.magnify = x.clamp(MAGNIFY.0, MAGNIFY.1);
+        }
+        if let Some(x) = v.remove("IconSpacing").and_then(|x| x.as_f64()) {
+            c.icon_spacing = x.round().clamp(ICON_SPACING.0, ICON_SPACING.1);
         }
         if let Some(x) = v.remove("DockGap").and_then(|x| x.as_f64()) {
             c.dock_gap = x.clamp(DOCK_GAP.0, DOCK_GAP.1);
@@ -735,6 +831,7 @@ impl Config {
         }
         // written apart: one more key in the json! above overflows the macro's recursion limit
         m.insert("StageIconsOnly".into(),json!(self.stage_icons_only));
+        if !self.tray_pins.is_empty(){m.insert("TrayPins".into(),json!(self.tray_pins));}
         if !self.tray_order.is_empty() {
             m.insert("TrayOrder".into(), json!(self.tray_order));
         }
@@ -748,8 +845,14 @@ impl Config {
         m.insert("ShowVolume".into(), json!(self.show_volume));
         m.insert("NetSpeed".into(), json!(self.net_speed));
         m.insert("InlineTray".into(), json!(self.inline_tray));
+        if self.tray_auto_shown && self.inline_tray && !self.tray_pins.is_empty() {
+            m.insert("TrayPinsAutoShown".into(), json!(true));
+        }
         m.insert("WidgetFrost".into(), json!(self.widget_frost));
         m.insert("DockGap".into(), json!(self.dock_gap));
+        if self.icon_spacing != 100. {
+            m.insert("IconSpacing".into(), json!(self.icon_spacing));
+        }
         m.insert("DockPosition".into(), json!(self.dock_position));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
         m.insert("MenuBarAutoHide".into(),json!(self.menu_auto_hide));
@@ -762,6 +865,20 @@ impl Config {
         m.insert("DockOpacity".into(),json!(self.dock_opacity));
         m.insert("DockMaterial".into(),json!(self.dock_material));
         m.insert("DockReflections".into(),json!(self.reflections));
+        if !self.drag_windows { m.insert("DragWindows".into(),json!(self.drag_windows)); }
+        if !self.folder_pins { m.insert("FolderPins".into(),json!(self.folder_pins)); }
+        if !self.drag_downloads { m.insert("DragDownloads".into(),json!(self.drag_downloads)); }
+        if !self.stage_pair { m.insert("StagePair".into(),json!(self.stage_pair)); }
+        if !self.tray_favorites { m.insert("TrayFavorites".into(),json!(self.tray_favorites)); }
+        if !self.pause_per_screen { m.insert("PausePerScreen".into(),json!(self.pause_per_screen)); }
+        if self.drop_shelf { m.insert("DropShelf".into(),json!(self.drop_shelf)); }
+        if !self.window_search { m.insert("WindowSearch".into(),json!(self.window_search)); }
+        if self.overlap_hide { m.insert("OverlapHide".into(),json!(self.overlap_hide)); }
+        if self.dock_overflow { m.insert("DockOverflow".into(),json!(self.dock_overflow)); }
+        if self.guard_pins { m.insert("GuardPins".into(),json!(self.guard_pins)); }
+        if self.taskbar_guard { m.insert("TaskbarGuard".into(),json!(self.taskbar_guard)); }
+        if self.simple_zoom { m.insert("SimpleZoom".into(),json!(self.simple_zoom)); }
+        if self.follow_motion { m.insert("FollowMotion".into(),json!(self.follow_motion)); }
         Value::Object(m)
     }
 
@@ -1093,4 +1210,99 @@ fn old_motion_and_material_are_unchanged_new_controls_roundtrip(){
     assert_eq!((&*c.clock_format,&*c.clock_pattern),("custom","HH时mm分"));
     assert_eq!(clock_pattern("bad\npattern"),None);
     assert_eq!(clock_pattern(&"时".repeat(37)),None);
+}
+
+#[test]
+fn collaboration_options_are_independent_and_sparse() {
+    let old=json!({"AutoHide":true,"FullscreenReveal":true,"AppsInDock":true,"Pinned":[APPS_ITEM,"x.exe"],"Keep":42});
+    let mut c=Config::from_value(Some(old)).unwrap();
+    let first=c.to_value();
+    assert!(c.auto_hide && c.fullscreen_reveal && !c.overlap_hide);
+    assert!(first.get("DragWindows").is_none()); c.drag_windows = false;
+    assert!(first.get("FolderPins").is_none()); c.folder_pins = false;
+    assert!(first.get("DragDownloads").is_none()); c.drag_downloads = false;
+    assert!(first.get("StagePair").is_none()); c.stage_pair = false;
+    assert!(first.get("TrayFavorites").is_none()); c.tray_favorites = false;
+    assert!(first.get("PausePerScreen").is_none()); c.pause_per_screen = false;
+    assert!(first.get("DropShelf").is_none()); c.drop_shelf = true;
+    assert!(first.get("WindowSearch").is_none()); c.window_search = false;
+    assert!(first.get("OverlapHide").is_none()); c.overlap_hide = true;
+    assert!(first.get("DockOverflow").is_none()); c.dock_overflow = true;
+    assert!(first.get("GuardPins").is_none()); c.guard_pins = true;
+    assert!(first.get("TaskbarGuard").is_none()); c.taskbar_guard = true;
+    assert!(first.get("SimpleZoom").is_none()); c.simple_zoom = true;
+    assert!(first.get("FollowMotion").is_none()); c.follow_motion = true;
+    let changed=c.to_value();
+    let round=Config::from_value(Some(changed.clone())).unwrap();
+    assert_eq!(round.to_value(),changed);
+    assert_eq!(round.pinned,c.pinned);
+    assert_eq!(changed["Keep"],42);
+    assert_eq!(changed["DragWindows"],false);
+    assert_eq!(changed["FolderPins"],false);
+    assert_eq!(changed["DragDownloads"],false);
+    assert_eq!(changed["StagePair"],false);
+    assert_eq!(changed["TrayFavorites"],false);
+    assert_eq!(changed["PausePerScreen"],false);
+    assert_eq!(changed["DropShelf"],true);
+    assert_eq!(changed["WindowSearch"],false);
+    assert_eq!(changed["OverlapHide"],true);
+    assert_eq!(changed["DockOverflow"],true);
+    assert_eq!(changed["GuardPins"],true);
+    assert_eq!(changed["TaskbarGuard"],true);
+    assert_eq!(changed["SimpleZoom"],true);
+    assert_eq!(changed["FollowMotion"],true);
+}
+
+#[test]
+fn favorites_survive_hidden_bar_and_do_not_change_grid_order(){
+    let mut cfg=Config::from_value(Some(json!({"AppsInDock":true,"TrayOrder":[[6,4,1]],"TrayPins":[null,[0,0,0],[1,2,3],[1,2,3],[3,0,4],[0,1,0],[4,1,2],[7,8,9]]}))).unwrap();
+    cfg.tray_favorites=false;
+    let mut next=Config::from_value(Some(cfg.to_value())).unwrap();
+    assert_eq!(next.tray_pins,[[1,2,3],[3,0,4],[0,1,0],[4,1,2]]);
+    assert_eq!(next.tray_order,[[6,4,1]]);
+    next.tray_pins.clear();
+    assert!(next.to_value().get("TrayPins").is_none());
+}
+
+#[test]
+fn pin_changes_preserve_an_explicit_background_icon_preference() {
+    let mut c = Config {inline_tray:false, ..Config::default()};
+    c.set_tray_pins(vec![[1,2,3], [4,5,6]]);
+    assert!(c.show_inline_tray());
+    let mut c = Config::from_value(Some(c.to_value())).unwrap();
+    c.tray_favorites = false;
+    assert!(!c.show_inline_tray());
+    c.tray_favorites = true;
+    c.set_tray_pins(vec![]);
+    assert!(!c.inline_tray);
+    assert!(c.to_value().get("TrayPinsAutoShown").is_none());
+
+    c.inline_tray = true;
+    c.set_tray_pins(vec![[1,2,3]]);
+    c.set_tray_pins(vec![]);
+    assert!(c.inline_tray);
+    c.set_tray_pins(vec![[1,2,3], [4,5,6]]);
+    assert!(crate::fly_settings::apply(&mut c, crate::fly_settings::Key::InlineTray, 0.0));
+    c.set_tray_pins(vec![[4,5,6], [1,2,3]]);
+    assert!(!c.show_inline_tray());
+    c.set_tray_pins(vec![]);
+    c.set_tray_pins(vec![[1,2,3]]);
+    assert!(crate::fly_settings::apply(&mut c, crate::fly_settings::Key::InlineTray, 0.0));
+    assert!(crate::fly_settings::apply(&mut c, crate::fly_settings::Key::InlineTray, 1.0));
+    c.set_tray_pins(vec![]);
+    assert!(c.show_inline_tray());
+}
+
+#[test]
+fn spacing_is_independent_of_inset_and_omitted_by_default() {
+    let mut cfg = Config::default();
+    assert!(cfg.to_value().get("IconSpacing").is_none());
+    assert_eq!(cfg.icon_spacing, 100.);
+    for (value, expected) in [(-1.,50.),(144.9,145.),(999.,200.),(100.,100.)] {
+        assert!(crate::fly_settings::apply(&mut cfg, crate::fly_settings::Key::IconSpacing, value));
+        let saved = cfg.to_value();
+        let restored = Config::from_value(Some(saved.clone())).unwrap();
+        assert_eq!((restored.icon_spacing,restored.dock_gap),(expected,5.));
+        assert_eq!(saved.get("IconSpacing").is_none(),expected==100.);
+    }
 }

@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use windows::core::{IInspectable, Interface};
@@ -20,7 +20,7 @@ use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -137,7 +137,13 @@ struct Shared {
     busy_since: AtomicU64, // ms (now_ms) when the running job began, 0 = idle
     worker: AtomicU32,     // thread ids, for hang.log
     closer: AtomicU32,
-    out: Mutex<Option<Vec<Strip>>>, // strips the dock has not taken yet, bottom to top
+    // Tag in-flight work across a clear/reopen. A late frame from the
+    // previous reveal must never replace the current wallpaper or window.
+    out: Mutex<Option<(u64, Vec<Strip>)>>,
+    // The worker can prove the desktop was unobstructed without waking the
+    // UI. Epoch+1 reserves zero for "not yet inspected". This distinguishes
+    // a genuinely new app from a slow first texture, without a time guess.
+    desktop_epoch: AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -146,8 +152,160 @@ fn now_ms() -> u64 {
 }
 
 enum Job {
-    Update(RECT),
+    Update(RECT, u64),
+    Approach(Approach),
     Clear,
+}
+
+// Sample just the physical strip before an auto-hidden Dock becomes visible.
+// This is a one-shot DWM composite, including translucent windows and shadows.
+// Once the Dock has appeared only per-window WGC is allowed to update the glass.
+const PREVIEW_MS: u64 = 165;
+const MAX_OPEN_PIXELS: u32 = 2 * 1024 * 1024;
+type Owner = (isize, u32);
+type PreviewSlot = Mutex<Option<Pixmap>>;
+
+fn owner() -> Owner {
+    let h = unsafe { GetForegroundWindow() };
+    (h.0 as isize, crate::shell::window_pid(h))
+}
+
+fn open_size(r: RECT) -> Option<(u32, u32)> {
+    let w = u32::try_from(r.right.checked_sub(r.left)?).ok()?;
+    let h = u32::try_from(r.bottom.checked_sub(r.top)?).ok()?;
+    (1..=MAX_OPEN_PIXELS).contains(&w.checked_mul(h)?).then_some((w, h))
+}
+
+fn open_pixels(r: RECT) -> Option<Pixmap> {
+    let (w, h) = open_size(r)?;
+    // The desktop-slide flag belongs to the UI thread, which already checked
+    // it. Recheck the shared protected-display map on the worker as well.
+    if crate::game::protected(r) { return None; }
+    crate::gfx::capture_screen(r.left, r.top, w, h)
+}
+
+struct Approach {
+    region: RECT,
+    until: u64,
+    slot: Weak<PreviewSlot>,
+}
+
+impl Approach {
+    fn sample(self) -> Option<(u64, Arc<PreviewSlot>)> {
+        if now_ms() >= self.until || self.slot.strong_count() == 0 {
+            return None;
+        }
+        let image = open_pixels(self.region)?;
+        // Cancelling while BitBlt was in flight must also discard its result.
+        let slot = self.slot.upgrade()?;
+        if now_ms() >= self.until {
+            return None;
+        }
+        *slot.lock().ok()? = Some(image);
+        Some((self.until, slot))
+    }
+}
+
+struct Preview {
+    owner: Owner,
+    until: u64,
+    slot: Arc<PreviewSlot>,
+}
+
+#[derive(Default)]
+struct Opening {
+    // No screen image is retained while idle. Keep only the bounds last used
+    // before fully clearing the layered window, including fractional scaling.
+    last: RECT,
+    near: bool,
+    preview: Option<Preview>,
+    #[cfg(test)]
+    tint: Option<tiny_skia::Color>,
+    #[cfg(test)]
+    test_row: Option<fn(i32) -> u8>,
+}
+
+impl Opening {
+    fn approaching(&mut self, now: u64, p: POINT) -> bool {
+        let r = self.last;
+        if open_size(r).is_none() {
+            return false;
+        }
+        let margin = if self.near { 112 } else { 72 };
+        let near = (r.left.saturating_sub(margin)..r.right.saturating_add(margin)).contains(&p.x)
+            && (r.top.saturating_sub(margin)..r.bottom.saturating_add(margin)).contains(&p.y);
+        if !near || self.preview.as_ref().is_some_and(|q| now >= q.until) {
+            self.preview = None;
+        }
+        let entered = near && !self.near;
+        self.near = near;
+        entered
+    }
+
+    fn request(&mut self, now: u64, owner: Owner) -> Approach {
+        let slot = Arc::new(Mutex::new(None));
+        let until = now.saturating_add(PREVIEW_MS);
+        let job = Approach { region: self.last, until, slot: Arc::downgrade(&slot) };
+        self.preview = Some(Preview { owner, until, slot });
+        job
+    }
+
+    fn take(&mut self, now: u64, region: RECT, owner: Owner) -> Option<Pixmap> {
+        self.near = false;
+        let q = self.preview.take()?;
+        if region != self.last || now >= q.until || owner != q.owner {
+            return None;
+        }
+        let image = q.slot.try_lock().ok()?.take()?;
+        (open_size(region)? == (image.width(), image.height())).then_some(image)
+    }
+}
+
+// A foreground change can produce a transient empty window catalog before
+// the incoming window reaches its restored bounds. Publish the final state,
+// not a wallpaper frame in the middle. The deadline is absolute: input and
+// late WGC callbacks cannot extend it indefinitely.
+#[derive(Clone, Copy)]
+enum Waiting {
+    Window(u64),
+    Empty(u64),
+}
+
+#[derive(Default)]
+struct Publication {
+    waiting: Option<Waiting>,
+    has_pixels: bool,
+}
+
+impl Publication {
+    fn deadline(&self) -> Option<u64> {
+        self.waiting.map(|wait| match wait {
+            Waiting::Window(t) | Waiting::Empty(t) => t,
+        })
+    }
+
+    fn send(&mut self, now: u64, changed: bool, ready: bool, pixels: bool) -> bool {
+        if !changed && self.waiting.is_none() {
+            return false;
+        }
+        if !ready {
+            // A real incoming window supersedes a transient empty catalog.
+            // Give its first frame a bounded chance to arrive.
+            if !matches!(self.waiting, Some(Waiting::Window(_))) {
+                self.waiting = Some(Waiting::Window(now + 185));
+            }
+        } else if !pixels && self.has_pixels {
+            self.waiting.get_or_insert(Waiting::Empty(now + 120));
+        } else {
+            self.waiting = None;
+        }
+        if self.deadline().is_some_and(|t| now < t) {
+            return false;
+        }
+        self.waiting = None;
+        self.has_pixels = pixels;
+        true
+    }
 }
 
 /// The worker's side: the captures and the device they live on.
@@ -177,23 +335,36 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
             // A clear desktop needs neither a capture session nor a graphics device.
             let mut active: Option<(SharedDevice,Captures)> = None;
             let closer = spawn_closer(shared.clone());
-            let mut first_deadline:Option<u64>=None;
+            let mut next_frame=Publication::default();
+            let mut epoch=0;
             let mut empty_since = std::time::Instant::now();
+            let mut opening: Option<(u64, Arc<PreviewSlot>)> = None;
             loop {
                 use std::sync::mpsc::RecvTimeoutError;
-                let mut job = if let Some(deadline)=first_deadline {
+                let mut job = if let Some((until, slot)) = opening.take() {
+                    // A stopped timer or an abandoned approach must not retain
+                    // screen pixels. Any new job also invalidates this sample.
+                    let wait = std::time::Duration::from_millis(until.saturating_sub(now_ms()));
+                    let result = rx.recv_timeout(wait);
+                    if let Ok(mut image) = slot.lock() { *image = None; }
+                    match result {
+                        Ok(j) => j,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else if let Some(deadline)=next_frame.deadline() {
                     match rx.recv_timeout(std::time::Duration::from_millis(deadline.saturating_sub(now_ms()))) {
                         Ok(j)=>j,
                         Err(RecvTimeoutError::Disconnected)=>break,
                         Err(RecvTimeoutError::Timeout)=>{
-                            // No texture from an inaccessible window. Drop stale pixels once,
-                            // without polling, and accept a late frame normally.
-                            if let Some((_,c))=&active {
-                                if let Ok(mut o)=shared.out.lock() {*o=Some(c.strips());}
-                                unsafe {let _=PostMessageW(HWND(notify as *mut _),WM_BACKDROP,WPARAM(2),LPARAM(0));}
-                            }
-                            first_deadline=None;
-                            continue;
+                            // Re-enumerate once on the worker. If Explorer
+                            // skipped a layout event, this still discovers the
+                            // incoming window. An actual desktop clears once.
+                            let Some((_,c))=&active else {
+                                next_frame=Publication::default();
+                                continue;
+                            };
+                            Job::Update(c.region,epoch)
                         }
                     }
                 } else if active.as_ref().is_some_and(|(_,c)| c.caps.is_empty()) {
@@ -212,10 +383,29 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                     job = j; // only the latest region matters
                 }
                 shared.busy_since.store(now_ms(), Ordering::Relaxed);
+                if let Job::Approach(request) = job {
+                    // A coalesced Clear must still close the preceding WGC
+                    // sessions. A preview never opens a device or a session.
+                    if let Some((_, c)) = &mut active {
+                        if !c.caps.is_empty() { empty_since = std::time::Instant::now(); }
+                        c.clear();
+                        c.staging = None;
+                    }
+                    next_frame = Publication::default();
+                    opening = request.sample();
+                    shared.busy_since.store(0, Ordering::Relaxed);
+                    continue;
+                }
                 if active.is_none() {
                     let needed = match &job {
-                        Job::Update(r) => !windows_under(&visible_region(*r,panel)).is_empty(),
-                        Job::Clear => false,
+                        Job::Update(r, next) => {
+                            let needed = !windows_under(&visible_region(*r, panel)).is_empty();
+                            if !panel && !needed {
+                                shared.desktop_epoch.store(next.wrapping_add(1), Ordering::Release);
+                            }
+                            needed
+                        }
+                        Job::Clear | Job::Approach(_) => false,
                     };
                     if !needed {
                         shared.busy_since.store(0, Ordering::Relaxed);
@@ -235,10 +425,22 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                 let (_,c)=active.as_mut().unwrap();
                 let had_windows=!c.caps.is_empty();
                 let changed = match job {
-                    Job::Update(r) => c.update(r),
-                    Job::Clear => {
+                    Job::Update(r,next) => {
+                        // A very fast reversal may coalesce Clear and Update.
+                        // Republish a matching static crop even when unchanged.
+                        let reopened=next!=epoch;
+                        if reopened {next_frame=Publication::default();}
+                        epoch=next;
+                        let changed = c.update(r);
+                        if !panel && c.order.is_empty() {
+                            shared.desktop_epoch.store(next.wrapping_add(1), Ordering::Release);
+                        }
+                        changed || reopened
+                    }
+                    Job::Clear | Job::Approach(_) => {
                         c.clear();
-                        true
+                        next_frame=Publication::default();
+                        false
                     }
                 };
                 shared.busy_since.store(0, Ordering::Relaxed);
@@ -246,18 +448,27 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                     empty_since=std::time::Instant::now();
                     c.staging=None;
                 }
-                // Until the frontmost source is ready, keep the pre-open image.
-                let ready = c.order.first().is_none_or(|h|match c.caps.get(h) {
-                    // Don't publish a wallpaper-only frame while a newly
-                    // focused window is waiting for its first texture.
-                    Some(cap)=>cap.crop.is_some(),
-                    None=>!panel,
-                });
-                if ready {first_deadline=None;}
-                else if changed && !panel {first_deadline.get_or_insert(now_ms()+185);}
-                if changed && ready {
+                // A narrow foreground window, e.g. a chat popup, can be
+                // ready before the much larger window behind it. Publishing
+                // the partial set would paint wallpaper across the rest of
+                // the plate. Keep the existing bounded wait for Dock sources.
+                let ready = if panel {
+                    c.order.first().is_none_or(|h| c.caps.get(h).is_some_and(|cap| cap.crop.is_some()))
+                } else if next_frame.has_pixels {
+                    // Never reapply the startup wait to a playing video
+                    // merely because a lower-priority source cannot capture.
+                    c.order.first().and_then(|h| c.caps.get(h)).is_none_or(|cap| cap.crop.is_some())
+                } else {
+                    c.order.iter().all(|h| c.caps.get(h).is_some_and(|cap| cap.crop.is_some()))
+                };
+                let publish=if panel {
+                    changed && ready
+                } else {
+                    next_frame.send(now_ms(),changed,ready,c.caps.values().any(|cap|cap.crop.is_some()))
+                };
+                if publish {
                     if let Ok(mut o) = shared.out.lock() {
-                        *o = Some(c.strips());
+                        *o = Some((epoch,c.strips()));
                     }
                     unsafe {
                         let _ = PostMessageW(HWND(notify as *mut _), WM_BACKDROP, WPARAM(2), LPARAM(0));
@@ -583,7 +794,9 @@ pub struct Backdrop {
     jobs: Option<Sender<Job>>, // None: live glass is off (no worker would start, or too many got stuck)
     restarts: u32,
     strips: Vec<Strip>,
+    epoch: u64,
     region: RECT,
+    opening: Opening,
 }
 
 impl Drop for Backdrop {
@@ -637,9 +850,7 @@ impl PanelFeed {
             src.update(r)
         } else { src.take() };
         if !changed { return None; }
-        if src.strips.len()==1 && src.strips[0].0==r && src.strips[0].1.data().chunks_exact(4).all(|p|p[3]==255) {
-            return Some((*src.strips[0].1).clone());
-        }
+        if let Some(image) = src.covering(r) { return Some(image.clone()); }
         let mut pm = Pixmap::new(w,h)?;
         // Opaque even if a late tray icon adds a row beyond the opening seed.
         pm.fill(tiny_skia::Color::from_rgba8(48,48,52,255));
@@ -673,14 +884,17 @@ impl Backdrop {
                     if !hook.is_invalid() {hooks.push(hook);}
                 }
             }
-            Some(Backdrop { hooks, panel, notify, pending, shared, jobs, restarts: 0, strips: Vec::new(), region: RECT::default() })
+            Some(Backdrop { hooks, panel, notify, pending, shared, jobs, restarts: 0, strips: Vec::new(), epoch:0, region: RECT::default(), opening:Opening::default() })
         }
     }
 
     /// The dock handled a WM_BACKDROP: let the next one through.
-    pub fn handled(&self, layout: bool) {
+    pub fn handled(&mut self, layout: bool) {
         if layout {
             LAYOUT_PENDING.set(false);
+            // Moving the same HWND can expose a completely different image.
+            // Cancel its pending preview without rearming a stationary cursor.
+            self.opening.preview = None;
         } else {
             self.pending.store(false, Ordering::Release);
         }
@@ -688,17 +902,69 @@ impl Backdrop {
 
     /// Stop every capture (dock hidden, or no glass wanted).
     pub fn clear(&mut self) {
+        self.opening = Opening { last: self.region, ..Opening::default() };
+        self.epoch=self.epoch.wrapping_add(1);
         self.strips.clear();
+        if let Ok(mut out)=self.shared.out.try_lock(){*out=None;}
         self.pending.store(false,Ordering::Release);
         self.region = RECT::default(); // start again on the next render
         self.send(Job::Clear);
     }
 
+    /// Called only by the existing hidden-edge timer. No repeated grabs when
+    /// the pointer rests near the Dock, even after the short preview expires.
+    pub(crate) fn approach(&mut self) {
+        if self.panel || self.jobs.is_none() || NO_BORDERLESS.load(Ordering::Relaxed) || self.region != RECT::default()
+            || self.opening.last == RECT::default()
+        {
+            return;
+        }
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_err() { return; }
+        let now = now_ms();
+        if self.opening.approaching(now, p) && !crate::game::protected(self.opening.last) {
+            let request = self.opening.request(now, owner());
+            self.send(Job::Approach(request));
+        }
+    }
+
+    /// Consume an exact, recent preview or sample once before the first
+    /// visible layered bitmap is presented. Never sample a partially open Dock.
+    pub(crate) fn open_strip(&mut self, region: RECT, source: Owner) -> Option<Pixmap> {
+        if self.panel || self.region != RECT::default() || self.has_pixels()
+            || crate::game::protected(region) || crate::desktop_slide::active()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        if self.notify == -1 {
+            if let Some(row) = self.opening.test_row.take() {
+                return Some(Self::test_rows(region, row));
+            }
+            let (w, h) = open_size(region)?;
+            let color = self.opening.tint.take()?;
+            let mut image = Pixmap::new(w, h)?;
+            image.fill(color);
+            return Some(image);
+        }
+        if self.jobs.is_none() || NO_BORDERLESS.load(Ordering::Relaxed) { return None; }
+        self.opening.take(now_ms(), region, source).or_else(|| open_pixels(region))
+    }
+
     /// Ask the worker to bring the captures in line with the windows behind `region` (screen pixels). True when
     /// what the dock shows changed since the last call: strips arrived, or a stuck worker was dropped.
     pub fn update(&mut self, region: RECT) -> bool {
+        if crate::game::protected(region){
+            let changed=self.has_pixels();
+            if changed || self.region!=RECT::default(){self.clear();}
+            return changed;
+        }
+        if self.region == RECT::default() {
+            self.opening.near = false;
+            self.opening.preview = None;
+        }
         self.region = region;
-        self.send(Job::Update(region));
+        self.send(Job::Update(region,self.epoch));
         self.take()
     }
 
@@ -706,7 +972,7 @@ impl Backdrop {
     pub fn take(&mut self) -> bool {
         let mut changed = self.check_stuck();
         if let Ok(mut o) = self.shared.out.try_lock() {
-            if let Some(v) = o.take() {
+            if let Some((_,v)) = o.take().filter(|(epoch,_)|*epoch==self.epoch) {
                 self.strips = v;
                 changed = true;
             }
@@ -715,6 +981,10 @@ impl Backdrop {
     }
 
     pub fn has_pixels(&self) -> bool { !self.strips.is_empty() }
+
+    pub(crate) fn saw_desktop(&self) -> bool {
+        self.shared.desktop_epoch.load(Ordering::Acquire) == self.epoch.wrapping_add(1)
+    }
 
     fn send(&mut self, job: Job) {
         let Some(tx) = &self.jobs else { return };
@@ -740,7 +1010,7 @@ impl Backdrop {
         crate::hang::report_threads("live glass capture stuck for 3 s, worker replaced", &threads);
         self.replace_worker("stuck");
         if let Some(tx) = &self.jobs {
-            let _ = tx.send(Job::Update(self.region));
+            let _ = tx.send(Job::Update(self.region,self.epoch));
         }
         let had = !self.strips.is_empty();
         self.strips.clear();
@@ -761,6 +1031,14 @@ impl Backdrop {
 
     pub fn region(&self) -> RECT {
         self.region
+    }
+
+    /// The final strip is the frontmost window. If it is fully opaque the
+    /// wallpaper and all lower windows would be completely overwritten.
+    pub(crate) fn covering(&self, region: RECT) -> Option<&Pixmap> {
+        let (bounds, pixels) = self.strips.last()?;
+        (*bounds == region && pixels.data().as_chunks::<4>().0.iter().all(|p| p[3] == 255))
+            .then_some(pixels.as_ref())
     }
 
     /// Draw the captured windows, bottom to top, over `out` (the wallpaper under `region` already in it).
@@ -804,5 +1082,217 @@ fn capture_switch_live() {
             assert_eq!(c.strips()[0].0,roi);
         }
         if i==0 {c.clear();c.panel=false;}
+    }
+}
+
+#[cfg(test)]
+impl Backdrop {
+    /// Deterministic asynchronous strip delivery, no hooks or GPU capture.
+    pub(crate) fn test_source() -> Self {
+        Self {
+            hooks:Vec::new(),panel:false,notify:-1,pending:Arc::new(AtomicBool::new(false)),
+            shared:Arc::new(Shared::default()), jobs:None,restarts:0,strips:Vec::new(),epoch:0,region:RECT::default(),
+            opening:Opening::default(),
+        }
+    }
+
+    pub(crate) fn test_open_color(&mut self, tint: tiny_skia::Color) {
+        self.opening.tint = Some(tint);
+    }
+
+    pub(crate) fn test_open_rows(&mut self, row: fn(i32) -> u8) {
+        self.opening.test_row = Some(row);
+    }
+
+    pub(crate) fn test_new_window_after_desktop(&mut self, r: RECT) {
+        self.shared.desktop_epoch.store(self.epoch.wrapping_add(1), Ordering::Release);
+        self.region = r;
+        self.publish_test_strip(tiny_skia::Color::WHITE);
+        assert!(self.take());
+    }
+
+    fn test_rows(r: RECT, row: fn(i32) -> u8) -> Pixmap {
+        let (w, h) = open_size(r).unwrap();
+        let mut image = Pixmap::new(w, h).unwrap();
+        for (y, bytes) in image.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+            let v = row(r.top + y as i32);
+            bytes.as_chunks_mut::<4>().0.fill([v, v, v, 255]);
+        }
+        image
+    }
+
+    pub(crate) fn publish_test_rows(&self, row: fn(i32) -> u8) {
+        let r = self.region;
+        let image = Self::test_rows(r, row);
+        *self.shared.out.lock().unwrap() = Some((self.epoch, vec![(r, Arc::new(image))]));
+    }
+
+    pub(crate) fn publish_test_strip(&self, tint:tiny_skia::Color) {
+        let r=self.region;
+        let mut pm=Pixmap::new((r.right-r.left) as u32,(r.bottom-r.top) as u32).unwrap();
+        pm.fill(tint);
+        *self.shared.out.lock().unwrap()=Some((self.epoch,vec![(r,Arc::new(pm))]));
+    }
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+
+    const REGION: RECT = RECT { left: -1930, top: -125, right: -10, bottom: -25 };
+    const OWNER: Owner = (17, 9);
+
+    #[test]
+    fn approach_is_one_shot_with_hysteresis_and_a_hard_expiry() {
+        let mut o = Opening { last: REGION, ..Opening::default() };
+        let outside = POINT { x: -40, y: -500 };
+        let nearby = POINT { x: -23, y: -174 };
+        assert!(!o.approaching(10, outside));
+        assert!(o.approaching(20, nearby));
+        let task = o.request(20, OWNER);
+        for i in 0..2000 {
+            assert!(!o.approaching(21 + i, nearby));
+        }
+        assert!(o.preview.is_none());
+        assert!(task.slot.upgrade().is_none());
+        assert!(!o.approaching(3000, POINT { x: 74, y: -107 }));
+        assert!(!o.approaching(3001, nearby));
+        assert!(!o.approaching(3002, outside));
+        assert!(o.approaching(3003, nearby));
+        let task = o.request(3003, OWNER);
+        assert!(!o.approaching(3004, outside));
+        assert!(task.slot.upgrade().is_none());
+    }
+
+    #[test]
+    fn only_fresh_exact_physical_strip_for_the_same_owner_can_be_consumed_once() {
+        for (age, region, owner, width, ok) in [
+            (PREVIEW_MS - 1, REGION, OWNER, 1920, true),
+            (PREVIEW_MS, REGION, OWNER, 1920, false),
+            (2, REGION, (17, 11), 1920, false),
+            (2, RECT { left: -1929, right: -9, ..REGION }, OWNER, 1920, false),
+            (2, REGION, OWNER, 1919, false),
+        ] {
+            let mut o = Opening { last: REGION, ..Opening::default() };
+            let task = o.request(700, OWNER);
+            *task.slot.upgrade().unwrap().lock().unwrap() = Pixmap::new(width, 100);
+            assert_eq!(o.take(700 + age, region, owner).is_some(), ok);
+            assert!(o.take(700 + age, region, owner).is_none());
+            assert!(task.slot.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_or_excessive_screen_strips_are_rejected_before_gdi() {
+        assert_eq!(open_size(REGION), Some((1920, 100)));
+        assert_eq!(open_size(RECT::default()), None);
+        assert_eq!(open_size(RECT { right: -2000, ..REGION }), None);
+        assert_eq!(open_size(RECT { left: i32::MIN, right: i32::MAX, ..REGION }), None);
+        assert_eq!(open_size(RECT { right: 100_000, bottom: 100_000, ..REGION }), None);
+        assert_eq!(open_size(RECT { right: 4096, bottom: 2048, ..RECT::default() }), None);
+    }
+
+    #[test]
+    fn visible_dock_and_panel_can_never_screen_sample() {
+        let mut b = Backdrop::test_source();
+        b.test_open_color(tiny_skia::Color::WHITE);
+        b.region = REGION;
+        assert!(b.open_strip(REGION, OWNER).is_none());
+        b.region = RECT::default();
+        b.panel = true;
+        assert!(b.open_strip(REGION, OWNER).is_none());
+        b.panel = false;
+        assert!(b.open_strip(REGION, OWNER).is_some());
+    }
+
+    #[test]
+    fn only_the_exact_opaque_frontmost_layer_can_bypass_composition() {
+        let mut b = Backdrop::test_source();
+        let r = RECT { left: -140, top: 20, right: -40, bottom: 60 };
+        let opaque = Arc::new(Backdrop::test_rows(r, |_| 211));
+        b.strips.push((r, opaque.clone()));
+        assert_eq!(b.covering(r).unwrap().data()[0], 211);
+        assert!(b.covering(RECT {left: r.left - 1, ..r}).is_none());
+        let mut transparent = Backdrop::test_rows(r, |_| 5);
+        transparent.data_mut()[87] = 210;
+        b.strips.push((r, Arc::new(transparent)));
+        assert!(b.covering(r).is_none());
+        b.strips.push((r, opaque));
+        assert_eq!(b.covering(r).unwrap().data()[0], 211);
+    }
+
+    #[test]
+    fn new_reveal_does_not_inherit_a_previous_desktop_observation() {
+        let mut b = Backdrop::test_source();
+        b.test_new_window_after_desktop(REGION);
+        assert!(b.saw_desktop());
+        b.clear();
+        assert!(!b.saw_desktop());
+        b.shared.desktop_epoch.store(b.epoch, Ordering::Release);
+        assert!(!b.saw_desktop(), "late result from the preceding reveal");
+    }
+
+    #[test]
+    fn geometry_change_cancels_preload_even_when_foreground_is_unchanged() {
+        let mut b = Backdrop::test_source();
+        b.opening.last = REGION;
+        let p = POINT { x: -60, y: -84 };
+        assert!(b.opening.approaching(10, p));
+        let task = b.opening.request(10, OWNER);
+        b.handled(true);
+        assert!(task.slot.upgrade().is_none());
+        assert!(!b.opening.approaching(16, p));
+        assert!(b.opening.take(17, REGION, OWNER).is_none());
+    }
+
+    #[test]
+    fn empty_catalog_between_apps_never_publishes_a_wallpaper_frame() {
+        let mut out=Publication::default();
+        assert!(out.send(10,true,true,true));
+        assert!(!out.send(20,true,true,false));  // outgoing app hidden
+        assert_eq!(out.deadline(),Some(140));
+        assert!(!out.send(95,false,true,false)); // no layout change
+        assert_eq!(out.deadline(),Some(140));
+        assert!(!out.send(140,true,false,false)); // incoming app discovered on recheck
+        assert_eq!(out.deadline(),Some(325));
+        assert!(!out.send(184,true,false,true)); // rear app arrives before foreground
+        assert!(out.send(194,true,true,true));
+        assert!(out.has_pixels && out.deadline().is_none());
+    }
+
+    #[test]
+    fn persistent_desktop_and_unavailable_app_each_clear_once() {
+        let mut out=Publication::default();
+        assert!(out.send(0,true,true,true));
+        assert!(!out.send(1,true,true,false));
+        assert!(!out.send(120,true,true,false));
+        assert!(out.send(121,false,true,false));
+        assert!(!out.has_pixels && out.deadline().is_none());
+        assert!(!out.send(200,false,true,false));
+        assert!(out.send(500,true,true,true));
+        assert!(!out.send(510,true,false,false));
+        assert!(!out.send(694,true,false,false));
+        assert!(out.send(695,false,false,false));
+        assert!(!out.send(696,false,false,false));
+        assert!(out.send(710,true,true,true)); // late texture is welcome
+        assert!(out.deadline().is_none());
+    }
+
+    #[test]
+    fn dismiss_late_strips_after_auto_hide_or_rapid_reopen() {
+        let mut b=Backdrop::test_source();
+        let shared=b.shared.clone();
+        let crop=||vec![(RECT::default(),Arc::new(Pixmap::new(1,1).unwrap()))];
+        *shared.out.lock().unwrap()=Some((0,crop()));
+        b.clear();
+        assert!(!b.take() && !b.has_pixels());
+        *shared.out.lock().unwrap()=Some((0,crop()));
+        assert!(!b.take() && !b.has_pixels());
+        *shared.out.lock().unwrap()=Some((1,crop()));
+        assert!(b.take() && b.has_pixels());
+        *shared.out.lock().unwrap()=Some((0,Vec::new()));
+        assert!(!b.take() && b.has_pixels());
+        *shared.out.lock().unwrap()=Some((1,Vec::new()));
+        assert!(b.take() && !b.has_pixels());
     }
 }

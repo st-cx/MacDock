@@ -20,6 +20,17 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod contact;
 mod group;
+mod timeline;
+mod archive;
+mod source;
+mod click;
+mod press;
+mod switch;
+#[cfg(test)]
+mod burst_tests;
+#[cfg(test)]
+mod comparison;
+use timeline::Playhead;
 pub(crate) use contact::Contact;
 use crate::genie_gpu::{Gpu, Look};
 use crate::gfx::Surface;
@@ -33,6 +44,8 @@ const MAX_MINIMIZED: usize = 10; // in memory (and SNAP_BYTES_MINIMIZED); older 
 const TIMER_CAPTURE: usize = 1;
 const TIMER_PENDING: usize = 2;
 const TIMER_COOL: usize = 4;
+const TIMER_PRESS: usize = 5;
+const TIMER_WARM: usize = 6;
 const WM_CAPTURED: u32 = WM_APP + 5;
 pub(crate) const WM_HOOK_DOWN: u32 = WM_APP + 6;
 const WM_DESKTOP_MENU:u32=WM_APP+8;
@@ -102,14 +115,22 @@ pub fn minimize_all(wins: &[HWND]) {
 /// `minimized` is front first. They come back from the back, each put on top of the one before, so they
 /// stack the way the genie drew them (Windows may refuse to activate a restored window, leaving it behind).
 pub fn restore_all(front: HWND, minimized: &[HWND]) {
+    let generation = switch::claim();
+    restore_windows(front, minimized, || switch::current(generation));
+}
+
+fn restore_windows(front: HWND, minimized: &[HWND], current: impl Fn() -> bool) {
     use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
     for (i, &w) in minimized.iter().enumerate().rev() {
+        if !current() {return;}
         if minimized[..i].contains(&w) { continue; }
         shell::restore(w);
+        if !current() {return;}
         unsafe {
-            let _ = SetWindowPos(w, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(w, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
     }
+    if !current() {return;}
     // The first restore may still be queued when we reach the foreground window.
     if minimized.contains(&front) {
         shell::focus_window(front);
@@ -127,26 +148,51 @@ pub enum Then {
 }
 
 impl Then {
-    fn run(self) {
+    fn run(self, generation: u32) {
+        if !switch::current(generation) {return;}
         match self {
             Then::Nothing => {}
             Then::Minimize(w) => minimize_all(&w),
-            Then::Restore(f, m) => restore_async(f, m),
+            Then::Restore(f, m) => dispatch_restore(f, m, generation),
         }
     }
 }
 
-/// restore_all on a thread of its own. ShowWindow on another process's window waits until that app has
-/// handled the restore, which for a busy app (a browser, an editor) is a good part of a second; on the frame
-/// loop that froze the overlay on its last frame and the window then popped in.
+// Restore requests can outlive a click when a foreign window takes time to
+// react. Save process identities before dispatch and drop a superseded focus
+// request even if the queued worker has not started yet.
+static RESTORE_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn supersede_restore() {
+    switch::claim();
+}
+
 pub fn restore_async(front: HWND, minimized: Vec<HWND>) {
-    let (f, m): (isize, Vec<isize>) = (front.0 as isize, minimized.iter().map(|h| h.0 as isize).collect());
+    dispatch_restore(front, minimized, switch::claim());
+}
+
+fn dispatch_restore(front: HWND, minimized: Vec<HWND>, generation: u32) {
+    if !switch::current(generation) {return;}
+    let owner = (front.0 as isize, shell::window_pid(front));
+    if owner.1 == 0 {return;}
+    let targets: Vec<_> = minimized.iter().map(|&w| (w.0 as isize,shell::window_pid(w))).collect();
     let spawned = std::thread::Builder::new().name("genie-restore".into()).spawn(move || {
-        let m: Vec<HWND> = m.into_iter().map(hwnd_of).collect();
-        restore_all(hwnd_of(f), &m);
+        let current = || switch::current(generation);
+        let valid = |(k,p)| p != 0 && shell::window_pid(hwnd_of(k)) == p;
+        if !current() || !valid(owner) { return; }
+        if targets.as_slice() == [owner] {
+            switch::restore_single(hwnd_of(owner.0),owner.1,generation);
+            return;
+        }
+        let live: Vec<_> = targets.into_iter().filter(|&t| valid(t)).map(|(k,_)| hwnd_of(k)).collect();
+        if current() && !switch::can_focus(generation) {
+            switch::background(live);
+        } else {
+            restore_windows(hwnd_of(owner.0), &live, || switch::can_focus(generation) && valid(owner));
+        }
     });
-    if spawned.is_err() {
-        restore_all(front, &minimized);
+    if spawned.is_err() && switch::current(generation) && shell::window_pid(front)==owner.1 {
+        restore_windows(front, &minimized, || switch::current(generation) && shell::window_pid(front)==owner.1);
     }
 }
 
@@ -201,6 +247,16 @@ pub struct R {
 }
 
 impl R {
+    fn blocked(self)->bool{
+        crate::game::protected(RECT{left:self.x.floor() as i32,top:self.y.floor() as i32,
+            right:self.right().ceil() as i32,bottom:self.bottom().ceil() as i32})
+    }
+
+    fn crosses(self,to:R)->bool{
+        crate::game::protected(RECT{left:self.x.min(to.x).floor() as i32,top:self.y.min(to.y).floor() as i32,
+            right:self.right().max(to.right()).ceil() as i32,bottom:self.bottom().max(to.bottom()).ceil() as i32})
+    }
+
     fn right(&self) -> f64 {
         self.x + self.w
     }
@@ -214,6 +270,12 @@ impl R {
         let (l, t) = (self.x.min(o.x), self.y.min(o.y));
         R { x: l, y: t, w: self.right().max(o.right()) - l, h: self.bottom().max(o.bottom()) - t }
     }
+}
+
+fn frame_bounds(icon:R, windows:impl Iterator<Item=(R,f32)>)->R {
+    // Leave space for the live target to follow magnification without
+    // extending the entire frame by a maximum-DPI shadow on all four sides.
+    windows.fold(icon.grow((icon.w*1.35).clamp(40.,240.)),|area,(win,margin)| area.union(&win.grow(margin as f64)))
 }
 
 /// Windows 11 rounds window corners (build 22000 on); Windows 10 does not.
@@ -256,6 +318,7 @@ const SHADOW_SIGMA: f32 = 10.0;
 const SHADOW_DROP: f32 = 4.0;
 const SHADOW_ALPHA: f32 = 0.32;
 /// The most any look grows a window by (at 300% scale), so the overlay always has room for the shadow.
+#[cfg(test)]
 const MARGIN_MAX: f64 = 3.0 * (SHADOW_DROP as f64 + 3.0 * SHADOW_SIGMA as f64) + 1.0;
 
 fn smooth(x: f64) -> f64 {
@@ -330,6 +393,45 @@ fn shaped_pair(win: R, icon: R, pour: Pour) -> (R, R) {
             R { x: win.y, y: win.x, w: win.h, h: win.w },
             R { x: icon.y, y: icon.x + icon.w * 0.5, w: icon.h, h: 1.0 },
         ),
+    }
+}
+
+/// Aspect-preserving alternative with the same destination and reversible playhead.
+/// Keep the side dock's row order so the image never flips horizontally.
+fn zoom_toward(win:R,icon:R,p:f64,pour:Pour)->[(f64,f64,f64);ROWS+1]{
+    let t=smooth(p);
+    let scale=1.-t;
+    let (x,y)=(win.x*scale+(icon.x+icon.w*0.5)*t,win.y*scale+(icon.y+icon.h*0.5)*t);
+    let (w,h)=(win.w*scale,win.h*scale);
+    std::array::from_fn(|i|{
+        let f=i as f64/ROWS as f64;
+        match pour{
+            Pour::Down=>(x,x+w,y+h*f),
+            Pour::Right=>(y,y+h,x+w*f),
+            Pour::Left=>(y,y+h,x+w*(1.-f)),
+        }
+    })
+}
+
+#[test]
+fn zoom_is_undistorted_and_lands_at_the_exact_icon_center(){
+    let win=R{x:-1200.,y:40.,w:960.,h:540.};
+    let icon=R{x:-1000.,y:800.,w:70.,h:70.};
+    for side in [Pour::Down,Pour::Left,Pour::Right]{
+        let r=zoom_toward(win,icon,0.,side);
+        let g=shape_toward(win,icon,0.,side);
+        for i in [0,ROWS/2,ROWS]{assert!((r[i].2-g[i].2).abs()<0.0001);}
+        for n in 0..=50{
+            let t=n as f64/50.;
+            let rows=zoom_toward(win,icon,t,side);
+            let w=rows[0].1-rows[0].0;
+            let h=(rows[ROWS].2-rows[0].2).abs();
+            let ratio=if side==Pour::Down{win.w/win.h}else{win.h/win.w};
+            assert!((w-h*ratio).abs()<0.00001);
+            assert!(rows.iter().all(|&(l,r,_)|l==rows[0].0 && r==rows[0].1));
+        }
+        let dest=if side==Pour::Down{(-965.,-965.,835.)}else{(835.,835.,-965.)};
+        assert!(zoom_toward(win,icon,1.,side).iter().all(|&pt|pt==dest));
     }
 }
 
@@ -566,6 +668,7 @@ fn lerp2(a: u32, b: u32, f: u32) -> u32 {
 // ------------------------------------------------------------------ snapshots
 
 struct Snap {
+    pid: u32,
     cold: bool,
     img: Arc<Pixmap>,
     rect: R, // screen pixels
@@ -580,9 +683,9 @@ const SNAP_W: i32 = 2560;
 /// Memory for snapshots of minimized windows (newest first; older ones come back from disk) and for windows
 /// still on screen. Keep the newest frame even when a single 4K surface exceeds its budget.
 /// Disk publication must finish before reducing the last copy of a minimized window.
-const SNAP_BYTES_MINIMIZED: usize = 28 << 20;
-const SNAP_BYTES_ON_SCREEN: usize = 10 << 20;
-const FALLBACK_PIXELS: f64 = 460_800.; // landscape 16:9 fallback, about 905 x 509
+const SNAP_BYTES_MINIMIZED: usize = 20 << 20;
+const SNAP_BYTES_ON_SCREEN: usize = 6 << 20;
+const FALLBACK_PIXELS: f64 = 307_200.; // background preview only, not the explicit click
 fn fallback_limit(width: i32, height: i32) -> i32 {
     let (w, h) = (width.max(1) as f64, height.max(1) as f64);
     (w * (FALLBACK_PIXELS / (w * h)).sqrt()).floor().clamp(1., w.min(SNAP_W as f64)) as i32
@@ -598,21 +701,24 @@ fn background_budget_respects_portrait_and_small_monitors() {
         if (w*h) as f64 <= FALLBACK_PIXELS { assert_eq!(w, dw); }
     }
 }
-/// Snapshots of windows still on screen other than the newest are halved down to under 2x this width
-/// (2560 -> 1280, 1920 -> 960): a quarter of the memory, so several fit the budget. They are the fallback when
-/// a window can't be read at minimize time (Chrome stops drawing a window that is covered, and PrintWindow
-/// then returns black), which is softer at the very end of a restore but beats no genie at all.
-const OLD_SNAP_W: u32 = 800;
+
+fn opaque_copy(source:&[u8])->Vec<u8>{
+    source.as_chunks::<4>().0.iter().map(|&[b,g,r,_]|[b,g,r,255]).collect::<Vec<[u8;4]>>().into_flattened()
+}
+
+#[test]
+fn gdi_copy_keeps_channels_and_does_not_write_back(){
+    let frame:Vec<_>=(0..2052).map(|i|(i%251) as u8).collect();
+    let mut expected=frame.clone();
+    for c in expected.as_chunks_mut::<4>().0{c[3]=255;}
+    assert_eq!(opaque_copy(&frame),expected);
+    assert_eq!(frame[3],3);
+}
 
 /// Copies a window's pixels straight off the screen (the window in front is what's visible there), shrunk to
 /// at most `max_w` px wide by GDI (HALFTONE) so no bigger bitmap is ever allocated.
 pub(crate) fn grab(r: RECT, max_w: i32) -> Option<Pixmap> {
-    screen_frame(r,max_w,None).map(|(img,_)| img)
-}
-
-// The captured DIB doubles as the first cover. Keep only the owned snapshot
-// after UpdateLayeredWindow copies it, including on the failure paths.
-fn screen_frame(r: RECT, max_w: i32, arm: Option<(HWND,HWND)>) -> Option<(Pixmap,bool)> {
+    if crate::game::protected(r){return None;}
     let (w,h) = (r.right.checked_sub(r.left)?,r.bottom.checked_sub(r.top)?);
     let dw = w.min(max_w);
     if dw <= 0 || h <= 0 { return None; }
@@ -635,17 +741,9 @@ fn screen_frame(r: RECT, max_w: i32, arm: Option<(HWND,HWND)>) -> Option<(Pixmap
         ReleaseDC(HWND::default(),screen);
         copied.ok()?;
         if !flushed.as_bool() { return None; }
-        for px in sf.bytes().chunks_exact_mut(4) { px[3]=255; }
-        let mut shown = false;
-        if let Some((target,overlay)) = arm {
-            if IsIconic(target).as_bool() { return None; }
-            if dw==w && w as i64*h as i64 <= 9_000_000 {
-                sf.present(overlay,r.left,r.top);
-                let _ = ShowWindow(overlay,SW_SHOWNOACTIVATE);
-                shown = true;
-            }
-        }
-        Some((Pixmap::from_vec(sf.bytes().to_vec(),size)?,shown))
+        // Leave GDI-owned pages read-only. Set opaque alpha as the frame
+        // moves into Rust's allocation once, instead of walking the DIB twice.
+        Pixmap::from_vec(opaque_copy(sf.bytes()),size)
     }
 }
 
@@ -720,7 +818,7 @@ fn virtual_screen() -> R {
 // A screen StretchBlt can keep the virtual desktop mapped for minutes.
 // For periodic reads ask just the foreground window for its pixels. One
 // outstanding print at most, with a timed fallback for stuck or black clients.
-fn periodic_image(key: isize, rect: RECT, limit: i32, window_only: bool) -> Option<Pixmap> {
+fn periodic_image(key: isize, pid: u32, rect: RECT, limit: i32) -> Option<Pixmap> {
     use std::sync::atomic::AtomicBool;
     static PRINTING: AtomicBool = AtomicBool::new(false);
     struct Permit;
@@ -728,21 +826,22 @@ fn periodic_image(key: isize, rect: RECT, limit: i32, window_only: bool) -> Opti
         fn drop(&mut self) { PRINTING.store(false, Ordering::Release); }
     }
     let h = hwnd_of(key);
-    if unsafe { GetForegroundWindow() } != h { return None; }
+    if !source::foreground(h, pid, rect) { return None; }
     if !unsafe { IsHungAppWindow(h) }.as_bool()
         && PRINTING.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_ok() {
         let permit = Permit;
         let (tx,rx) = std::sync::mpsc::sync_channel(1);
         let _ = std::thread::Builder::new().name("snapshot-print".into()).spawn(move || {
             let _permit = permit;
-            let _ = tx.send(print_scaled(hwnd_of(key), rect, limit));
+            let h = hwnd_of(key);
+            let image = source::foreground(h, pid, rect).then(|| print_scaled(h, rect, limit)).flatten();
+            let _ = tx.send(image);
         });
         if let Ok(Some(image)) = rx.recv_timeout(Duration::from_millis(150)) {
-            return Some(image);
+            return source::foreground(h, pid, rect).then_some(image);
         }
     }
-    if window_only || unsafe { GetForegroundWindow() } != h || unsafe { IsIconic(h) }.as_bool() { return None; }
-    grab(rect,limit)
+    source::screen(h, pid, rect, limit)
 }
 
 #[derive(Clone, Copy)]
@@ -882,6 +981,7 @@ fn print_picture(h: HWND, r: RECT, kind: Picture) -> Option<Pixmap> {
 }
 
 fn picture_from(h: HWND, r: RECT, kind: Picture, paint: impl FnOnce(HDC) -> bool) -> Option<Pixmap> {
+    if crate::game::protected(r) || crate::game::on_game_display(h){return None;}
     unsafe {
         let mut outer = RECT::default();
         GetWindowRect(h,&mut outer).ok()?;
@@ -944,19 +1044,28 @@ pub fn overview_picture(h: HWND) -> Option<Pixmap> {
 pub fn window_picture(h: HWND, edge: u32) -> Option<Pixmap> {
     let edge = edge.clamp(1,1536);
     if unsafe { IsIconic(h) }.as_bool() {
-        let pid = shell::window_pid(h).to_string();
-        let f = snap_files(h.0 as isize).into_iter().find(|f| {
-            f.file_stem().is_some_and(|s| s.to_string_lossy().split('_').nth(1) == Some(pid.as_str()))
-        })?;
-        return crate::gfx::image_file(&f.to_string_lossy(),edge);
+        return minimized_picture(h,shell::window_pid(h),edge);
     }
     if unsafe { IsHungAppWindow(h) }.as_bool() { return None; }
     print_picture(h,window_rect(h)?,Picture::Preview(edge))
 }
 
+/// Read a saved image only. A live restore must never turn this job into a
+/// blocking PrintWindow call. Validate the owner before and after decoding.
+pub(crate) fn minimized_picture(h: HWND, pid: u32, edge:u32) -> Option<Pixmap> {
+    let current=||pid!=0 && shell::window_pid(h)==pid && unsafe{IsIconic(h).as_bool()};
+    if !current(){return None;}
+    let owner=pid.to_string();
+    let file=snap_files(h.0 as isize).into_iter().find(|f| {
+        f.file_stem().is_some_and(|s| s.to_string_lossy().split('_').nth(1)==Some(owner.as_str()))
+    })?;
+    let pic=crate::gfx::image_file(&file.to_string_lossy(),edge.clamp(1,1536))?;
+    current().then_some(pic)
+}
+
 /// grab_window for several windows at once, one thread each (~12-22 ms apiece). Those that fail are left out, and
 /// so are those of a hung app or that take longer than GRAB_WAIT: PrintWindow waits for the app to paint, and this
-/// runs on the UI thread when a window is minimized from the dock.
+/// runs on the bounded click worker when a window is minimized from the dock.
 fn grab_windows(hs: &[isize]) -> Vec<(isize, Pixmap, R)> {
     // PrintWindow can outlive the receiver's timeout. Bound outstanding
     // work across consecutive requests, not just within a single group.
@@ -966,7 +1075,7 @@ fn grab_windows(hs: &[isize]) -> Vec<(isize, Pixmap, R)> {
         fn drop(&mut self) { IN_FLIGHT.fetch_sub(1, Ordering::Relaxed); }
     }
     // Late windows fall back to a matching snapshot or minimize normally.
-    const GRAB_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+    const GRAB_WAIT: std::time::Duration = std::time::Duration::from_millis(52);
     let (tx, rx) = std::sync::mpsc::channel();
     let mut n = 0;
     let end=Instant::now()+GRAB_WAIT;
@@ -1002,6 +1111,7 @@ fn grab_windows(hs: &[isize]) -> Vec<(isize, Pixmap, R)> {
 
 /// `wins` sorted by z-order, front first; any not found among the top-level windows go last.
 fn front_first(wins: &[HWND]) -> Vec<HWND> {
+    if wins.len()<2{return wins.to_vec();}
     let mut order = Vec::with_capacity(wins.len());
     unsafe {
         let mut h = GetTopWindow(HWND::default()).unwrap_or_default();
@@ -1053,7 +1163,10 @@ fn window_contour(h: HWND) -> Option<Snap> {
     let w = (rc.right as f64).min(v.right()) - x;
     let height = (rc.bottom as f64).min(v.bottom()) - y;
     if w < 80. || height < 60. || w*height > 16_000_000. { return None; }
-    let img = CONTOUR.get_or_init(|| {
+    Some(Snap { pid:shell::window_pid(h), img:contour(), rect:R{x,y,w,h:height}, cold:false, at:Instant::now() })
+}
+fn contour()->Arc<Pixmap>{
+    CONTOUR.get_or_init(|| {
         let mut image = Pixmap::new(192, 128).unwrap();
         for (i, px) in image.data_mut().chunks_exact_mut(4).enumerate() {
             let (x,y) = (i%192, i/192);
@@ -1062,8 +1175,7 @@ fn window_contour(h: HWND) -> Option<Snap> {
             px.copy_from_slice(&[light+32,light+13,light,255]);
         }
         Arc::new(image)
-    }).clone();
-    Some(Snap { img, rect:R{x,y,w,h:height}, cold:false, at:Instant::now() })
+    }).clone()
 }
 
 fn window_rect(h: HWND) -> Option<RECT> {
@@ -1095,6 +1207,7 @@ struct Writes {
     published:HashMap<isize,std::sync::Weak<Pixmap>>,
     running: bool,
     active: Option<isize>,
+    erase:std::collections::VecDeque<isize>,
     pending: std::collections::VecDeque<WriteJob>,
 }
 
@@ -1110,6 +1223,7 @@ impl Writes {
     }
     fn enqueue(&mut self, job: WriteJob) {
         self.cancel(job.key);
+        self.erase.retain(|k|*k!=job.key);
         self.pending.push_back(job);
         while self.pending.len() > 4 || (self.pending.len() > 1 &&
             self.pending.iter().map(|j| j.img.data().len()).sum::<usize>() > 24 << 20) {
@@ -1123,6 +1237,10 @@ static WRITES: std::sync::LazyLock<Mutex<Writes>> = std::sync::LazyLock::new(Def
 fn queue_write(job: WriteJob) {
     let Ok(mut q) = WRITES.lock() else { return };
     q.enqueue(job);
+    run_writer(&mut q);
+}
+
+fn run_writer(q:&mut Writes){
     if q.running { return; }
     q.running = true;
     if std::thread::Builder::new().name("persist".into()).spawn(write_snapshots).is_err() {
@@ -1137,6 +1255,11 @@ fn write_snapshots() {
     loop {
         let job = {
             let Ok(mut q) = WRITES.lock() else { return };
+            if let Some(key)=q.erase.pop_front(){
+                drop(q);
+                for path in snap_files(key) {let _=std::fs::remove_file(path);}
+                continue;
+            }
             let Some(j) = q.pending.pop_front() else { q.running = false; return };
             q.active = Some(j.key);
             j
@@ -1195,10 +1318,17 @@ fn snap_files(h: isize) -> Vec<std::path::PathBuf> {
 }
 
 fn forget(h: isize) {
-    if let Ok(mut q) = WRITES.lock() { q.cancel(h); }
-    for f in snap_files(h) {
-        let _ = std::fs::remove_file(f);
-    }
+    let Ok(mut q)=WRITES.lock() else{return;};
+    q.cancel(h);
+    if !q.erase.contains(&h){q.erase.push_back(h);}
+    run_writer(&mut q);
+}
+
+/// The release path does no file I/O for successful animation frames.
+/// Opt in before starting MacDock to record timing summaries during diagnostics.
+fn trace_motion() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(||std::env::var("MACDOCK_TRACE_MOTION").as_deref()==Ok("1"))
 }
 
 /// Small diagnostic log of animations that could not play, kept under ~100 KB.
@@ -1231,11 +1361,6 @@ fn on_battery() -> bool {
     unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut ps).is_ok() && ps.ACLineStatus == 0 }
 }
 
-fn describe(h: HWND) -> String {
-    let pid = shell::window_pid(h);
-    format!("pid {pid} ({:?})", h.0)
-}
-
 // ------------------------------------------------------------------ the low-level mouse hook
 // Only post hints. No input is held while the overlay prepares its first frame.
 
@@ -1253,6 +1378,7 @@ fn hwnd_of(v: isize) -> HWND {
 unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0 {
         let ms = &*(l.0 as *const MSLLHOOKSTRUCT);
+        if w.0 == WM_MOUSEMOVE as usize { crate::dock::edge_motion(ms.pt); }
         let ov = hwnd_of(OVERLAY.load(Ordering::Relaxed));
         if ov.is_invalid(){
             let edge=hwnd_of(STAGE_EDGE.load(Ordering::Relaxed));
@@ -1364,52 +1490,13 @@ fn create_overlay() -> HWND {
 
 // ------------------------------------------------------------------ the genie
 
-// Reuse the original strip mesh and stagger order. Only the playhead changes direction.
-struct Playhead {
-    time: f64,
-    last: f64,
-    speed: f64,
-    frame: f64,
-    backwards: bool,
-}
-
-impl Playhead {
-    fn new() -> Self {
-        Self { time: 0.0, last: 0.0, speed: 1.0, frame: 1.0 / 60.0, backwards: false }
-    }
-
-    fn present(&mut self, elapsed: f64, end: f64) -> bool {
-        // Drop only the excess of a late refresh, never repay it as a second jump.
-        let observed = elapsed.max(self.last);
-        let interval = observed - self.last;
-        // A single stalled frame must not raise its own travel limit.
-        if (0.002..=0.035).contains(&interval) && interval <= self.frame * 2.5 {
-            self.frame += (interval - self.frame) * 0.18;
-        }
-        let cap = (self.frame * 2.5).clamp(0.009, 0.040);
-        let arrived = self.advance(observed.min(self.last + cap), end);
-        self.last = observed;
-        arrived
-    }
-
-    fn advance(&mut self, elapsed: f64, end: f64) -> bool {
-        let dt = (elapsed - self.last).max(0.0);
-        self.last = self.last.max(elapsed);
-        let dir = if self.backwards { -1.0 } else { 1.0 };
-        // Integrate a short exponential velocity transition exactly, independent of frame rate.
-        let tau = 0.020;
-        let change = (self.speed - dir) * (1.0 - (-dt / tau).exp());
-        self.time = (self.time + dir * dt + tau * change).clamp(0.0, end);
-        self.speed -= change;
-        if self.backwards { self.time <= 0.0 } else { self.time >= end }
-    }
-}
-
 struct Anim {
     head: Playhead,
+    detail:Option<archive::Detail>,
     initial_restore: bool,
     /// the windows animating together, back to front (the last one is the window in front)
     items: Vec<Item>,
+    looks:Vec<Look>,
     icon: R,
     pour: Pour,
     restore: bool,
@@ -1426,12 +1513,14 @@ struct Anim {
     finished: Option<Instant>,
     /// restore: when the windows were first seen out of the dock
     shown: Option<Instant>,
+    landing: switch::Landing,
     stats: Stats,
 }
 
 /// One window in an animation: its snapshot, where it sits, and how long after the start it begins to move.
 struct Item {
     h: isize,
+    pid:u32,
     img: Arc<Pixmap>,
     win: R,
     delay: f64,
@@ -1481,10 +1570,13 @@ impl WaitingRestore {
 
 // A queued Dock click is valid only while the same window remains in front.
 struct WaitingMinimize {
-    h: HWND, pid: u32, icon: R, pour: Pour, at: Instant,
+    h: HWND, pid: u32, icon: R, pour: Pour, at: Instant, awaiting_restore:bool,
+    others: Vec<(HWND,u32)>,
 }
 
 pub struct Genie {
+    cover: Option<switch::Cover>,
+    intent: u32,
     minimizes: std::collections::VecDeque<WaitingMinimize>,
     restores: std::collections::VecDeque<WaitingRestore>,
     last_overlay: Instant,
@@ -1495,10 +1587,12 @@ pub struct Genie {
     capture: Option<(isize, R, Arc<Mutex<Option<Pixmap>>>)>,
     capture_id: usize,
     capture_pid: u32,
-    capture_window_only: bool,
     capture_at: Instant,
-    pending: Vec<(Instant, isize)>,
+    pending: Option<(Instant, isize, u32)>,
     anim: Option<Anim>,
+    click: Option<click::Click>,
+    press: Option<click::Click>,
+    warm: Option<press::Prepared>,
     surface: Option<(Surface, R)>, // CPU path: pixels and where they map on screen
     gpu: Option<Gpu>,
     gpu_area: Option<R>, // GPU path: where the overlay sits on screen
@@ -1509,6 +1603,8 @@ pub struct Genie {
     stores: u32,
     /// (minimize, restore) length in seconds, from the settings
     pub secs: (f64, f64),
+    pub simple_zoom:bool,
+    zoom_in_flight:bool,
     /// Stacking of minimized windows, from when they went into the dock: higher was further in front. A
     /// restore brings them back in this order, so the overlay and the real windows agree on what is on top.
     stack: HashMap<isize, u64>,
@@ -1520,9 +1616,11 @@ impl Genie {
         let hwnd = create_overlay();
         OVERLAY.store(hwnd.0 as isize, Ordering::Relaxed);
         Genie {
+            cover:None, intent:RESTORE_GENERATION.load(Ordering::Acquire),
             minimizes: Default::default(), restores: Default::default(), last_overlay: Instant::now(), heap_cooled: false, heap_pass: None,
-            hwnd, snaps: HashMap::new(), capture: None, capture_id:0, capture_pid:0, capture_window_only:false, capture_at:Instant::now(), pending: Vec::new(), anim: None, surface: None,
+            hwnd, snaps: HashMap::new(), capture: None, capture_id:0, capture_pid:0, capture_at:Instant::now(), pending: None, anim: None, click:None, press:None, warm:None, surface: None,
             gpu: None, gpu_area: None, gpu_tried: false, retry_gpu_at: None, original_min_animate: None, paused: false, stores: 0,
+            simple_zoom:false,zoom_in_flight:false,
             secs: (0.56, 0.5), stack: HashMap::new(), stack_seq: 0,
         }
     }
@@ -1541,11 +1639,7 @@ impl Genie {
     }
 
     pub fn stop(&mut self) {
-        self.minimizes.clear();
-        while let Some(job)=self.restores.pop_front() {
-            let wins=job.live();
-            if let Some(&h)=wins.first() { restore_async(h,wins); }
-        }
+        self.reset_overlay();
         OVERLAY.store(0,Ordering::Relaxed);
         stop_mouse_hook();
         if self.original_min_animate.take().is_some(){recover_motion();}
@@ -1568,7 +1662,7 @@ impl Genie {
     }
 
     pub fn busy(&self) -> bool {
-        !self.minimizes.is_empty() || !self.restores.is_empty() || self.anim.is_some()
+        self.cover.is_some() || self.click.is_some() || !self.minimizes.is_empty() || !self.restores.is_empty() || self.anim.is_some()
     }
 
     /// Game mode: no mouse hook in the input path, no screen captures, drop what can be captured again.
@@ -1581,6 +1675,7 @@ impl Genie {
             if on {
                 let _ = KillTimer(self.hwnd, TIMER_CAPTURE);
                 stop_mouse_hook();
+                self.cancel_for_game();
                 self.reset_overlay();
                 self.snaps.retain(|&k, _| IsIconic(hwnd_of(k)).as_bool());
                 // The overlay and driver resources were released together above.
@@ -1591,20 +1686,29 @@ impl Genie {
         }
     }
 
+    pub(crate) fn screens_changed(&mut self){
+        if self.paused || !crate::game::active(){return;}
+        if self.cover.is_some(){self.poll_cover();}
+        if self.anim.as_ref().is_some_and(|a|a.items.iter().any(|i|i.win.crosses(a.icon))){
+            self.cancel_for_game();
+            self.reset_overlay();
+        }
+        if self.click.as_ref().is_some_and(|job|job.blocked()){self.click=None;}
+        self.cancel_press();
+        self.clear_warm();
+        if self.capture.as_ref().is_some_and(|c|c.1.blocked()){self.capture=None;}
+        if self.pending.is_some_and(|p|crate::game::on_game_display(hwnd_of(p.1))){self.pending=None;}
+        self.snaps.retain(|&k,s|!s.rect.blocked() || unsafe{IsIconic(hwnd_of(k)).as_bool()});
+    }
+
     // -------------------------------------------------------------- snapshots
 
-    /// Off the UI thread unless `sync` (the Dock is about to minimize it).
-    fn capture(&mut self, h: HWND, sync: bool) {
-        // Desktop transitions expose intermediate windows and wallpaper. Neither
-        // is a useful source for a subsequent minimize. Preserve synchronous clicks.
-        if !sync && (crate::desktop_slide::active() || crate::is_desktop(h)) {return;}
-        // A newly exposed window may be minimized before the previous pour ends.
-        // Only read that window's own pixels while the overlay covers the screen.
-        let window_only = self.anim.is_some();
-        if window_only && (sync || self.snaps.contains_key(&(h.0 as isize))
-            || self.anim.as_ref().is_some_and(|a| a.items.iter().any(|i| i.h == h.0 as isize))) { return; }
+    /// Capture a smaller fallback only after foreground motion has settled.
+    fn capture(&mut self, h: HWND) {
+        if self.busy() || crate::stage::animating() || crate::switcher::active()
+            || crate::desktop_slide::active() || crate::is_desktop(h) {return;}
         unsafe {
-            if self.paused || h.0.is_null() || (self.capture.is_some() && !sync) || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            if self.paused || h.0.is_null() || self.capture.is_some() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
                 return;
             }
         }
@@ -1612,23 +1716,18 @@ impl Genie {
             return;
         }
         let Some(r) = window_rect(h) else { return };
+        if crate::game::protected(r){return;}
         let rect = R { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 };
-        if sync {
-            if let Some(img) = grab(r, SNAP_W) {
-                // A quick release may have removed the window during the screen read.
-                // In that case keep the last foreground image instead of the desktop.
-                if !unsafe { IsIconic(h) }.as_bool() || !self.snaps.contains_key(&(h.0 as isize)) {
-                    self.store(h.0 as isize, img, rect);
-                }
-            }
-            return;
-        }
+        let pid=shell::window_pid(h);
+        if pid==0{return;}
+        if self.snaps.get(&(h.0 as isize)).is_some_and(|s|
+            s.pid==pid && !s.cold && (s.rect.x,s.rect.y,s.rect.w,s.rect.h)==(rect.x,rect.y,rect.w,rect.h)
+                && s.at.elapsed()<Duration::from_secs(6)) {return;}
         let slot = Arc::new(Mutex::new(None));
         let out = slot.clone();
         self.capture_id = self.capture_id.wrapping_add(1);
         let id = self.capture_id;
-        self.capture_pid = shell::window_pid(h);
-        self.capture_window_only = window_only;
+        self.capture_pid = pid;
         self.capture_at = Instant::now();
         let ov = self.hwnd.0 as isize;
         let rr = (r.left, r.top, r.right, r.bottom);
@@ -1639,7 +1738,7 @@ impl Genie {
                 // Only the background fallback is bounded by area. Dock
                 // captures still use the full SNAP_W budget.
                 let limit = fallback_limit(rr.2 - rr.0, rr.3 - rr.1);
-                let img = periodic_image(key, RECT { left: rr.0, top: rr.1, right: rr.2, bottom: rr.3 }, limit, window_only);
+                let img = periodic_image(key, pid, RECT { left: rr.0, top: rr.1, right: rr.2, bottom: rr.3 }, limit);
                 if let Ok(mut g) = out.lock() {
                     *g = img;
                 }
@@ -1656,15 +1755,16 @@ impl Genie {
     fn captured(&mut self, id:usize) {
         if id != self.capture_id { return; }
         let Some((h, rect, slot)) = self.capture.take() else { return };
-        if self.capture_pid == 0 || shell::window_pid(hwnd_of(h)) != self.capture_pid ||
+        if rect.blocked() || self.capture_at.elapsed() > source::CAPTURE_LIMIT ||
+            !window_rect(hwnd_of(h)).is_some_and(|r| click::matches(rect, r) && source::foreground(hwnd_of(h), self.capture_pid, r)) ||
             self.snaps.get(&h).is_some_and(|s|s.at >= self.capture_at) { return; }
         // A newer synchronous capture may already have started a pour.
         // A late background grab must never replace its restore image.
-        if (!self.capture_window_only && self.busy()) || unsafe { IsIconic(hwnd_of(h)) }.as_bool() || unsafe { GetForegroundWindow() } != hwnd_of(h) {
+        if self.busy() || crate::stage::animating() || crate::desktop_slide::active() || crate::switcher::active() || unsafe { IsIconic(hwnd_of(h)) }.as_bool() || unsafe { GetForegroundWindow() } != hwnd_of(h) {
             return;
         }
         let img = slot.lock().ok().and_then(|mut g| g.take());
-        if let Some(img) = img {
+        if let Some(img) = img.filter(|img| source::proportional(img,rect)) {
             self.store(h, img, rect);
         }
     }
@@ -1673,7 +1773,7 @@ impl Genie {
         if self.paused {
             return;
         }
-        self.snaps.insert(h, Snap { cold:false, img: Arc::new(img), rect, at: Instant::now() });
+        self.snaps.insert(h, Snap { pid:shell::window_pid(hwnd_of(h)), cold:false, img: Arc::new(img), rect, at: Instant::now() });
         self.stack.retain(|&key, _| unsafe { IsWindow(hwnd_of(key)).as_bool() });
         self.stores += 1;
         self.prune();
@@ -1682,7 +1782,7 @@ impl Genie {
     /// A minimized window can't be captured again, so its snapshot is the only way to animate it back: keep
     /// those (the newest in memory, all on disk) and evict only snapshots of windows still on screen.
     fn prune(&mut self) {
-        let gone: Vec<isize> = self.snaps.keys().copied().filter(|&k| !unsafe { IsWindow(hwnd_of(k)) }.as_bool()).collect();
+        let gone: Vec<isize> = self.snaps.iter().filter_map(|(&k,s)| (s.pid==0 || shell::window_pid(hwnd_of(k))!=s.pid).then_some(k)).collect();
         for k in gone {
             self.snaps.remove(&k);
             forget(k);
@@ -1696,18 +1796,8 @@ impl Genie {
                 .collect();
             let (max, budget) = if want_iconic { (MAX_MINIMIZED, SNAP_BYTES_MINIMIZED) } else { (MAX_SNAPS, SNAP_BYTES_ON_SCREEN) };
             v.sort_by_key(|x| std::cmp::Reverse(x.1)); // newest first
-            if !want_iconic {
-                for (k, _) in v.iter().skip(1) {
-                    // Avoid copying a full desktop on the frame thread. Shared
-                    // snapshots are in flight and will be reconsidered later.
-                    if self.snaps.get(k).is_some_and(|s| s.img.width() >= OLD_SNAP_W * 2 && Arc::strong_count(&s.img) == 1) {
-                        if let Some(mut s) = self.snaps.remove(k) {
-                            s.img = Arc::new(crate::gfx::shrink(Arc::unwrap_or_clone(s.img), OLD_SNAP_W));
-                            self.snaps.insert(*k, s);
-                        }
-                    }
-                }
-            }
+            // Never shrink full-size images on the frame path. A visible
+            // window can be captured again. Idle maintenance cools disk-backed frames.
             let mut used = 0usize;
             for (i, (k, _)) in v.iter().enumerate() {
                 let Some(snap) = self.snaps.get(k) else { continue };
@@ -1729,31 +1819,11 @@ impl Genie {
     fn persist(&self, h: HWND, s: &Snap) {
         if is_contour(&s.img) { return; }
         let pid = shell::window_pid(h);
+        if pid==0 || s.pid!=pid{return;}
         let r = s.rect;
         let hv = h.0 as isize;
         let file = format!("{}\\{hv}_{pid}_{}_{}_{}_{}.png", snap_dir(), r.x as i32, r.y as i32, r.w as i32, r.h as i32);
         queue_write(WriteJob { key: hv, pid, file, img: s.img.clone() });
-    }
-
-    /// Snapshot of a minimized window from disk (the hwnd may have been reused: the pid must still match).
-    fn load_persisted(&self, h: HWND, limit:usize) -> Option<Snap> {
-        let hv = h.0 as isize;
-        for f in snap_files(hv) {
-            let name = f.file_stem()?.to_string_lossy().into_owned();
-            let p: Vec<&str> = name.split('_').collect();
-            if p.len() != 6 {
-                continue;
-            }
-            let n: Vec<f64> = p[2..].iter().filter_map(|s| s.parse().ok()).collect();
-            if n.len() != 4 || p[1].parse::<u32>().ok() != Some(shell::window_pid(h)) {
-                continue;
-            }
-            if !n.iter().all(|v|v.is_finite()) || n[0].abs()>1_000_000. || n[1].abs()>1_000_000. ||
-                !(1.0..=32768.).contains(&n[2]) || !(1.0..=32768.).contains(&n[3]){continue}
-            let img = crate::gfx::bounded_image_file(&f.to_string_lossy(),4096,limit)?;
-            return Some(Snap { cold:false, img: Arc::new(img), rect: R { x: n[0], y: n[1], w: n[2], h: n[3] }, at: Instant::now() });
-        }
-        None
     }
 
     /// On start: delete snapshots of windows that are gone or no longer minimized.
@@ -1783,17 +1853,8 @@ impl Genie {
 
     /// Make sure the surface covers `area` (screen pixels).
     fn ensure_surface(&mut self, area: R) {
-        let area = area.grow(MARGIN_MAX); // room for the shadows
-        if !self.gpu_tried {
-            self.gpu_tried = true;
-            match Gpu::new() {
-                Ok(g) => self.gpu = Some(g),
-                Err(e) => {
-                    self.defer_gpu_retry();
-                    log(&format!("GPU genie unavailable, using the CPU: {e}"));
-                }
-            }
-        }
+        let area = area.grow(2.0); // real shadow extents are already included
+        self.prepare_renderer();
         if let Some(g) = self.gpu.as_mut() {
             if let Some(r) = &self.gpu_area {
                 if r.x <= area.x && r.y <= area.y && r.right() >= area.right() && r.bottom() >= area.bottom() {
@@ -1834,11 +1895,7 @@ impl Genie {
         if let Some(a) = self.gpu_area.take() {
             self.surface = Surface::new(a.w as u32, a.h as u32).map(|s| (s, a));
         }
-        if visible {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            }
-        }
+        if visible { crate::overlay::show_below_dock(self.hwnd); }
     }
 
     /// The window that shows the animation: the GPU overlay when that path works, else the layered one.
@@ -1848,19 +1905,20 @@ impl Genie {
 
     /// Draw several windows at their own progress, back to front, all faded by `alpha`. The CPU fallback only
     /// draws the last (front) one: its rasterizer owns whole lines.
-    fn draw_set(&mut self, set: &[(&Arc<Pixmap>, R, f64)], icon: R, alpha: f64, pour: Pour) -> (f64, f64) {
+    fn draw_set(&mut self, set: &[(&Arc<Pixmap>, R, f64)], looks:&[Look], icon: R, alpha: f64, pour: Pour) -> (f64, f64) {
         let Some(&(img, win, p)) = set.last() else { return (0.0, 0.0) };
         let alpha = if set.len()==1 && is_contour(img) { alpha * (0.20 + 0.42*p) } else { alpha };
+        let mesh_for=if self.zoom_in_flight {zoom_toward}else{shape_toward};
         if let (Some(g), Some(a)) = (self.gpu.as_mut(), self.gpu_area) {
             let t0 = Instant::now();
             let submitted = if set.len() == 1 {
-                let k = look_of(win).with_contact(icon, p);
-                let mesh = shape_toward(win.grow(k.margin as f64), icon, p, pour);
+                let k = looks[0].with_contact(icon, p);
+                let mesh = mesh_for(win.grow(k.margin as f64), icon, p, pour);
                 g.draw_many(&[(img, mesh.as_slice(), k)], (a.x,a.y), alpha as f32, pour != Pour::Down)
             } else {
-                let looks: Vec<Look> = set.iter().map(|&(_, w, p)| look_of(w).with_contact(icon, p)).collect();
+                let looks: Vec<Look> = set.iter().zip(looks).map(|(&(_,_,p),k)| k.with_contact(icon, p)).collect();
                 let rows: Vec<_> =
-                    set.iter().zip(&looks).map(|(&(_, w, p), k)| shape_toward(w.grow(k.margin as f64), icon, p, pour)).collect();
+                    set.iter().zip(&looks).map(|(&(_, w, p), k)| mesh_for(w.grow(k.margin as f64), icon, p, pour)).collect();
                 let meshes: Vec<(&Arc<Pixmap>, &[(f64, f64, f64)], Look)> =
                     set.iter().zip(&rows).zip(&looks).map(|((&(i, _, _), r), &k)| (i, r.as_slice(), k)).collect();
                 g.draw_many(&meshes, (a.x, a.y), alpha as f32, pour != Pour::Down)
@@ -1870,7 +1928,7 @@ impl Genie {
                 Err(e) => self.gpu_failed(&e),
             }
         }
-        let rows = shape_toward(win, icon, p, pour);
+        let rows = mesh_for(win, icon, p, pour);
         let Some((sf, area)) = self.surface.as_mut() else { return (0.0, 0.0) };
         let (mut l, mut r, mut t, mut b) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
         if pour == Pour::Down {
@@ -1912,32 +1970,35 @@ impl Genie {
     }
 
     fn arrive(&mut self, a: &mut Anim) {
+        a.detail=None;
+        a.finished = Some(Instant::now());
         if a.restore {
-            if !a.initial_restore {
-                let mut wins: Vec<_> = a.items.iter().rev().map(|i| hwnd_of(i.h)).collect();
-                for &(h, pid) in &a.reverse_windows {
-                    if !wins.contains(&h) && shell::window_pid(h) == pid && unsafe { IsIconic(h) }.as_bool() {
-                        wins.push(h);
-                    }
-                }
-                a.done = Then::Restore(wins[0], wins);
+            for it in &a.items{
+                if it.pid!=0 && shell::window_pid(hwnd_of(it.h))==it.pid {forget(it.h);}
             }
-            std::mem::replace(&mut a.done, Then::Nothing).run();
-        } else if a.initial_restore {
-            // Restore took these snapshots out of the cache. Return them once, not on every click.
+            if !a.initial_restore {
+                a.prepare_undo();
+            }
+            self.complete_restore(a);
+        } else {
+            // Publish only once the animation actually reaches the Dock. A
+            // quick reversal neither encodes a PNG nor contends with the UI.
             for it in &a.items {
-                let snap = Snap { cold:false, img: it.img.clone(), rect: it.win, at: Instant::now() };
+                if it.pid==0 || shell::window_pid(hwnd_of(it.h))!=it.pid {continue;}
+                let snap = Snap { pid:it.pid, cold:false, img: it.img.clone(), rect: it.win, at: Instant::now() };
                 self.persist(hwnd_of(it.h), &snap);
                 self.snaps.insert(it.h, snap);
             }
             self.prune();
         }
-        a.finished = Some(Instant::now());
     }
 
     fn reset_overlay(&mut self) {
+        self.cancel_press();
+        self.clear_warm();
         self.capture = None;
-        self.pending.clear();
+        self.click=None;
+        self.pending=None;
         self.minimizes.clear();
         self.retry_gpu_at = None;
         unsafe {
@@ -1945,13 +2006,14 @@ impl Genie {
         }
         if let Some(mut a) = self.anim.take() {
             if a.finished.is_none() {
-                std::mem::replace(&mut a.started,Then::Nothing).run();
+                self.start_operation(&mut a);
                 self.arrive(&mut a);
             }
         }
         while let Some(job) = self.restores.pop_front() {
+            if !switch::current(self.intent) { self.restores.clear(); break; }
             let wins = job.live();
-            if let Some(&front) = wins.first() { restore_async(front,wins); }
+            if let Some(&front) = wins.first() { dispatch_restore(front,wins,self.intent); }
         }
         self.hide_overlay();
         unsafe { let _ = KillTimer(self.hwnd,TIMER_COOL); }
@@ -1974,6 +2036,7 @@ impl Genie {
     }
 
     fn hide_overlay(&mut self) {
+        self.cover = None;
         self.last_overlay = Instant::now();
         self.hide_cover();
         unsafe {
@@ -1981,7 +2044,7 @@ impl Genie {
                 let _ = ShowWindow(g.hwnd, SW_HIDE);
                 g.release_texture();
                 g.release_buffers();
-                SetTimer(self.hwnd,TIMER_COOL,1650,None);
+                SetTimer(self.hwnd,TIMER_COOL,710,None);
             }
         }
         self.gpu_area = None; // set_area rebuilds the buffers for the next animation
@@ -1991,19 +2054,19 @@ impl Genie {
     /// One window; both rects in screen pixels. False if the overlay is busy.
     #[cfg(test)]
     fn play(&mut self, key: isize, img: Arc<Pixmap>, win: R, icon: R, restore: bool, started: Then, done: Then, pour: Pour) -> bool {
-        self.play_set(vec![Item { h: key, img, win, delay: 0.0 }], icon, restore, started, done, pour)
+        self.play_set(vec![Item { h: key, pid:shell::window_pid(hwnd_of(key)), img, win, delay: 0.0 }], icon, restore, started, done, pour)
     }
 
     /// Several windows, back to front. Minimizing, the front one leaves first; restoring, it arrives last, so
     /// it ends up on top.
     fn play_set(&mut self, mut items: Vec<Item>, icon: R, restore: bool, started: Then, done: Then, pour: Pour) -> bool {
-        if self.paused || items.is_empty() {
+        if self.paused || items.is_empty() || (crate::game::active() && items.iter().any(|i|i.win.crosses(icon))) {
             return false;
         }
+        if self.cover.is_some() { self.hide_overlay(); }
         if self.anim.as_ref().is_some_and(|a| a.finished.is_some()) {
             // the last one is only dissolving into its window: cut that short rather than skip this one
-            self.anim = None;
-            self.hide_overlay();
+            self.finish_dissolve(None);
         }
         if self.anim.is_some() {
             return false;
@@ -2017,25 +2080,40 @@ impl Genie {
             self.retry_gpu_at = None;
             self.gpu_tried = false;
         }
-        // Allow the mouth to move with hover without reallocating a swap chain per frame.
-        let area = items.iter().fold(icon.grow((icon.w * 1.6).clamp(40.,280.)), |a, it| a.union(&it.win));
+        // Adapt the v49.8 per-window bounds to a moving Dock target. Query
+        // DPI, work area and corner style once, even for a 240 Hz gesture.
+        let looks:Vec<_>=items.iter().map(|it|look_of(it.win)).collect();
+        let area = frame_bounds(icon,items.iter().zip(&looks).map(|(it,k)|(it.win,k.margin)));
+        unsafe{let _=KillTimer(self.hwnd,TIMER_COOL);}
         self.ensure_surface(area);
-        let p0 = if restore { 1.0 } else { 0.0 };
-        let set: Vec<(&Arc<Pixmap>, R, f64)> = items.iter().map(|it| (&it.img, it.win, p0)).collect();
-        self.draw_set(&set, icon, 1.0, pour);
-        unsafe {
-            let _ = ShowWindow(self.overlay(), SW_SHOWNOACTIVATE);
-        }
+        self.zoom_in_flight=self.simple_zoom;
+        let duration=if restore {self.secs.1}else{self.secs.0};
+        let mut head=Playhead::new();
+        let timing=next_vblank();
+        let period=timing.map_or(1./60.,|(_,p)|p.clamp(1./500.,1./30.));
+        head.frame=period;
+        // A restore has no real window to cover. Its first image already
+        // emerges from the icon. A minimize starts with one opaque cover.
+        if restore {head.time=period.min(duration*0.12);}
+        let set:Vec<_>=items.iter().map(|it|{
+            let p=if restore{1.-((head.time-it.delay)/duration).clamp(0.,1.)}else{0.};
+            (&it.img,it.win,p)
+        }).collect();
+        self.draw_set(&set,&looks,icon,1.,pour);
+        crate::overlay::show_below_dock(self.overlay());
         self.anim = Some(Anim {
-            head: Playhead::new(), initial_restore: restore,
+            head, initial_restore: restore, detail:None,
             reverse_windows: match &started {
                 Then::Minimize(wins) => wins.iter().copied()
                     .filter(|&h| !unsafe { IsIconic(h) }.as_bool())
                     .map(|h| (h, shell::window_pid(h))).collect(),
-                _ => Vec::new(),
+                _ => match &done {
+                    Then::Restore(_,wins)=>wins.iter().copied().map(|h|(h,shell::window_pid(h))).collect(),
+                    _=>Vec::new()
+                },
             },
-            items, icon, pour, restore, duration: if restore { self.secs.1 } else { self.secs.0 }, frame: 0,
-            start: Instant::now(), vsync: None, started, done, finished: None, shown: None, stats: Stats::default(),
+            items, looks, icon, pour, restore, duration, frame: 0, landing:Default::default(),
+            start: Instant::now(), vsync: next_vblank().map(|(v,_)|(v,v)), started, done, finished: None, shown: None, stats: Stats::default(),
         });
         true
     }
@@ -2044,14 +2122,21 @@ impl Genie {
         let Some(a) = self.anim.take() else { return };
         // Only the front image is needed for an immediate second click.
         // Drop the others without resampling a whole group on the frame thread.
-        if let Some(it) = a.items.into_iter().rev().find(|it| target.is_none_or(|k| k == it.h)) {
-            self.snaps.insert(it.h, Snap { cold:false, img: it.img, rect: it.win, at: Instant::now() });
+        if let Some(it) = a.items.into_iter().rev().find(|it| a.restore && target.is_none_or(|k| k == it.h)) {
+            self.snaps.insert(it.h, Snap { pid:it.pid, cold:false, img: it.img, rect: it.win, at: Instant::now() });
         }
-        self.hide_overlay();
+        if self.cover.is_none() { self.hide_overlay(); }
         self.prune();
     }
 
     pub fn reverse_click(&mut self, wins: &[HWND]) -> bool {
+        if self.busy() && !switch::current(self.intent) {
+            self.cancel_obsolete();
+            return false;
+        }
+        if let Some(job)=self.click.take(){
+            if job.matches(wins){return true;}
+        }
         if let Some(n) = self.minimizes.iter().position(|j| wins.contains(&j.h)) {
             self.minimizes.remove(n);
             return true;
@@ -2062,60 +2147,108 @@ impl Genie {
             return true;
         }
         let Some(a) = self.anim.as_mut() else { return false };
-        if !a.items.iter().any(|it| wins.contains(&hwnd_of(it.h))) { return false; }
+        let Some(target)=a.items.iter().rev().find(|it| wins.contains(&hwnd_of(it.h)) &&
+            ((cfg!(test) && it.h==0) || (it.pid!=0 && shell::window_pid(hwnd_of(it.h))==it.pid))) else {return false;};
+        if a.restore && !self.restores.is_empty() {
+            // A -> B -> A reselects the visible endpoint. It must neither
+            // reverse A into the Dock nor let the cancelled B take focus.
+            self.restores.clear();
+            self.minimizes.clear();
+            if a.finished.is_some() && !matches!(a.done, Then::Restore(..)) {
+                let h = hwnd_of(target.h);
+                self.yield_to_switch(h);
+                dispatch_restore(h, vec![h], self.intent);
+            }
+            return true;
+        }
         if a.finished.is_some() {
             // A click during the dissolve belongs to the newly visible window.
             // Keep its image for the next minimize, even before foreground capture.
             if a.restore {
-                if a.items.iter().any(|it| unsafe { IsIconic(hwnd_of(it.h)) }.as_bool()) {
+                if !a.initial_restore && matches!(a.done, Then::Restore(..)) {
+                    // The original minimize is still queued. A third click
+                    // cancels only its pending undo, not another window.
+                    self.finish_dissolve(None);
+                    return true;
+                }
+                let h=hwnd_of(target.h);
+                if target.pid!=0 && unsafe { IsIconic(h).as_bool() || GetForegroundWindow()!=h } {
+                    // The application may take a few more compositor ticks to
+                    // acknowledge Restore. Remember one toggle only, never
+                    // minimize a different app if the user has switched again.
+                    self.minimizes.clear();
+                    self.minimizes.push_back(WaitingMinimize{h,pid:target.pid,others:Vec::new(),
+                        icon:a.icon,pour:a.pour,at:Instant::now(),awaiting_restore:true});
                     return true;
                 }
                 self.finish_dissolve(None);
             }
             return false;
         }
-        a.head.backwards = !a.head.backwards;
+        a.head.reverse();
         a.restore = !a.restore;
         // The real windows stay minimized until a restore reaches its endpoint.
         // If a click cancels a minimize before it even starts, leave the real windows alone.
-        if a.frame < 3 && a.restore && matches!(a.started, Then::Minimize(_)) {
+        if a.restore && matches!(a.started, Then::Minimize(_)) {
             self.anim = None;
             self.hide_overlay();
         }
         true
     }
 
-    fn defer_minimize(&mut self, h: HWND, icon: R, pour: Pour) -> bool {
+    fn request_overlay(&mut self) {
+        if let Some(a)=self.anim.as_mut().filter(|a|a.finished.is_none()) {
+            let delay=a.items.iter().map(|it|it.delay).fold(0.,f64::max);
+            a.head.finish_soon(a.duration+delay);
+        }
+    }
+
+    fn defer_minimize(&mut self, h: HWND, members: &[HWND], icon: R, pour: Pour) -> bool {
         let pid = shell::window_pid(h);
         if pid == 0 || self.paused { return false; }
-        if self.minimizes.iter().any(|j| j.h == h && j.pid == pid) {return true;}
-        if self.minimizes.len() >= 4 { return false; }
-        self.minimizes.push_back(WaitingMinimize { h, pid, icon, pour, at: Instant::now() });
+        if members == [h] && self.minimizes.iter().any(|j| j.h == h && j.pid == pid && j.others.is_empty()) {return true;}
+        let others = members.iter().copied().filter(|w| *w != h)
+            .map(|w| (w,shell::window_pid(w))).filter(|&(_,p)|p!=0).collect();
+        // Only one foreground window can still be eligible when we take
+        // the next frame. Never replay a stale minimize after cycling back.
+        self.minimizes.clear();
+        self.request_overlay();
+        self.minimizes.push_back(WaitingMinimize { h, pid, icon, pour, others, at: Instant::now(),awaiting_restore:false });
         true
     }
 
-    /// Called once per display frame while busy. Frame 1: our first frame is on screen; frame 3: it has been
-    /// composed, so the real window may now vanish under it and the motion starts.
+    /// The first image is already submitted by play_set. Do not enqueue
+    /// duplicate full-screen frames while waiting for the first compositor tick.
     pub fn frame(&mut self) {
-        if !self.restores.is_empty() && self.anim.as_ref().is_none_or(|a| !a.restore && a.finished.is_some()) {
-            while let Some(job) = self.restores.pop_front() {
-                let (icon,pour) = (job.icon,job.pour);
-                let wins = job.live();
-                if let Some(&front) = wins.first() {
-                    log("starting queued restore");
-                    self.restore(front,wins,icon,pour);
-                    break;
-                }
-            }
+        if self.cover.is_some() { self.poll_cover(); return; }
+        if self.busy() && !switch::current(self.intent) {
+            self.cancel_obsolete();
+            return;
+        }
+        self.accept_click();
+        if !self.restores.is_empty() && self.wait_for_backing_window() {
+            return;
         }
         if !self.minimizes.is_empty() && self.anim.as_ref().is_none_or(|a| a.finished.is_some()) {
             while let Some(job) = self.minimizes.pop_front() {
                 let h = job.h;
                 if shell::window_pid(h) != job.pid { continue; }
                 let iconic = unsafe { IsIconic(h) }.as_bool();
-                if iconic || self.paused || unsafe { GetForegroundWindow() } != h { continue; }
+                if self.paused || job.icon.blocked() || crate::game::on_game_display(h){continue;}
+                if iconic || unsafe { GetForegroundWindow() } != h {
+                    if job.awaiting_restore && job.at.elapsed().as_secs_f64()<RESTORE_WAIT_MAX
+                        && self.anim.as_ref().is_some_and(|a|a.restore && a.shown.is_none_or(|t|t.elapsed().as_millis()<100)){
+                        self.minimizes.push_front(job);
+                        break;
+                    }
+                    continue;
+                }
                 if job.at.elapsed() > Duration::from_secs_f64((self.secs.0.max(self.secs.1)*4.+0.5).clamp(2.5,5.)) { continue; }
-                self.minimize_from_dock(h, vec![h], job.icon, job.pour);
+                let mut wins = vec![h];
+                wins.extend(job.others.into_iter().filter_map(|(w,pid)|
+                    (pid!=0 && shell::window_pid(w)==pid && unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() }
+                        && !crate::game::on_game_display(w)).then_some(w)));
+                self.minimize_from_dock(h, wins, job.icon, job.pour);
                 break;
             }
         }
@@ -2126,13 +2259,11 @@ impl Genie {
                 return;
             }
             // wait (without blocking) until the window is out of the dock, let it paint, then dissolve
-            if a.shown.is_none() {
-                let out = a.items.iter().all(|it| it.h == 0 || unsafe { !IsIconic(hwnd_of(it.h)).as_bool() });
-                if out || f.elapsed().as_secs_f64() > RESTORE_WAIT_MAX {
-                    a.shown = Some(Instant::now());
-                }
+            if matches!(a.done, Then::Restore(..)) && !self.complete_restore(&mut a) {
+                self.anim = Some(a);
+                return;
             }
-            let fade = a.shown.map_or(-1.0, |s| s.elapsed().as_secs_f64() - RESTORE_PAINT);
+            let fade = a.reveal_phase(f, false);
             if fade >= RESTORE_FADE {
                 self.anim = Some(a);
                 self.finish_dissolve(None);
@@ -2140,36 +2271,33 @@ impl Genie {
             }
             if fade > 0.0 {
                 let set: Vec<(&Arc<Pixmap>, R, f64)> = a.items.iter().map(|it| (&it.img, it.win, 0.0)).collect();
-                self.draw_set(&set, a.icon, 1.0 - smooth(fade / RESTORE_FADE), a.pour);
+                self.draw_set(&set, &a.looks, a.icon, 1.0 - smooth(fade / RESTORE_FADE), a.pour);
             }
             self.anim = Some(a);
             return;
         }
+        if let Some(detail)=&a.detail{detail.update(&mut a.items);}
         a.frame += 1;
-        if a.frame == 3 {
-            // At least one compositor tick has passed since the GPU frame was shown.
-            if self.gpu.is_some() { self.hide_cover(); }
+        if a.frame==1 {
             LOOP.with(|c| c.set((0.0, 0.0, 0)));
-            std::mem::replace(&mut a.started, Then::Nothing).run();
-            a.start = Instant::now();
-            a.vsync = next_vblank().map(|(v, _)| (v, v));
+            self.anim=Some(a);
+            return;
         }
-        let elapsed = match (a.frame >= 3, a.vsync) {
-            (false, _) => 0.0,
-            (true, Some((first, last))) => match next_vblank() {
-                Some((v, per)) => {
-                    // never repeat or reverse a refresh step, even if DWM's clock hiccups
-                    let v = if a.frame > 3 && v < last + per * 0.5 { last + per } else { v };
-                    a.vsync = Some((first, v));
-                    v - first
-                }
-                None => {
-                    a.vsync = None;
-                    a.start.elapsed().as_secs_f64()
-                }
-            },
-            (true, None) => a.start.elapsed().as_secs_f64(),
-        };
+        if a.frame==2 {
+            // The owner loop has now submitted and awaited a composition tick.
+            if self.gpu.is_some(){self.hide_cover();}
+            self.start_operation(&mut a);
+        }
+        let elapsed = if let Some((first,last))=a.vsync {
+            if let Some((v,per))=next_vblank(){
+                let v=if v < last+per*0.5 {last+per}else{v};
+                a.vsync=Some((first,v));
+                v-first
+            }else{
+                a.vsync=None;
+                a.start.elapsed().as_secs_f64()
+            }
+        }else{a.start.elapsed().as_secs_f64()};
         let last = a.items.iter().map(|it| it.delay).fold(0.0, f64::max);
         let arrived = a.head.present(elapsed, a.duration + last);
         let elapsed = a.head.time;
@@ -2178,11 +2306,11 @@ impl Genie {
             (&it.img,it.win,if a.initial_restore {1.-ti} else {ti})
         });
         let (rt,pt) = if a.items.len() == 1 {
-            self.draw_set(&[frames.next().unwrap()],a.icon,1.,a.pour)
+            self.draw_set(&[frames.next().unwrap()],&a.looks,a.icon,1.,a.pour)
         } else {
-            self.draw_set(&frames.collect::<Vec<_>>(),a.icon,1.,a.pour)
+            self.draw_set(&frames.collect::<Vec<_>>(),&a.looks,a.icon,1.,a.pour)
         };
-        if a.frame > 3 {
+        if trace_motion() {
             let st = &mut a.stats;
             let now = Instant::now();
             if let Some(l) = st.last {
@@ -2198,7 +2326,7 @@ impl Genie {
         if arrived {
             self.arrive(&mut a);
             let st = &a.stats;
-            if st.frames > 0 {
+            if st.frames > 0 && trace_motion() {
                 let n = st.frames as f64;
                 let avg = st.gap_sum / n;
                 log(&format!(
@@ -2215,27 +2343,37 @@ impl Genie {
     /// Every open window of the app gets its own genie: the front one from the screen, the others (covered,
     /// at least in part) read from DWM with PrintWindow. A window that cannot be read just minimizes.
     pub fn minimize_from_dock(&mut self, h: HWND, wins: Vec<HWND>, icon: R, pour: Pour) {
-        if self.paused || !wins.contains(&h) || unsafe { IsIconic(h) }.as_bool() {
+        self.new_intent();
+        if self.paused || icon.blocked() || wins.iter().copied().any(crate::game::on_game_display) ||
+            !wins.contains(&h) || unsafe { IsIconic(h) }.as_bool() {
             minimize_all(&wins);
             return;
         }
         if self.anim.as_ref().is_some_and(|a| a.finished.is_some()) {
             self.finish_dissolve(Some(h.0 as isize));
         }
-        if self.anim.is_some() && wins.as_slice() == [h] && self.defer_minimize(h, icon, pour) {
+        if self.anim.is_some() && self.defer_minimize(h, &wins, icon, pour) {
             return;
         }
-        self.capture(h, true);
+        self.warm_device();
+        if self.prepare_click(h,&wins,icon,pour){
+            self.accept_click();
+            return;
+        }
+        self.begin_minimize(h,wins,icon,pour,Vec::new());
+    }
+
+    fn begin_minimize(&mut self,h:HWND,wins:Vec<HWND>,icon:R,pour:Pour,pictures:Vec<(isize,Pixmap,R)>){
         let open: Vec<HWND> = wins.iter().copied().filter(|&w| unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() }).collect();
         let others: Vec<isize> = open.iter().filter(|&&w| w != h).map(|w| w.0 as isize).collect();
         let mut got: HashMap<isize, (Arc<Pixmap>, R)> = HashMap::new();
-        if !self.paused {
-            for (k, img, rect) in grab_windows(&others) {
-                got.insert(k, (Arc::new(img), rect));
+        for (k,img,rect) in pictures{got.insert(k,(Arc::new(img),rect));}
+        // A cached frame is useful only as a short fallback, never as a
+        // replacement for an unrelated or much older foreground.
+        if !got.contains_key(&(h.0 as isize)) {
+            if let Some(s) = self.snaps.get(&(h.0 as isize)).filter(|s| source::reusable(s,h,true)) {
+                got.insert(h.0 as isize,(s.img.clone(),s.rect));
             }
-        }
-        if let Some(s) = self.snaps.get(&(h.0 as isize)) {
-            got.insert(h.0 as isize, (s.img.clone(), s.rect));
         }
         // a window DWM could not give back (covered Chrome draws nothing): the snapshot from when it was last
         // in front, if it has not moved since
@@ -2243,16 +2381,13 @@ impl Genie {
             if got.contains_key(&k) {
                 continue;
             }
-            let Some(s) = self.snaps.get(&k) else { continue };
-            let same = window_rect(hwnd_of(k)).is_some_and(|r| {
-                (r.left as f64, r.top as f64, (r.right - r.left) as f64, (r.bottom - r.top) as f64) == (s.rect.x, s.rect.y, s.rect.w, s.rect.h)
-            });
-            if same {
+            if let Some(s) = self.snaps.get(&k).filter(|s| source::reusable(s,hwnd_of(k),false)) {
                 got.insert(k, (s.img.clone(), s.rect));
             }
         }
         // back to front, the window in front last
-        let mut order = front_first(&open);
+        let z_order=front_first(&open);
+        let mut order = z_order.clone();
         order.retain(|&w| w != h);
         order.reverse();
         order.push(h);
@@ -2260,26 +2395,41 @@ impl Genie {
         for w in order {
             let k = w.0 as isize;
             if let Some((img, rect)) = got.remove(&k) {
-                let snap = Snap { cold:false, img: img.clone(), rect, at: Instant::now() };
-                self.persist(w, &snap); // the restore reads it back if memory has let it go
+                let snap = Snap { pid:shell::window_pid(w), cold:false, img: img.clone(), rect, at: Instant::now() };
+                let pid=snap.pid;
                 self.snaps.insert(k, snap);
-                items.push(Item { h: k, img, win: rect, delay: 0.0 });
+                items.push(Item { h: k, pid, img, win: rect, delay: 0.0 });
+            } else if self.snaps.remove(&k).is_some() {
+                // An invalid old source must not come back on the next restore.
+                forget(k);
             }
         }
-        for w in front_first(&open).into_iter().rev() {
+        for w in z_order.into_iter().rev() {
             self.stack_seq += 1;
             self.stack.insert(w.0 as isize, self.stack_seq);
         }
         self.prune();
-        if !self.play_set(items, icon, false, Then::Minimize(wins.clone()), Then::Nothing, pour) {
-            minimize_all(&wins);
+        if !self.play_set(items, icon, false, Then::Minimize(open.clone()), Then::Nothing, pour) {
+            minimize_all(&open);
         }
     }
 
     /// Plays the window coming out of the dock, then restores it. Restores at once if there is no snapshot.
     /// Every minimized window of the app comes out with its own genie, the front one last (on top).
     pub fn restore(&mut self, front: HWND, minimized: Vec<HWND>, icon: R, pour: Pour) {
-        if let Some(a) = self.anim.as_ref().filter(|a| a.finished.is_none()) {
+        self.click=None;
+        if self.paused || icon.blocked() || crate::game::on_game_display(front) ||
+            minimized.iter().copied().any(crate::game::on_game_display){
+            self.new_intent();
+            dispatch_restore(front,minimized,self.intent);
+            return;
+        }
+        // A finished mesh is not proof that its owner has processed Restore.
+        // Keep that worker alive to provide a backing window for the next mesh.
+        let landing = switch::current(self.intent)
+            && self.anim.as_ref().is_some_and(|a| a.restore && a.finished.is_some());
+        if !landing { self.new_intent(); }
+        if let Some(a) = self.anim.as_ref().filter(|a| landing || a.finished.is_none()) {
             let requested = if minimized.is_empty() { std::slice::from_ref(&front) } else { &minimized };
             if requested.len()==1 && a.items.len()==1 && a.items[0].h==requested[0].0 as isize {
                 if !a.restore { self.reverse_click(requested); }
@@ -2290,11 +2440,20 @@ impl Genie {
                 .filter(|h| !self.restores.iter().any(|j| j.wins.iter().any(|entry| entry.0==*h)))
                 .map(|h| (h,shell::window_pid(h))).filter(|v| v.1!=0).collect();
             if !wins.is_empty() {
+                if landing { switch::backing_only(self.intent); }
+                self.minimizes.clear();
+                // One next visual transition, regardless of click rate.
+                // Honour earlier distinct restore actions without enqueuing
+                // more half-second overlays or a late foreground request.
+                while let Some(old)=self.restores.pop_front(){
+                    switch::background(old.live());
+                }
                 self.restores.push_back(WaitingRestore { wins,icon,pour });
-                log("queued restore behind active animation");
+                self.request_overlay();
             }
             return;
         }
+        self.warm_device();
         self.minimizes.retain(|j| j.h != front && !minimized.contains(&j.h));
         // back to front as they went into the dock (unknown ones at the back); the front one returns last and
         // gets the focus. restore_all brings them back in this same order, each on top of the one before.
@@ -2302,62 +2461,65 @@ impl Genie {
         if order.is_empty() {
             order.push(front);
         }
-        order.sort_by_key(|w| self.stack.get(&(w.0 as isize)).copied().unwrap_or(0));
+        order.sort_by_key(|w| (self.stack.get(&(w.0 as isize)).copied().unwrap_or(0), *w==front));
         for w in &order {
             self.stack.remove(&(w.0 as isize));
         }
         let front = *order.last().unwrap();
         let then = Then::Restore(front, order.iter().rev().copied().collect());
         let rear_limit=group::pixels(order.len().saturating_sub(1));
+        let mut jobs=Vec::new();
         let mut items = Vec::new();
         for w in order {
             let key = w.0 as isize;
             let limit=if w==front {usize::MAX}else{rear_limit};
-            let snap = match self.snaps.remove(&key) {
-                Some(s) if is_contour(&s.img) => None,
-                Some(s) if s.cold =>
-                    self.load_persisted(w,limit).or(Some(s)),
-                Some(s) => Some(s),
-                None => self.load_persisted(w,limit),
-            };
-            forget(key);
-            match snap {
-                Some(s) => items.push(Item { h: key, img: s.img, win: s.rect, delay: 0.0 }),
-                None => log(&format!("restore without snapshot: {}", describe(w))),
+            let mut snap=self.snaps.remove(&key).filter(|s|s.pid!=0 && shell::window_pid(w)==s.pid && !is_contour(&s.img));
+            if snap.as_ref().is_none_or(|s|s.cold) {
+                if let Some(record)=archive::Record::lookup(w,limit){
+                    if snap.is_none(){snap=Some(record.preview());}
+                    jobs.push(record);
+                }
+            }
+            if let Some(s)=snap{
+                items.push(Item{h:key,pid:s.pid,img:s.img,win:s.rect,delay:0.});
             }
         }
         if items.is_empty() && !self.paused {
             if let Some(s) = window_contour(front) {
-                items.push(Item { h:front.0 as isize, img:s.img, win:s.rect, delay:0.0 });
+                items.push(Item { h:front.0 as isize, pid:s.pid, img:s.img, win:s.rect, delay:0.0 });
             }
         }
         if self.paused || items.is_empty() {
-            then.run();
+            then.run(self.intent);
             return;
         }
         if !self.play_set(items, icon, true, Then::Nothing, then.clone(), pour) {
             log("restore could not start after admission");
-            then.run();
+            then.run(self.intent);
+        }else if let Some(a)=&mut self.anim{
+            a.detail=archive::Detail::start(jobs);
         }
     }
 
     pub fn on_foreground_or_moved(&mut self, h: HWND) {
-        if self.paused || h.0.is_null() || crate::is_desktop(h) { return; }
+        if self.paused || h.0.is_null() || crate::is_desktop(h) || crate::game::on_game_display(h) { return; }
         // A restore doesn't move the window. Reuse its existing snapshot until
         // the regular refresh, but do capture new clients once motion settles.
         // Explorer may foreground several clients before returning to the
         // original one. Their existing previews stay valid during this switch.
         if crate::desktop_slide::active() && crate::desktop_slide::participant(h) {return;}
-        // let the window finish painting after it comes to front or stops moving
-        self.pending.retain(|p| p.1 != h.0 as isize);
-        self.pending.push((Instant::now() + Duration::from_millis(100), h.0 as isize));
-        unsafe {
-            SetTimer(self.hwnd, TIMER_PENDING, 100, None);
-        }
+        // During Alt+Tab and Stage transitions only the final foreground
+        // window is useful. Keep one intent, without a list or extra workers.
+        let pid=shell::window_pid(h);
+        if pid==0 || pid==std::process::id(){return;}
+        self.pending=Some((Instant::now()+Duration::from_millis(190),h.0 as isize,pid));
+        unsafe {SetTimer(self.hwnd,TIMER_PENDING,190,None);}
     }
 
     pub fn handle(&mut self, e: GenieEv) {
         match e {
+            GenieEv::Timer(TIMER_PRESS) => self.cancel_press(),
+            GenieEv::Timer(TIMER_WARM) => self.clear_warm(),
             GenieEv::Timer(TIMER_CAPTURE) => {
                 if self.paused { return; }
                 // A lost completion message must not block all future captures.
@@ -2372,7 +2534,7 @@ impl Genie {
                         && windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(input.dwTime) > 8_000
                 };
                 if !idle { self.heap_cooled = false; }
-                if !self.busy() && self.last_overlay.elapsed() > Duration::from_secs(3) {
+                if !self.busy() && self.press.is_none() && self.last_overlay.elapsed() > Duration::from_secs(5) {
                     if self.gpu.take().is_some() {
                         self.gpu_tried = false;
                         self.gpu_area = None;
@@ -2382,7 +2544,7 @@ impl Genie {
                     // minimized frames retain a smaller in-memory copy even on disk failure.
                     self.snaps.retain(|&k,s| {
                         let win=hwnd_of(k);
-                        unsafe { IsWindow(win).as_bool() && (win==h || IsIconic(win).as_bool() ||
+                        unsafe { IsWindow(win).as_bool() && ((!idle && win==h) || IsIconic(win).as_bool() ||
                             s.at.elapsed()<Duration::from_secs(if idle { 3 } else { 6 })) }
                     });
                     // Revisit completed asynchronous writes even if no further
@@ -2419,50 +2581,30 @@ impl Genie {
                         let _ = release_free_heap();
                     }
                 }
-                // Keep a slow refresh for video. Foreground, move and minimize
-                // requests still take fresh captures independently of this timer.
-                // A periodic full-window PrintWindow scratch bitmap can otherwise
-                // coincide with every Nth desktop reversal. Keep all direct grabs.
-                if !crate::desktop_slide::recent() && !crate::switcher::active() &&
-                    self.snaps.get(&(h.0 as isize)).is_none_or(|s| s.at.elapsed() >= Duration::from_secs(if idle { 60 } else { 10 })) {
-                    self.capture(h, false);
-                }
+                // One fallback per settled foreground, plus an exact capture
+                // on a deliberate click. Never poll a busy client for pixels.
             }
             GenieEv::Timer(TIMER_PENDING) => {
-                let now = Instant::now();
-                let fg = unsafe { GetForegroundWindow() }.0 as isize;
-                let due: Vec<isize> = self.pending.iter().filter(|p| p.0 <= now).map(|p| p.1).collect();
-                self.pending.retain(|p| p.0 > now);
-                // The foreground event often lands mid-pour. Keep the capture
-                // request alive until a clean frame is possible.
-                if due.contains(&fg) && !self.paused && crate::desktop_slide::active() {
-                    if !crate::desktop_slide::participant(hwnd_of(fg)) {
-                        self.pending.push((now + Duration::from_millis(240), fg));
-                    }
-                    if self.pending.is_empty() {unsafe{let _=KillTimer(self.hwnd,TIMER_PENDING);}}
-                    return;
-                }
-                if due.contains(&fg) && !self.paused && (self.busy() || self.capture.is_some()) {
-                    if self.capture.is_none() && self.anim.is_some()
-                        && !self.snaps.contains_key(&fg) {
-                        self.capture(hwnd_of(fg), false);
-                    }
-                    self.pending.push((now + Duration::from_millis(180), fg));
-                    return;
-                }
-                for h in due {
-                    if h == fg {
-                        self.capture(hwnd_of(h), false);
-                    }
-                }
-                if self.pending.is_empty() {
-                    unsafe {
-                        let _ = KillTimer(self.hwnd, TIMER_PENDING);
-                    }
+                unsafe{let _=KillTimer(self.hwnd,TIMER_PENDING);}
+                let Some((due,key,pid))=self.pending.take() else{return;};
+                let h=hwnd_of(key);
+                if self.paused || unsafe{GetForegroundWindow()}!=h || shell::window_pid(h)!=pid {return;}
+                if crate::desktop_slide::active() && crate::desktop_slide::participant(h){return;}
+                if self.busy() || self.press.is_some() || self.capture.is_some() || crate::stage::animating() ||
+                    crate::desktop_slide::active() || crate::switcher::active() || Instant::now()<due {
+                    self.pending=Some((due,key,pid));
+                    unsafe{SetTimer(self.hwnd,TIMER_PENDING,190,None);}
+                }else{
+                    self.capture(h);
                 }
             }
             GenieEv::Timer(TIMER_COOL) => {
-                if self.last_overlay.elapsed() < Duration::from_millis(1600) { return; }
+                if !self.busy() && self.last_overlay.elapsed() < Duration::from_millis(4200) {
+                    if let Some(g)=self.gpu.as_mut(){g.trim_idle();}
+                    self.gpu_area=None;
+                    unsafe{SetTimer(self.hwnd,TIMER_COOL,3600,None);}
+                    return;
+                }
                 unsafe { let _ = KillTimer(self.hwnd,TIMER_COOL); }
                 if !self.busy() && self.gpu.take().is_some() {
                     self.gpu_tried = false;
@@ -2520,7 +2662,7 @@ mod shape_tests {
     }
 
     #[test]
-    #[ignore = "isolated test windows and compositor"]
+    #[ignore = "interactive display only: samples green test pixels via GetPixel"]
     fn minimize_underlay_live() {
         // A solid layered tile behind the overlay must appear once and never
         // disappear again as the window starts moving. Do not touch user windows.
@@ -2582,15 +2724,15 @@ mod shape_tests {
             let icon = R{x:250.,y:450.,w:44.,h:44.};
             let img = Pixmap::new(300,200).unwrap();
             g.store(key,img.clone(),win);
-            for _ in 0..100 { assert!(g.defer_minimize(h,icon,Pour::Down)); }
+            for _ in 0..100 { assert!(g.defer_minimize(h,&[h],icon,Pour::Down)); }
             assert_eq!(g.minimizes.len(),1);
             // A native minimize (e.g. after losing focus) invalidates a
             // pending Dock action instead of replaying it on the desktop.
             g.frame();
             assert!(!g.busy());
-            assert!(g.defer_minimize(h,icon,Pour::Down));
+            assert!(g.defer_minimize(h,&[h],icon,Pour::Down));
             assert!(g.reverse_click(&[h]) && g.minimizes.is_empty());
-            assert!(g.defer_minimize(h,icon,Pour::Down));
+            assert!(g.defer_minimize(h,&[h],icon,Pour::Down));
             let _ = DestroyWindow(h);
             g.frame();
             assert!(!g.busy());
@@ -2600,8 +2742,9 @@ mod shape_tests {
     }
 
     #[test]
-    #[ignore = "real Win32 windows and DWM"]
+    #[ignore = "synthetic restore target and DWM on a private desktop"]
     fn queued_restore_keeps_snapshot() {
+        let _desktop=crate::desktop_tests::Desktop::isolated();
         unsafe {
             let mut g=Genie::new();
             let h=CreateWindowExW(WS_EX_TOOLWINDOW,w!("STATIC"),w!("Restore test"),WS_POPUP,
@@ -2631,8 +2774,9 @@ mod shape_tests {
     }
 
     #[test]
-    #[ignore = "real Win32 windows and DWM"]
+    #[ignore = "synthetic pair on an isolated desktop"]
     fn restore_pair_live(){
+        let _desktop=crate::desktop_tests::Desktop::isolated();
         unsafe{
             let mut g=Genie::new();
             let icon=R{x:320.,y:540.,w:44.,h:44.};
@@ -3229,6 +3373,15 @@ fn only_dock_click_starts_minimize_on_private_desktop() {
         unsafe {let _=ShowWindow(h,SW_RESTORE);}
     }
     assert!(!unsafe{IsIconic(h)}.as_bool());
+    // After leaving fullscreen, an old capture at a different size must
+    // not be stretched across the desktop. Give the real, now-windowed HWND
+    // a fresh synthetic capture of its current bounds.
+    unsafe {SetWindowPos(h,HWND::default(),16,16,240,160,SWP_NOACTIVATE|SWP_NOZORDER).unwrap();}
+    let r=window_rect(h).unwrap();
+    let (w,hgt)=(r.right-r.left,r.bottom-r.top);
+    let mut current=Pixmap::new(w as u32,hgt as u32).unwrap();
+    current.fill(tiny_skia::Color::from_rgba8(60,128,245,255));
+    g.store(key,current,R{x:r.left as f64,y:r.top as f64,w:w as f64,h:hgt as f64});
     g.minimize_from_dock(h,vec![h],icon,Pour::Down);
     let a=g.anim.as_ref().expect("Dock click must still start an animation");
     assert!(!a.restore && a.items.len()==1 && a.items[0].h==key);

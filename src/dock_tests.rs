@@ -5,6 +5,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::System::Com::*;
 
 thread_local! {
+    pub(super) static DRAG_KEYS:std::cell::Cell<(bool,bool)>=const{std::cell::Cell::new((false,false))};
     pub(super) static POINTER:std::cell::Cell<Option<(f64,f64)>>=const{std::cell::Cell::new(None)};
 }
 fn draw(d: &mut Dock, at: (f64, f64)) {
@@ -278,10 +279,16 @@ fn empty_dock_and_materials() {
                     d.cfg.dock_opacity = opacity;
                     d.drawn.clear();
                     d.glass_layer = None;
-                    // An idle Dock intentionally releases its staging buffer.
-                    // Hold the test pointer over the tile to inspect its active frame.
                     draw(&mut d, over);
-                    let sf = d.surface.as_mut().expect("hover keeps staging available");
+                    // A stationary hover now sleeps and releases its DIB too.
+                    // Rebuild that exact settled frame before inspecting pixels.
+                    if d.surface.is_none() {
+                        assert!(!d.awake && d.hovered==Some(0));
+                        let bottom=d.win_h-d.bottom_gap();
+                        d.drawn.clear();
+                        d.render(bottom-d.plate_h(),bottom);
+                    }
+                    let sf = d.surface.as_mut().expect("material render allocated a staging buffer");
                     let count = sf
                         .bytes()
                         .as_chunks::<4>()
@@ -319,7 +326,7 @@ fn mixed_order_on_private_desktop() {
         let event = if down {
             DockEv::Down(x, y)
         } else {
-            DockEv::Up(x, y)
+            DockEv::Up(x, y, false)
         };
         assert!(
             d.handle(event).is_none(),
@@ -544,7 +551,7 @@ fn mixed_drag_demo() {
             assert!(d.handle(DockEv::Down(px, py)).is_none());
             assert_eq!(d.pressed.as_deref(), Some("run:2"));
         } else if frame == 204 {
-            assert!(d.handle(DockEv::Up(px, py)).is_none());
+            assert!(d.handle(DockEv::Up(px, py, false)).is_none());
             assert_eq!(d.items[1].key, "run:2");
             assert_eq!(d.cfg.pinned, ["0", "1", "2", "3", "4"]);
         }
@@ -577,4 +584,906 @@ fn mixed_drag_demo() {
         }
     }
     POINTER.set(None);
+}
+
+#[test]
+#[ignore="real layered-window render on an isolated non-input desktop"]
+fn stationary_hover_sleeps_after_dwell_and_wakes_on_leave(){
+    let _desktop=crate::desktop_tests::Desktop::isolated();
+    let com=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED).is_ok()};
+    crate::gfx::load_fonts();
+    let h=super::create_window();
+    for edge in ["bottom","left","right"]{
+        let mut d=setup(h,edge,1.25,44.);
+        d.cfg.hide_delay_ms=0.;
+        d.cfg.music_controls=false;
+        d.cfg.quick_actions=false;
+        for n in 0..5{
+            let mut it=Item::new(format!("run:{n}"),format!("Test app {n}"),crate::gfx::monogram("R",72).map(Rc::new),1.);
+            it.wins.push(marker_window(h));
+            it.dot=1.;
+            d.items.push(it);
+        }
+        d.fit_icons();
+        d.fit_window();
+        draw(&mut d,(-100.,-100.));
+        let it=&d.items[2];
+        let (x,y)=d.icon_xy(it.x,it.size,0.);
+        let hover=(x+it.size*0.5,y+it.size*0.5);
+        d.cfg.auto_hide=true;
+        d.cfg.window_fan=true;
+        d.items[2].wins.push(marker_window(h));
+        draw(&mut d,hover);
+        assert_eq!(d.hovered,Some(2));
+        assert_eq!(d.hide,0.,"zero delay should still allow an edge reveal");
+        assert!(d.fan_hover.is_some() && d.awake);
+        d.cfg.window_fan=false;
+        let mut frames=0;
+        while d.awake && frames<150 {draw(&mut d,hover);frames+=1;}
+        assert!(!d.awake,"{edge} kept rendering an idle hover");
+        assert_eq!(d.resting_pointer,Some(hover));
+        assert!(d.surface.is_none() && d.over.is_none());
+        for _ in 0..120 {d.handle(DockEv::Edge);assert!(!d.awake);}
+        POINTER.set(Some((-50.,-50.)));
+        d.handle(DockEv::Edge);
+        assert!(d.awake);
+        assert!(d.resting_pointer.is_none());
+        for _ in 0..90{if !d.awake{break;}draw(&mut d,(-50.,-50.));}
+        assert!(!d.awake && d.hide==1. && d.surface.is_none());
+        println!("{edge} settled at {frames} frames, 120 stationary edge checks, no active frame loop");
+    }
+    POINTER.set(None);
+    unsafe{DestroyWindow(h).unwrap();if com{CoUninitialize();}}
+}
+
+/// A repeatable in-process benchmark: real layered window, synthetic scene,
+/// fixed input cadence. No operating system input or foreign window access.
+#[test]
+#[ignore = "release comparison on an isolated non-input desktop"]
+fn dock_frame_burst() {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetGuiResources, GetThreadTimes, GR_GDIOBJECTS,
+    };
+    fn cpu_ticks() -> u64 {
+        let [mut a, mut b, mut k, mut u] = [FILETIME::default(); 4];
+        unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u).unwrap(); }
+        let ticks = |v: FILETIME| u64::from(v.dwHighDateTime) << 32 | u64::from(v.dwLowDateTime);
+        ticks(k) + ticks(u)
+    }
+    fn step(d:&mut Dock, p:(f64,f64)) {
+        POINTER.set(Some(p));
+        d.wake();
+        d.last_t=d.clock.elapsed().as_secs_f64()-1./144.;
+        d.frame();
+    }
+    let _desktop=crate::desktop_tests::Desktop::isolated();
+    let com=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED).is_ok()};
+    crate::gfx::load_fonts();
+    let hwnd=super::create_window();
+    let mut d=setup(hwnd,"bottom",1.5,44.);
+    d.cfg.quick_actions=false;
+    d.cfg.music_controls=false;
+    d.cfg.magnify=1.65;
+    d.cfg.follow_motion=false;
+    d.cfg.reduce_motion=false;
+    d.cfg.reflections=true;
+    d.cfg.dock_opacity=0.88;
+    d.glass=Some(wallpaper());
+    d.glass_map=(12.,1920./144.,0.,0.);
+    for i in 0..15 {
+        let name=format!("Demo {i}");
+        let icon=gfx::monogram(&name,112).map(Rc::new);
+        let mut item=Item::new(format!("pin:{i}"),name,icon,1.);
+        item.launch=Some(APPS_ITEM.into()); // returns an action, never launches a program
+        if i%3==0 { item.badge=i+1; }
+        item.dot=1.;
+        item.wins.push(marker_window(hwnd));
+        d.items.push(item);
+    }
+    d.fit_icons();
+    d.fit_window();
+    step(&mut d,(-100.,-100.));
+    let center=(d.win_w/2.,d.win_h-d.bottom_gap()-d.plate_h()/2.);
+    let gdi=||unsafe{GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS)};
+    println!("15 items, {}x{} physical, 150%, 144 Hz synthetic input",d.win_w*d.dpi,d.win_h*d.dpi);
+    let warm=if cfg!(debug_assertions){3}else{96};
+    let n=if cfg!(debug_assertions){8}else{288};
+    for _ in 0..warm { step(&mut d,center); }
+    for case in ["sweep","click","still"] {
+        for _ in 0..warm {step(&mut d,center);}
+        let mut samples=Vec::with_capacity(n);
+        let before=gdi();
+        let cpu=cpu_ticks();
+        let mut full=0;
+        for i in 0..n {
+            let stamp=d.last_paint;
+            let start=Instant::now();
+            let mut pos=center;
+            if case=="sweep" {pos.0+=((i as f64*std::f64::consts::TAU)/96.).sin()*330.;}
+            if case=="click" {
+                if i%2==0 { d.on_down(pos); } else {
+                    assert!(matches!(d.on_up(pos, false),Some(Act::OpenLaunchpad)));
+                }
+            }
+            step(&mut d,pos);
+            if d.last_paint!=stamp {full+=1;}
+            samples.push(start.elapsed().as_micros());
+        }
+        let total=cpu_ticks()-cpu;
+        samples.sort_unstable();
+        let bytes=d.surface.as_ref().map_or(0,|s|s.w*s.h*4) as usize+d.over.as_ref().map_or(0,|s|s.data().len());
+        println!("{case} n={n} CPU={:.2}ms p50={}us p95={}us full={full} GDI={before}->{} surfaces={bytes}",
+                 total as f64/10000.,samples[n/2],samples[n*95/100],gdi());
+        assert!(gdi()<=before+2);
+    }
+    POINTER.set(None);
+    drop(d);
+    unsafe{DestroyWindow(hwnd).unwrap();if com{CoUninitialize();}}
+}
+
+#[test]
+fn guard_pins_undo_only_reinstates_the_last_pin() {
+    let mut cfg = Config::default();
+    assert!(!cfg.guard_pins && !cfg.dock_overflow);
+    cfg.guard_pins = true;
+    cfg.pinned = vec!["A".into(),"B".into(),"C".into()];
+    let items = ["pin:a","run:chat","pin:b","pin:c","trash"].into_iter()
+        .map(|key| {
+            let mut it = Item::new(key.into(),key.into(),None,1.);
+            it.launch = key.strip_prefix("pin:").map(str::to_owned);
+            it
+        }).collect::<Vec<_>>();
+    cfg.dock_order = order::visible(&items);
+    let undo = PinUndo::remember(&cfg,&items,2,Some("run:b")).unwrap();
+    assert!(!undo.available(&cfg));
+    assert!(PinUndo::remember(&cfg,&items,1,None).is_none());
+    cfg.pinned.remove(1);
+    order::transfer(&mut cfg,"pin:b",Some("run:b"));
+    cfg.pinned.push("D".into());
+    cfg.dock_order.insert(0,order::id("pin:d"));
+    cfg.dock_order.push(order::id("run:unknown"));
+    assert!(undo.restore(&mut cfg));
+    assert_eq!(cfg.pinned,["A","B","C","D"]);
+    assert_eq!(cfg.dock_order,["pin:d","pin:a","run:chat","pin:b","pin:c","trash","run:unknown"].map(order::id));
+    let undo = PinUndo::remember(&cfg,&items,2,None).unwrap();
+    cfg.pinned[1] = "b".into();
+    assert!(!undo.restore(&mut cfg));
+    let undo = PinUndo::remember(&cfg,&items,2,None).unwrap();
+    cfg.pinned.clear();
+    cfg.dock_order.clear();
+    assert!(undo.restore(&mut cfg));
+    assert_eq!(cfg.pinned,["b"]);
+    assert!(cfg.dock_order.is_empty());
+    cfg.guard_pins=false;
+    let undo=PinUndo::remember(&cfg,&items,2,None).unwrap();
+    cfg.pinned.clear();
+    assert!(!undo.restore(&mut cfg));
+}
+
+fn with_dock_window(test: impl FnOnce(HWND)) {
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    crate::gfx::load_fonts();
+    let hwnd = super::create_window();
+    test(hwnd);
+    DRAG_KEYS.set((false,false));
+    POINTER.set(None);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com { CoUninitialize(); }
+    }
+}
+
+fn crowded(hwnd: HWND, edge: &str, dpi: f64, size: f64, zoom: f64) -> Dock {
+    let mut d = setup(hwnd,edge,dpi,size);
+    d.screen_w = 1200./dpi;
+    d.screen_h = 1024./dpi;
+    d.cfg.magnify = zoom;
+    d.cfg.reduce_motion = true;
+    d.cfg.dock_overflow = true;
+    d.cfg.guard_pins = true;
+    d.cfg.drop_shelf = false;
+    d.cfg.drag_windows = false;
+    d.cfg.badges = true;
+    d.cfg.pinned.clear();
+    d.cfg.show_trash = false;
+    d.cfg.downloads_stack = false;
+    d.cfg.show_recents = false;
+    let sample = crate::gfx::monogram("D",64).map(Rc::new);
+    for i in 0..40 {
+        let name = format!("App{i}");
+        let key = match i {
+            38 => "battery".into(),
+            39 => "trash".into(),
+            _ if i%3==0 => {
+                d.cfg.pinned.push(name.clone());
+                format!("pin:app{i}")
+            }
+            _ => format!("run:app{i}"),
+        };
+        let mut it = Item::new(key,name.clone(),sample.clone(),1.);
+        if i == 38 {
+            it.batteries = true;
+            if edge=="bottom" { it.wide = 2.75; }
+        } else if i == 39 {
+            it.trash = true;
+            it.badge = 3;
+        } else {
+            it.launch = Some(name);
+            // A title alone is not a valid document target. Give eligible
+            // fixtures an ordinary executable path, like a live window.
+            it.exe = Some(format!(r"C:\Apps\App{i}.exe"));
+            if !it.pinned() { it.wins.push(marker_window(hwnd)); }
+        }
+        d.items.push(it);
+    }
+    order::divider(&mut d.items);
+    d.cfg.dock_order = order::visible(&d.items);
+    d.fit_icons();
+    d.fit_window();
+    draw(&mut d,(-10.,-10.));
+    d
+}
+
+fn page_button(d:&Dock,dir:usize)->(f64,f64) {
+    let (x,y,w,h)=d.plate_box();
+    let p=d.pages.center(dir,d.plate_w);
+    if d.edge().vertical(){(x+w/2.,y+p)}else{(x+p,y+h/2.)}
+}
+
+fn tile_center(d:&Dock,i:usize)->(f64,f64) {
+    let it=&d.items[i];
+    let (x,y)=d.icon_xy(it.slot_x,it.size,0.);
+    (x+it.size*it.wide*0.5,y+it.size*0.5)
+}
+
+fn dwell(d:&mut Dock,dir:usize){
+    let button=page_button(d,dir);
+    draw(d,button);
+    assert_eq!(d.pages.dwell.map(|v|v.0),Some(dir));
+    assert!(d.awake);
+    d.pages.dwell=Some((dir,Instant::now()-Duration::from_millis(500)));
+    draw(d,button);
+    assert!(d.pages.dwell.is_none() && d.hovered.is_none());
+}
+
+#[test]
+#[ignore="real Dock and synthetic file-drag positions on an isolated desktop"]
+fn overflow_all_edges_drop_hitboxes_and_scaling() {
+    with_dock_window(|hwnd|{
+        for edge in ["bottom","left","right"] {
+            for dpi in [1.,1.25,1.5,2.,3.] {
+                let mut d=crowded(hwnd,edge,dpi,48.,1.7);
+                let before=d.cfg.dock_order.clone();
+                assert!(d.pages.active(),"{edge} dpi={dpi}");
+                assert_eq!(d.b(),32.);
+                let cap=d.pages.cap;
+                assert!(cap>=2);
+                let right=page_button(&d,1);
+                let left=page_button(&d,0);
+                assert_eq!(d.page_hit(right),Some(1));
+                assert_eq!(d.page_hit(left),None);
+                assert_eq!(d.page_slot(left),Some(0));
+                d.on_down(right);
+                assert!(d.on_up(left,false).is_none());
+                assert_eq!(d.pages.index,0);
+                d.on_down(right);
+                assert!(d.on_up(right,false).is_none());
+                assert_eq!(d.pages.index,1);
+                assert!(d.item_at(0.).is_none());
+                draw(&mut d,(-10.,-10.));
+                assert_eq!(d.pages.counts[0],cap);
+                d.on_down(left);
+                assert!(d.on_up(left,false).is_none());
+                assert_eq!(d.pages.index,0);
+                d.handle(DockEv::DragFiles(true));
+                let mut seen=vec![];
+                loop {
+                    draw(&mut d,(-10.,-10.));
+                    let idx=d.pages.index;
+                    let start=idx*cap;
+                    let end=(start+cap).min(40);
+                    let zones=d.file_zones();
+                    assert_eq!(zones.len(),(start..end).filter(|&i|i!=38).count());
+                    for (i,it) in d.items.iter().enumerate(){
+                        if it.page!=idx{
+                            assert_eq!(it.size,0.);
+                            continue;
+                        }
+                        seen.push(i);
+                        let center=tile_center(&d,i);
+                        assert_eq!(d.item_at(d.along(center.0,center.1)),Some(i));
+                        let x=((center.0+d.win_x())*d.dpi).round() as i32;
+                        let y=((center.1+d.win_y())*d.dpi).round() as i32;
+                        let zone=zones.iter().find(|z|x>=z.0 && y>=z.1 && x<z.2 && y<z.3).map(|z|z.4.clone());
+                        assert_eq!(zone,match i {
+                            38=>None,
+                            39=>Some(crate::dropfiles::Zone::Trash),
+                            _=>Some(crate::dropfiles::Zone::Open(Some(format!(r"C:\Apps\App{i}.exe")),None)),
+                        });
+                    }
+                    // Magnifying the first/last tile may never overlap a button.
+                    for i in [start,end-1]{
+                        let p=tile_center(&d,i);
+                        draw(&mut d,p);
+                        for it in d.items.iter().filter(|it|it.page==idx) {
+                            assert!(it.x>=d.plate_left+d.pages.margin());
+                            assert!(it.x+it.size*it.wide<=d.plate_left+d.plate_w-d.pages.margin());
+                        }
+                    }
+                    if end==40 { break; }
+                    dwell(&mut d,1);
+                    assert_eq!(d.pages.index,idx+1);
+                }
+                assert_eq!(seen,(0..40).collect::<Vec<_>>());
+                let old = d.items[37].exe.replace(r"C:\Windows\explorer.exe".into());
+                let zones = d.file_zones();
+                assert!(!zones.iter().any(|z|matches!(&z.4,crate::dropfiles::Zone::Open(Some(path),_) if path.ends_with("explorer.exe"))));
+                d.items[37].exe = old;
+                assert_eq!(d.pages.turn_to(1),None);
+                let here=d.pages.index;
+                dwell(&mut d,0);
+                assert_eq!(d.pages.index+1,here);
+                d.handle(DockEv::DragFiles(false));
+                assert!(d.pages.dwell.is_none() && !d.drag_files);
+                assert_eq!(order::visible(&d.items),before);
+                assert_eq!(d.cfg.dock_order,before);
+                d.cfg.dock_overflow=false;
+                d.fit_icons();
+                assert!(!d.pages.active() && d.b()<32.);
+                assert!(d.items.iter().all(|it|it.page==0));
+                d.cfg.dock_overflow=true;
+                d.cfg.icon_size=16.;
+                d.fit_icons();
+                assert_eq!(d.b(),16.);
+                d.screen_h=4000.;
+                d.screen_w=4000.;
+                d.fit_icons();
+                assert!(!d.pages.active() && d.b()==16.);
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore="real Dock drag and test-only configuration on a private desktop"]
+fn overflow_guard_pins_drag_undo_cross_page_and_cancel() {
+    with_dock_window(|hwnd|{
+        for edge in ["bottom","left","right"] {
+            let mut d=crowded(hwnd,edge,1.5,48.,1.);
+            let before=order::visible(&d.items);
+            let pins=d.cfg.pinned.clone();
+            let first=tile_center(&d,0);
+            let out=match edge {
+                "left"=>(d.win_w+200.,first.1),
+                "right"=>(-200.,first.1),
+                _=>(first.0,-200.),
+            };
+            let cap=d.pages.cap;
+            assert!(cap>=4);
+            for mode in ["escape","capture","release_on_button"] {
+                draw(&mut d,(-10.,-10.));
+                d.on_down(first);
+                dwell(&mut d,1);
+                assert_eq!(d.pages.index,1);
+                assert_eq!(d.items[cap].key,"pin:app0");
+                assert_ne!(order::visible(&d.items),before);
+                match mode{
+                    "escape"=>{
+                        DRAG_KEYS.set((true,true));
+                        draw(&mut d,first);
+                        DRAG_KEYS.set((false,false));
+                    }
+                    "capture"=>{
+                        d.release_pointer();
+                        d.handle(DockEv::CancelPress);
+                    }
+                    _=>{
+                        let button=page_button(&d,1);
+                        assert!(d.on_up(button,false).is_none());
+                    }
+                }
+                assert_eq!(d.pages.index,0);
+                assert_eq!(order::visible(&d.items),before);
+                assert!(!d.config_dirty && d.pressed.is_none() && !d.dragging);
+            }
+            draw(&mut d,(-10.,-10.));
+            d.on_down(first);
+            draw(&mut d,out);
+            assert_eq!(d.guard_hint,Some(false));
+            assert_eq!(d.label.as_ref().map(|v|v.0.as_str()),Some(crate::i18n::t("Hold Shift to unpin")));
+            DRAG_KEYS.set((true,false));
+            draw(&mut d,out);
+            assert_eq!(d.guard_hint,Some(true));
+            assert_eq!(d.label.as_ref().map(|v|v.0.as_str()),Some(crate::i18n::t("Release to unpin")));
+            // An async key sample arriving after button-up cannot remove a pin.
+            assert!(d.on_up(out,false).is_none());
+            DRAG_KEYS.set((false,false));
+            assert_eq!(d.cfg.pinned,pins);
+            assert!(d.undo.is_none() && !d.config_dirty);
+            draw(&mut d,(-10.,-10.));
+            let running=tile_center(&d,1);
+            d.on_down(running);
+            assert!(d.on_up(out,true).is_none());
+            assert_eq!(d.cfg.pinned,pins);
+            assert_eq!(order::visible(&d.items),before);
+            assert!(!d.config_dirty);
+            // Drag a background group across the page boundary and back.
+            d.on_down(running);
+            dwell(&mut d,1);
+            let dest=tile_center(&d,cap+2);
+            assert!(d.on_up(dest,false).is_none());
+            assert_eq!(d.items[cap+2].key,"run:app1");
+            assert_eq!(d.cfg.pinned,pins);
+            assert_eq!(d.cfg.dock_order,order::visible(&d.items));
+            assert_eq!(crate::config::read_disk().unwrap()["DockOrder"],serde_json::json!(d.cfg.dock_order));
+            draw(&mut d,(-10.,-10.));
+            d.on_down(tile_center(&d,cap+2));
+            dwell(&mut d,0);
+            assert_eq!(d.pages.index,0);
+            assert!(d.on_up(running,false).is_none());
+            assert_eq!(d.cfg.dock_order,before);
+            draw(&mut d,(-10.,-10.));
+            d.on_down(first);
+            // Grab and release within one frame, holding Shift on release.
+            assert!(d.on_up(out,true).is_none());
+            assert_eq!(d.cfg.pinned,pins[1..]);
+            assert!(d.undo.as_ref().is_some_and(|u|u.available(&d.cfg)));
+            assert_eq!(crate::config::read_disk().unwrap()["Pinned"],serde_json::json!(pins[1..]));
+            d.undo_unpin();
+            assert_eq!(d.cfg.pinned,pins);
+            assert_eq!(d.cfg.dock_order,before);
+            assert!(d.undo.is_none());
+            assert_eq!(crate::config::read_disk().unwrap()["Pinned"],serde_json::json!(pins));
+        }
+    });
+}
+
+#[test]
+#[ignore="validate live HWND/PID pairs and the 12-window menu limit on a private desktop"]
+fn overflow_picker_menu_filters_stale_windows() {
+    with_dock_window(|hwnd| {
+        let mut d=setup(hwnd,"bottom",1.5,48.);
+        let mut it=Item::new("run:sample".into(),"Sample".into(),None,1.);
+        let windows=(0..16).map(|_|super::create_window()).collect::<Vec<_>>();
+        it.wins=windows.iter().map(|&h|marker_window(h)).collect();
+        unsafe{DestroyWindow(windows[15]).unwrap();}
+        it.wins[14].pid=std::process::id()+1;
+        it.wins[13].pid=0;
+        let (visible,all)=it.menu_windows(true);
+        assert_eq!(visible.len(),12);
+        assert_eq!(all,Some(13));
+        assert_eq!(it.menu_windows(false).0.len(),13);
+        it.wins[12].pid=0;
+        assert_eq!(it.menu_windows(true).1,None);
+        d.items.push(it);
+        assert!(d.preview_target(windows[0],std::process::id()));
+        assert!(d.preview_target(windows[0],0));
+        assert!(!d.preview_target(windows[0],std::process::id()+1));
+        assert!(!d.preview_target(hwnd,0));
+        for &h in &windows[12..] {
+            assert!(!d.preview_target(h,0));
+            assert!(d.handle(DockEv::FanPick(h.0 as isize,std::process::id())).is_none());
+        }
+        d.items[0].leaving=true;
+        assert!(!d.preview_target(windows[0],0));
+        for &h in &windows[..15] { unsafe{DestroyWindow(h).unwrap();} }
+    });
+}
+
+#[test]
+#[ignore="test-only Dock, app and pointer on a private desktop"]
+fn overflow_rotation_focus_and_hidden_badge_cache() {
+    fn key(d:&mut Dock)->(Vec<u64>,[bool;2]){
+        d.frame_key(0.,1.,0.,0.,0.,(100,100))
+    }
+    with_dock_window(|hwnd|{
+        let mut d=crowded(hwnd,"bottom",1.5,48.,1.7);
+        let other=super::create_window();
+        d.items[37].wins=vec![marker_window(other)];
+        let anchor=d.live_target(other).unwrap();
+        let button=page_button(&d,1);
+        let x=(d.win_x()*d.dpi).round()+button.0*d.dpi;
+        let y=(d.win_y()*d.dpi).round()+button.1*d.dpi;
+        assert!((anchor.x+anchor.w*0.5-x).abs()<0.01);
+        assert!((anchor.y+anchor.h*0.5-y).abs()<0.01);
+        let first=key(&mut d);
+        assert_eq!(first.1,[false,true]);
+        d.items[39].badge=7;
+        assert_eq!(first,key(&mut d));
+        d.items[39].badge=0;
+        let cleared=key(&mut d);
+        assert_ne!(first,cleared);
+        d.items[37].attention_pending=true;
+        assert_eq!(first,key(&mut d));
+        d.on_foreground(other);
+        assert_eq!(cleared,key(&mut d));
+        d.turn_page(1);
+        let old_anchor=d.pages.counts[0];
+        let before=order::visible(&d.items);
+        d.cfg.dock_position="left".into();
+        d.items[38].wide=1.;
+        d.screen_h=465.;
+        d.fit_icons();
+        d.fit_window();
+        draw(&mut d,(-10.,-10.));
+        assert_eq!(d.items[old_anchor].page,d.pages.index);
+        assert_eq!(order::visible(&d.items),before);
+        d.items[1].leaving=true;
+        d.fit_icons();
+        draw(&mut d,(-10.,-10.));
+        assert_eq!(order::visible(&d.items),before.iter().copied().filter(|&id|id!=order::id("run:app1")).collect::<Vec<_>>());
+        assert_eq!(d.cfg.dock_order,before);
+        assert!(!d.config_dirty);
+        unsafe{DestroyWindow(other).unwrap();}
+    });
+}
+
+#[test]
+#[ignore="verify original unpin behavior on an isolated desktop"]
+fn overflow_legacy_drag_out_without_guard() {
+    with_dock_window(|hwnd| {
+        let mut d=crowded(hwnd,"bottom",1.,48.,1.);
+        d.cfg.guard_pins=false;
+        let first=tile_center(&d,0);
+        d.on_down(first);
+        assert!(d.on_up((first.0,-200.),false).is_none());
+        assert!(d.undo.is_none() && d.guard_hint.is_none());
+        assert!(!d.cfg.pinned.iter().any(|s|s=="App0"));
+        assert!(d.config_dirty);
+    });
+}
+
+#[test]
+#[ignore="real layered Dock, private desktop, synthetic input and capture strips only"]
+fn reveal_from_edge_begins_immediately_and_glass_tracks_the_plate() {
+    fn count_wakes(h: HWND) -> usize {
+        let mut msg=MSG::default();
+        let mut count=0;
+        while unsafe {PeekMessageW(&mut msg,h,WM_DOCK_EDGE,WM_DOCK_EDGE,PM_REMOVE)}.as_bool() {
+            count+=1;
+        }
+        count
+    }
+    fn step(d:&mut Dock) {
+        d.wake();
+        d.last_t=d.clock.elapsed().as_secs_f64()-1./120.;
+        d.frame();
+    }
+    fn center(d:&Dock)->u8 {
+        let p=&d.glass_layer.as_ref().unwrap().1;
+        p.data()[((p.height()/2*p.width()+p.width()/2)*4) as usize]
+    }
+    with_dock_window(|hwnd| {
+        for edge in ["bottom","left","right"] {
+            let mut d=setup(hwnd,edge,1.25,36.);
+            d.display.rect=RECT{left:-720,top:-520,right:0,bottom:0};
+            (d.screen_w,d.screen_h,d.dpi)=d.display.dimensions();
+            d.cfg.follow_motion=false;
+            d.cfg.reduce_motion=false;
+            d.cfg.magnify=1.;
+            d.cfg.auto_hide=true;
+            d.cfg.hide_delay_ms=0.;
+            d.cfg.hide_speed=1.;
+            d.cfg.music_controls=false;
+            d.cfg.quick_actions=false;
+            d.cfg.dock_material="glass".into();
+            d.cfg.live_glass=true;
+            d.backdrop=Some(crate::backdrop::Backdrop::test_source());
+            d.backdrop.as_mut().unwrap().test_open_color(Color::from_rgba8(12,12,12,255));
+            let mut strip=Pixmap::new(720,520).unwrap();
+            for (i,p) in strip.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let v=if edge=="bottom" {i/720}else{i%720};
+                let c=(v%160+86) as u8;
+                *p=[c,c,c,255];
+            }
+            d.glass=Some(strip);
+            for i in 0..4 {
+                d.items.push(Item::new(format!("run:{i}"),format!("Test {i}"),None,1.));
+            }
+            d.fit_icons();
+            d.fit_window();
+            d.hide=1.;
+            d.bitmap_clear=true;
+            d.last_near=Instant::now()-Duration::from_secs(3);
+            d.arm_hidden_edge();
+            let p=match edge {
+                "bottom"=>POINT{x:-10,y:-1},
+                "left"=>POINT{x:-720,y:-10},
+                _=>POINT{x:-1,y:-10},
+            };
+            let wait=match edge {
+                "bottom"=>POINT{x:p.x,y:p.y-2},
+                "left"=>POINT{x:p.x+2,y:p.y},
+                _=>POINT{x:p.x-2,y:p.y},
+            };
+            edge_motion(wait);
+            assert_eq!(count_wakes(hwnd),0);
+            for _ in 0..2000 {edge_motion(p);}
+            assert_eq!(count_wakes(hwnd),1);
+            POINTER.set(Some((p.x as f64/d.dpi-d.win_x(),p.y as f64/d.dpi-d.win_y())));
+            d.awake=false;
+            d.handle(DockEv::EdgeArrival);
+            assert!(d.awake && d.edge_pending && d.revealing());
+            d.frame();
+            let started=d.reveal_since.unwrap();
+            d.reveal_since=Some(started-Duration::from_millis(121));
+            assert!(!d.revealing());
+            d.reveal_since=Some(Instant::now());
+            d.cfg.reduce_motion=true;
+            assert!(!d.revealing());
+            d.cfg.reduce_motion=false;
+            assert!(d.hide<0.95 && d.hide>0.5,"edge={edge}, hide={}",d.hide);
+            assert!(d.surface.as_mut().unwrap().bytes().as_chunks::<4>().0.iter().any(|px|px[3]>150));
+            assert_eq!(d.stage_inset().is_some(),edge=="left");
+            if let Some((screen,inset))=d.stage_inset() {
+                assert_eq!(screen,d.display.rect);
+                assert_eq!(inset,((d.plate_h()+2.*d.bottom_gap())*d.dpi).ceil() as i32);
+            }
+            let stamp=d.glass_layer.as_ref().unwrap().0;
+            let before=center(&d);
+            let enter=d.hide;
+            for _ in 0..5 {
+                let prev=d.hide;
+                step(&mut d);
+                assert!(d.hide<prev);
+                assert_eq!(d.glass_layer.as_ref().unwrap().0,stamp,"slide regenerated the lens");
+                assert_eq!(center(&d),before);
+            }
+            // The very first visible pixel already represents the dark app.
+            // A delayed live frame of that same content must not cause a fade.
+            assert!(before<30, "{edge} wallpaper leaked through opening frame: {before}");
+            d.backdrop.as_ref().unwrap().publish_test_strip(Color::from_rgba8(12,12,12,255));
+            d.handle(DockEv::BackdropReady);
+            for _ in 0..18 {
+                step(&mut d);
+                assert_eq!(center(&d),before);
+            }
+            assert!(!d.reveal_glass.active());
+            d.backdrop.as_ref().unwrap().publish_test_strip(Color::from_rgba8(140,140,140,255));
+            d.handle(DockEv::BackdropReady);
+            for _ in 0..20 {step(&mut d);}
+            assert!(center(&d)>100,"{edge} dynamic glass stopped updating");
+            println!("{edge}: 2000 samples, 1 wake, first step={:.2}%, initial channel {before}, stable across 18 frames, live {}",(1.-enter)*100.,center(&d));
+            d.cfg.reduce_motion=true;
+            draw(&mut d,(-200.,-200.));
+            assert!(d.bitmap_clear && d.hide==1. && d.surface.is_none() && d.behind.is_none());
+            assert!(!d.backdrop.as_ref().unwrap().has_pixels());
+            d.fullscreen=true;
+            d.arm_hidden_edge();
+            edge_motion(p);
+            assert_eq!(count_wakes(hwnd),0);
+            d.handle(DockEv::EdgeArrival);
+            assert!(!d.edge_pending && !d.revealing());
+        }
+    });
+}
+
+// The top of an editor's light status bar sits directly in the path of a
+// dark, translucent Dock. Compare the pixels a compositor emits, not just
+// the centre of the internal glass texture (which never saw this boundary).
+fn status_row(y: i32) -> u8 {
+    if y >= 1418 { 250 } else { 10 }
+}
+
+fn opening_dock(hwnd: HWND, scale: f64) -> Dock {
+    let mut d = setup(hwnd, "bottom", scale, 38.);
+    d.display.rect = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+    (d.screen_w, d.screen_h, d.dpi) = d.display.dimensions();
+    d.cfg.dock_gap = 5.;
+    d.cfg.magnify = 1.55;
+    d.cfg.magnify_speed = 1.;
+    d.cfg.reduce_motion = false;
+    d.cfg.follow_motion = false;
+    d.cfg.auto_hide = true;
+    d.cfg.hide_delay_ms = 0.;
+    d.cfg.hide_speed = 1.;
+    d.cfg.dock_material = "glass".into();
+    d.cfg.dock_opacity = 1.;
+    d.cfg.dock_tint = "none".into();
+    d.cfg.reflections = false;
+    d.cfg.quick_actions = true;
+    d.cfg.music_controls = true;
+    d.cfg.window_fan = true;
+    d.cfg.snow = true;
+    d.cfg.seasonal = "auto".into();
+    d.cfg.live_glass = true;
+    d.backdrop = Some(crate::backdrop::Backdrop::test_source());
+    d.backdrop.as_mut().unwrap().test_open_rows(status_row);
+    d.glass = Some(wallpaper());
+    d.glass_map = (10., 10., 0., 0.);
+    for i in 0..15 {
+        let label = format!("App {i}");
+        let mut icon = Pixmap::new(64, 64).unwrap();
+        icon.fill(Color::from_rgba8(15 + i * 11, 45, 173, 255));
+        let mut it = Item::new(format!("run:{i}"), label, Some(Rc::new(icon)), 1.);
+        it.dot = 1.;
+        it.wins.push(marker_window(hwnd));
+        d.items.push(it);
+    }
+    d.fit_icons();
+    d.fit_window();
+    d.hide = 1.;
+    d.bitmap_clear = true;
+    d.last_near = Instant::now() - Duration::from_secs(2);
+    d
+}
+
+fn opening_step(d: &mut Dock, at: (f64, f64)) {
+    POINTER.set(Some(at));
+    d.wake();
+    d.last_t = d.clock.elapsed().as_secs_f64() - 1. / 120.;
+    d.frame();
+}
+
+#[path = "dock/pacing.rs"] mod pacing;
+
+#[test]
+#[ignore="synthetic WGC input and private desktop"]
+fn opening_keeps_scene_while_idle_and_honours_only_the_requested_opacity() {
+    with_dock_window(|hwnd| {
+        let mut d = opening_dock(hwnd, 1.25);
+        let at = (d.win_w * 0.5, d.win_h - 1. / d.dpi);
+        d.handle(DockEv::EdgeArrival);
+        opening_step(&mut d, at);
+        assert!(d.reveal_glass.needs_scene());
+        let reference = d.behind.as_ref().unwrap().3.clone();
+        d.release_idle_surfaces();
+        assert!(d.surface.is_none() && d.over.is_none());
+        assert_eq!(d.behind.as_ref().unwrap().3.data(), reference.data());
+        // The delayed window has different colour conversion from the
+        // desktop. Idle eviction cannot make the Dock forget its real image.
+        d.backdrop.as_ref().unwrap().publish_test_rows(|y| {
+            if y >= 1418 { 224 } else { 108 }
+        });
+        d.handle(DockEv::BackdropReady);
+        opening_step(&mut d, at);
+        assert_eq!(d.behind.as_ref().unwrap().3.data(), reference.data());
+        assert!(d.reveal_glass.needs_scene() && !d.reveal_glass.active());
+        for _ in 0..8 { opening_step(&mut d, at); }
+        for (opacity, alpha) in [(1., 255_u8), (0.55, 140), (0.25, 64)] {
+            d.cfg.dock_opacity = opacity;
+            d.drawn.clear();
+            opening_step(&mut d, at);
+            let (left, top, width, height) = d.plate_box();
+            let y = ((top + d.slide_offset().1 + height * 0.46) * d.dpi).round() as usize;
+            let icons = d.over.as_ref().unwrap().data();
+            let surface = d.surface.as_mut().unwrap();
+            let row = y * surface.w as usize;
+            let pixels = surface.bytes();
+            let mut checked = 0;
+            for x in ((left + height) * d.dpi) as usize..((left + width - height) * d.dpi) as usize {
+                let offset = (row + x) * 4;
+                if icons[offset + 3] != 0 { continue; }
+                assert!(pixels[offset + 3].abs_diff(alpha) <= 1);
+                checked += 1;
+            }
+            assert!(checked > 20);
+        }
+        d.cfg.dock_opacity = 1.;
+        d.backdrop.as_ref().unwrap().publish_test_rows(|_| 180);
+        d.handle(DockEv::BackdropReady);
+        opening_step(&mut d, at);
+        let live = &d.behind.as_ref().unwrap().3;
+        assert_eq!(live.data()[0], 180, "a real app change must still update");
+        d.cfg.reduce_motion = true;
+        opening_step(&mut d, (-100., -100.));
+        assert!(d.bitmap_clear && d.behind.is_none() && !d.reveal_glass.needs_scene());
+    });
+}
+
+#[test]
+#[ignore="real Dock, synthetic desktop compositor and pointer on a private desktop"]
+fn opening_composite_is_stable_across_a_bright_status_bar_and_real_hover() {
+    with_dock_window(|hwnd| {
+        for dpi in [1.25, 1.1, 1.5] {
+            let mut d = opening_dock(hwnd, dpi);
+            // A restarted Explorer can temporarily have no wallpaper image.
+            if dpi == 1.1 { d.glass = None; }
+            let pointer = (d.win_w / 2., d.win_h - 1. / dpi);
+            d.handle(DockEv::EdgeArrival);
+            let mut extrema = [(255_u8, 0_u8, 0_usize); 2];
+            let mut max_scale = 1_f64;
+            let mut changed_width = false;
+            let mut initial_width = 0.;
+            for i in 0..38 {
+                if i == 5 {
+                    d.backdrop.as_ref().unwrap().publish_test_rows(status_row);
+                    d.handle(DockEv::BackdropReady);
+                }
+                let at = if i < 14 { pointer } else {
+                    (pointer.0, d.win_h - d.bottom_gap() - 18.)
+                };
+                opening_step(&mut d, at);
+                let (left, top, width, height) = d.plate_box();
+                if i == 0 { initial_width = width; }
+                changed_width |= width > initial_width + 12.;
+                max_scale = d.items.iter().map(|it| it.scale).fold(max_scale, f64::max);
+                let sy = (d.win_y() * dpi).round() as i32;
+                let dy = (d.slide_offset().1 * dpi).round() as i32;
+                assert!(d.surface.is_some(), "frame {i} hidden={} awake={}", d.hide, d.awake);
+                let surface = d.surface.as_mut().unwrap();
+                let stride = surface.w as usize * 4;
+                let pixels = surface.bytes();
+                let icons = d.over.as_ref().unwrap().data();
+                for level in [0.35, 0.50, 0.61] {
+                    let y = ((top + height * level) * dpi).round() as i32 + dy;
+                    if !(0..1440).contains(&(sy + y)) { continue; }
+                    let under = status_row(sy + y);
+                    let slot = &mut extrema[usize::from(under == 250)];
+                    let start = ((left + height) * dpi).ceil() as usize;
+                    let end = ((left + width - height) * dpi).floor() as usize;
+                    for x in start..end {
+                        if (x as f64 / dpi - pointer.0).abs() < 123. { continue; }
+                        let j = y as usize * stride + x * 4;
+                        if icons[j + 3] != 0 { continue; }
+                        let a = pixels[j + 3];
+                        let visible = pixels[j].saturating_add(
+                            ((u16::from(255 - a) * u16::from(under) + 127) / 255) as u8
+                        );
+                        slot.0 = slot.0.min(visible);
+                        slot.1 = slot.1.max(visible);
+                        slot.2 += 1;
+                    }
+                }
+            }
+            assert!(d.hovered.is_some() && max_scale > 1.35 && changed_width);
+            assert!(d.controls().is_some());
+            assert!(d.wall_strip.is_none(), "the desktop would be completely overwritten");
+            println!("scale {dpi}, hover {max_scale:.3}, visible dark/light {extrema:?}");
+            assert!(extrema.iter().all(|e| e.2 > 40));
+            assert!(extrema[0].1.abs_diff(extrema[1].1) <= 2, "visible flash at {dpi}: {extrema:?}");
+        }
+    });
+}
+
+#[test]
+#[ignore="spacing, paging and drag anchors on a private desktop"]
+fn overflow_spacing_preserves_click_targets_and_pins() {
+    with_dock_window(|hwnd| {
+        for edge in ["bottom","left","right"] {
+            for dpi in [1.,1.5,3.] {
+                let mut d = crowded(hwnd,edge,dpi,48.,1.7);
+                let order = d.cfg.dock_order.clone();
+                let mut cap = usize::MAX;
+                let mut gap = 0.;
+                let inset = d.bottom_gap();
+                for spacing in [50.,100.,150.,200.] {
+                    d.cfg.icon_spacing=spacing;
+                    d.fit_icons();
+                    d.fit_window();
+                    draw(&mut d,(-10.,-10.));
+                    assert!(d.pages.active() && d.pages.cap <= cap && d.gap() >= gap);
+                    cap = d.pages.cap;
+                    gap = d.gap();
+                    assert_eq!(d.bottom_gap(),inset);
+                    assert_eq!(d.cfg.dock_order,order);
+                    for (n,it) in d.items.iter().enumerate().filter(|(_,it)| it.page==d.pages.index) {
+                        let (x,y)=tile_center(&d,n);
+                        assert_eq!(d.item_at(d.along(x,y)),Some(n));
+                        assert!(it.size >= 31.99);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn dock_cycles_use_exact_window_and_preserve_parked_group_ownership() {
+    let h=|i:usize| HWND(i as *mut _);
+    let choose=|wins:Vec<HWND>,current:HWND,cycle,active_window:HWND| {
+        let Some(Act::DockClick{front,wins,active})=dock_selection(
+            wins, &[1,9,2,3], current,cycle,|w|w!=active_window,|w|w==h(2)
+        ) else {panic!("missing selection")};
+        (front,wins,active)
+    };
+    let all=||vec![h(1),h(2),h(3)];
+    assert_eq!(choose(all(),h(1),true,h(1)), (h(2),vec![h(2)],false));
+    assert_eq!(choose(all(),h(1),false,h(1)), (h(1),all(),true));
+    assert_eq!(choose(all(),h(8),true,h(3)), (h(3),all(),false));
+    assert_eq!(choose(all(),h(8),true,h(0)), (h(2),all(),false));
+    assert_eq!(choose(vec![h(1)],h(1),true,h(0)), (h(1),vec![h(1)],false));
+    assert!(dock_selection(vec![],&[],h(0),true,|_|false,|_|false).is_none());
 }

@@ -192,15 +192,25 @@ pub enum MenuResult {
     Dismissed,
 }
 
+mod file_drag;
+
+pub(crate) fn file_popup(owner:HWND,entries:&[Entry],at:Anchor,dpi:f64,range:std::ops::Range<usize>)->Option<(usize,bool)>{
+    let mut gesture=file_drag::Gesture::new(range);
+    match track(owner,entries,at,dpi,None,false,Some(&mut gesture)){
+        MenuResult::Chosen(i)=>Some((i,false)),
+        _=>gesture.drag.map(|i|(i,true)),
+    }
+}
+
 pub fn popup(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64) -> Option<usize> {
-    match track(owner, entries, at, dpi, None, false) {
+    match track(owner, entries, at, dpi, None, false, None) {
         MenuResult::Chosen(i) => Some(i),
         _ => None,
     }
 }
 
 pub fn bar_popup(owner: HWND, entries: &[Entry], left: i32, top: i32, dpi: f64, neighbour: &dyn Fn(i32)->bool) -> MenuResult {
-    track(owner, entries, Anchor::Below(left, top), dpi, Some(neighbour), false)
+    track(owner, entries, Anchor::Below(left, top), dpi, Some(neighbour), false, None)
 }
 
 #[cfg(test)]
@@ -211,13 +221,13 @@ thread_local! {
 // Adapted from Yuniuy/MacDock v49.8. Here Esc returns to the current
 // search/category and the next Esc follows the existing navigation stack.
 pub fn apps_popup(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64) -> Option<usize> {
-    match track(owner,entries,at,dpi,None,true){
+    match track(owner,entries,at,dpi,None,true,None){
         MenuResult::Chosen(i)=>Some(i),
         _=>None
     }
 }
 
-fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option<&dyn Fn(i32)->bool>,apps:bool) -> MenuResult {
+fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option<&dyn Fn(i32)->bool>,apps:bool, mut files:Option<&mut file_drag::Gesture>) -> MenuResult {
     crate::flyout::finish_exit(None);
     let from_bar=neighbour.is_some();
     if entries.is_empty() {
@@ -358,6 +368,11 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
             if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                 PostQuitMessage(msg.wParam.0 as i32);
                 break;
+            }
+            if let Some(files)=files.as_mut().filter(|_|msg.hwnd==hwnd || msg.message==WM_KEYDOWN){
+                let pt=POINT{x:msg.lParam.0 as i16 as i32,y:(msg.lParam.0>>16) as i16 as i32};
+                let row=with(|st|row_at(st,pt.x,pt.y,content_w)).flatten();
+                if files.end_menu(msg.message,msg.wParam.0,pt,row,dpi){break;}
             }
             if apps && msg.hwnd==hwnd && matches!(msg.message,WM_LBUTTONDOWN|WM_RBUTTONDOWN){
                 let mut panel=windows::Win32::Foundation::RECT::default();

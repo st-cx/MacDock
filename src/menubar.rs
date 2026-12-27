@@ -55,6 +55,7 @@ pub enum BarEv {
     Down(i32),
     Leave,
     Up(i32),
+    RightDown(i32),
     RightUp(i32),
     Wheel(i32, i16),
     Timer(usize),
@@ -489,7 +490,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_LBUTTONDOWN => push(Ev::Bar(BarEv::Down(x))),
         WM_MOUSELEAVE => push(Ev::Bar(BarEv::Leave)),
         WM_LBUTTONUP => push(Ev::Bar(BarEv::Up(x))),
+        WM_RBUTTONDOWN => push(Ev::Bar(BarEv::RightDown(x))),
         WM_RBUTTONUP => push(Ev::Bar(BarEv::RightUp(x))),
+        WM_CANCELMODE | WM_CAPTURECHANGED => push(Ev::Bar(BarEv::Leave)),
         WM_TIMER => push(Ev::Bar(BarEv::Timer(w.0))),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_DISPLAYCHANGE => push(Ev::Bar(BarEv::Display)),
@@ -631,6 +634,37 @@ fn contextual_menus_follow_executable() {
     assert!(AppMenu::Generic.commands("Tabs").is_none());
 }
 
+// Wall-clock ticks and fresh notifications may change the bar layout
+// between press and release. A placeholder must stay a placeholder.
+struct MiniPress {
+    right: bool,
+    slot: usize,
+    owner: Option<crate::tray::Shortcut>,
+}
+
+impl MiniPress {
+    fn at(item: Option<Item>, apps: &[Option<crate::tray::Shortcut>], right: bool) -> Option<Self> {
+        let Item::Mini(slot) = item? else {
+            return None;
+        };
+        Some(Self { right, slot, owner: apps.get(slot)?.clone() })
+    }
+
+    fn released(press: Option<Self>, item: Option<Item>, apps: &[Option<crate::tray::Shortcut>], right: bool) -> bool {
+        let Some(press) = press else {
+            return !matches!(item, Some(Item::Mini(_)));
+        };
+        if right != press.right || item != Some(Item::Mini(press.slot)) {
+            return false;
+        }
+        match (press.owner, apps.get(press.slot)) {
+            (None, Some(None)) => true,
+            (Some(old), Some(Some(now))) => old.same_target(now),
+            _ => false,
+        }
+    }
+}
+
 pub struct MenuBar {
     pub hwnd: HWND,
     shell: Shell,
@@ -679,7 +713,8 @@ pub struct MenuBar {
     net_speed: bool,
     inline_tray: bool,
     rates: [String; 2],
-    apps: Vec<crate::tray::Shortcut>,
+    apps: Vec<Option<crate::tray::Shortcut>>,
+    mini_press: Option<MiniPress>,
     peripheral: bool,
     tracking: bool,
     dirty: bool,
@@ -707,7 +742,7 @@ impl MenuBar {
             clock_format:"auto".into(),clock_pattern:String::new(),show_input:false,input:None,input_text:String::new(), battery: b, net: n,
             logo: "windows".into(), custom_logo: None,
             show_volume: false, net_speed: false, inline_tray: false,
-            rates: Default::default(), apps: Vec::new(), peripheral: false,
+            rates: Default::default(), apps: Vec::new(), mini_press: None, peripheral: false,
             tracking: false, dirty: true, auto_hide_dock: false, effect: 0,
             solid_opt: false, covered: false, solid_mix: 0.0, solid_dark: false, reduce_motion: false,
         }
@@ -729,18 +764,28 @@ impl MenuBar {
         self.show_volume = cfg.show_volume;
         self.net_speed = cfg.net_speed;
         if self.net_speed { self.rates = crate::net_stats::rates(crate::net_stats::sample(true)); }
-        self.inline_tray = cfg.inline_tray;
-        crate::tray::inline(cfg.inline_tray);
-        if !cfg.inline_tray { self.apps.clear(); }
+        self.inline_tray = cfg.show_inline_tray();
+        crate::tray::inline(self.inline_tray);
+        if crate::tray::pins::configure(cfg) || !self.inline_tray {
+            self.apps=crate::tray::pins::slots(&crate::tray::shortcuts()).unwrap_or_default();
+            self.mini_press=None;
+        }
         self.dirty = true;
         self.end_light();
     }
 
-    fn sync_apps(&mut self, dock:&crate::dock::Dock) {
-        if !self.inline_tray { return; }
+    fn sync_apps(&mut self, dock: &crate::dock::Dock) {
+        if !self.inline_tray {
+            return;
+        }
         let apps = dock.menu_apps();
-        if self.apps.len() != apps.len() || self.apps.iter().zip(&apps).any(|(a,b)|
-            a.pid != b.pid || a.window != b.window || !std::rc::Rc::ptr_eq(&a.image,&b.image)) {
+        if self.apps.len() != apps.len()
+            || self.apps.iter().zip(&apps).any(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => !a.same_target(b) || !std::rc::Rc::ptr_eq(&a.image, &b.image),
+                (None, None) => false,
+                _ => true,
+            })
+        {
             self.apps = apps;
             self.dirty = true;
         }
@@ -931,6 +976,7 @@ impl MenuBar {
             return;
         }
         self.hidden = on;
+        self.mini_press=None;
         self.slide=slide::Slide::new(self.slide.enabled);
         self.sync_visibility();
     }
@@ -1045,7 +1091,11 @@ impl MenuBar {
 
     pub fn handle(&mut self, e: BarEv, dock: &crate::dock::Dock) -> Option<BarAct> {
         match e {
+            BarEv::RightDown(x) => {
+                self.mini_press=MiniPress::at(self.slot_at(x).map(|i|self.slots[i].item),&self.apps,true);
+            }
             BarEv::Down(x) => {
+                self.mini_press=MiniPress::at(self.slot_at(x).map(|i|self.slots[i].item),&self.apps,false);
                 if self.light_slot(self.slot_at(x)).is_some(){
                     self.light.down=true;
                     self.hover=self.slot_at(x);
@@ -1075,6 +1125,7 @@ impl MenuBar {
             }
             BarEv::Timer(TIMER_LIGHT) => self.paint_light(),
             BarEv::Leave => {
+                self.mini_press=None;
                 self.end_light();
                 self.tracking = false;
                 if self.hover.is_some() {
@@ -1084,7 +1135,9 @@ impl MenuBar {
             }
             BarEv::Up(x) => {
                 self.light.down=false;
+                let press=self.mini_press.take();
                 let i = self.slot_at(x)?;
+                if !MiniPress::released(press,Some(self.slots[i].item),&self.apps,false){return None;}
                 return self.click(i);
             }
             BarEv::Wheel(x, delta) => {
@@ -1093,10 +1146,12 @@ impl MenuBar {
                 }
             }
             BarEv::RightUp(x) => {
+                let press=self.mini_press.take();
                 let i = self.slot_at(x)?;
+                if !MiniPress::released(press,Some(self.slots[i].item),&self.apps,true){return None;}
                 match self.slots[i].item {
                     Item::Battery => shell::launch("ms-settings:batterysaver"),
-                    Item::Mini(k) => if let Some(app)=self.apps.get(k) { app.invoke(true); },
+                    Item::Mini(k) => if let Some(Some(app))=self.apps.get(k) { app.invoke(true); },
                     Item::Volume => shell::launch("ms-settings:sound"),
                     Item::Net | Item::Speed => shell::launch("ms-settings:network-wifi"),
                     _ => {}
@@ -1284,7 +1339,16 @@ impl MenuBar {
             Item::Battery => return Some(BarAct::Flyout(Extra::Battery, r)),
             Item::Net | Item::Speed => return Some(BarAct::Flyout(Extra::Wifi, r)),
             Item::Volume => return Some(BarAct::Flyout(Extra::Sound, r)),
-            Item::Mini(k) => {self.apps.get(k)?.invoke(false); None}
+            Item::Mini(k) => {
+                if let Some(app)=self.apps.get(k)?.as_ref().filter(|a|a.valid()){
+                    app.invoke(false);
+                    None
+                }else{
+                    // A user-initiated refresh only. Never substitute another app
+                    // or periodically announce that Explorer has restarted.
+                    Some(BarAct::Flyout(Extra::Tray,r))
+                }
+            }
             Item::Cc => return Some(BarAct::Flyout(Extra::ControlCenter, r)),
             Item::Search => return Some(BarAct::Flyout(Extra::Spotlight, r)),
             Item::Apps => return Some(BarAct::Flyout(Extra::Launchpad, r)),
@@ -1880,8 +1944,17 @@ impl MenuBar {
         // Keep the original image colours, including whites, even when text is automatically inverted.
         for slot in &self.slots {
             if let Item::Mini(k) = slot.item {
-                if let Some(app)=self.apps.get(k) {
+                if let Some(Some(app))=self.apps.get(k) {
                     draw_image(&mut content,&app.image,(slot.x+PAD_X) as f32*dpi,h as f32/2.,17.*dpi);
+                } else {
+                    let x=(slot.x+slot.w*0.5) as f32*dpi;
+                    let y=h as f32/2.;
+                    if let Some(path)=gfx::rrect(x-3.*dpi,y-dpi,6.*dpi,2.*dpi,dpi){
+                        let mut brush=tiny_skia::Paint::default();
+                        let c=if self.dark_text{0}else{255};
+                        brush.set_color_rgba8(c,c,c,100);
+                        content.fill_path(&path,&brush,tiny_skia::FillRule::Winding,tiny_skia::Transform::identity(),None);
+                    }
                 }
             }
         }
@@ -2474,4 +2547,27 @@ fn windows_glyph_is_centered_in_the_highlight_slot() {
     }
     println!("24 logo placements, worst center error {worst:.3} px");
     assert!(worst <= 0.501);
+}
+
+#[test]
+fn inline_release_never_follows_a_new_receiver_or_a_moving_slot() {
+    use crate::tray::Shortcut;
+    let app = Shortcut {
+        pid: 123,
+        window: HWND(55usize as *mut _),
+        image: std::rc::Rc::new(Pixmap::new(2, 2).unwrap()),
+        icon: None,
+    };
+    let old = [Some(app.clone()), None];
+    let item = |n| Some(Item::Mini(n));
+    let down = |n| MiniPress::at(item(n), &old, false);
+    assert!(MiniPress::released(down(0), item(0), &old, false));
+    assert!(MiniPress::released(down(1), item(1), &old, false));
+    assert!(!MiniPress::released(down(0), item(1), &old, false));
+    assert!(!MiniPress::released(down(0), Some(Item::Battery), &old, false));
+    assert!(!MiniPress::released(None, item(0), &old, false));
+    assert!(!MiniPress::released(down(0), item(0), &old, true));
+    let new = [Some(Shortcut { pid: 456, ..app.clone() }), Some(app)];
+    assert!(!MiniPress::released(down(0), item(0), &new, false));
+    assert!(!MiniPress::released(down(1), item(1), &new, false));
 }

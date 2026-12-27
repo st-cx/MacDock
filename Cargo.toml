@@ -1,7 +1,7 @@
 [package]
 name = "macdock"
 default-run = "macdock"
-version = "50.3.0"
+version = "50.4.1"
 edition = "2021"
 description = "A macOS-style dock and menu bar for Windows 10 and 11"
 license = "MIT"
@@ -10,6 +10,7 @@ repository = "https://github.com/st-cx/MacDock"
 [dependencies]
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 serde_json = "1"
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 rayon = "1.10"

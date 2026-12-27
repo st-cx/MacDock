@@ -19,6 +19,9 @@ mod fan;
 mod ai_usage;
 mod apps;
 mod spotlight;
+mod window_search;
+mod game;
+mod frame_clock;
 mod claude_oauth;
 mod fly_ai;
 mod fly_battery;
@@ -45,9 +48,11 @@ mod platform;
 mod desktop_tests;
 mod power;
 mod shell;
+mod shelf;
 mod snow;
 mod switcher;
 mod overview;
+mod overlay;
 mod desktop_slide;
 mod stage;
 mod spaces;
@@ -71,7 +76,6 @@ use std::cell::RefCell;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -87,15 +91,18 @@ pub enum Ev {
     Bar(menubar::BarEv),
     /// the flyout window it came from (a closing one still sends a deactivate)
     Fly(isize, flyout::FlyEv),
-    Stage(HWND,u32,usize),
+    Stage(HWND,u32,usize,Option<windows::Win32::Foundation::POINT>),
     Foreground(isize),
     MoveSizeEnd(isize),
     Settings(fly_settings::Change),
     OverviewPick(HWND,u32),
     StageTap(i32,i32,bool),
+    StageSwitch(isize,u32),
     DesktopMenu(i32,i32),
     /// Alt+Space
     Spotlight,
+    WindowSearch,
+    MotionChanged,
     Notices,
 }
 
@@ -110,11 +117,11 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::Genie(_) => 2,
         Ev::Bar(_) => 3,
         Ev::Fly(..) => 4,
-        Ev::StageTap(..)|Ev::Stage(..)=>13,
+        Ev::StageTap(..)|Ev::Stage(..)|Ev::StageSwitch(..)=>13,
         Ev::Foreground(_) => 5,
         Ev::MoveSizeEnd(_) => 7,
         Ev::Settings(_) => 8,
-        Ev::Spotlight => 9,
+        Ev::Spotlight | Ev::WindowSearch | Ev::MotionChanged => 9,
         Ev::Notices=>11,
         Ev::DesktopMenu(..)=>12,
         Ev::OverviewPick(..) => 10,
@@ -205,6 +212,7 @@ struct App {
     fs_window: Option<isize>,
     /// The menu bar and widgets live on the primary screen even for a side Dock.
     primary_owner: Option<HWND>,
+    screens: game::Screens,
     /// the menu bar is out of the way for a full-screen app (it stays up over one with MenuBarFullscreen)
     bar_away: bool,
     explorer_pid: Option<u32>,
@@ -214,6 +222,11 @@ struct App {
 }
 
 impl App {
+    fn defer_scans(&self)->bool{
+        desktop_slide::active() || stage::animating() || stage::switching() || self.genie.as_ref().is_some_and(|g|g.busy())
+            || self.dock.revealing() || self.secondary.iter().any(Dock::revealing)
+    }
+
     fn awake(&self) -> bool {
         self.dock.awake || desktop_slide::active() || overview::awake() || overview::opening()
             || stage::animating() || flyout::fading()
@@ -258,34 +271,52 @@ impl App {
         widgets::set_raised(up);
     }
 
+    fn switch_to(&mut self, target: HWND) {
+        if let Some(g) = self.genie.as_mut() { g.yield_to_switch(target); }
+        else { genie::supersede_restore(); }
+    }
+
     /// Returns false to quit.
     fn act(&mut self, a: Act, source: HWND) -> bool {
         match a {
             Act::DockClick { front, wins, active } => {
-                if !active && stage::activate_parked(front){return true;}
-                if self.genie.as_mut().is_some_and(|g| g.reverse_click(&wins)) {
+                // Respect a reversal before selection. Do not reverse a
+                // different window just because it belongs to the same app.
+                if self.genie.as_mut().is_some_and(|g| g.reverse_click(&[front])) {
                     return true;
                 }
-                let action = if active {
-                    // Keep click-to-toggle for the foreground window only.
-                    Act::Minimize { fg: front, wins: vec![front] }
-                } else {
-                    let hidden = genie::take_hidden(&wins);
-                    if let Some(&first) = hidden.first() {
-                        return self.act(Act::Restore { front: first, minimized: hidden }, source);
-                    }
-                    if let Some(&visible) = wins.iter().find(|&&h| !unsafe { IsIconic(h) }.as_bool()) {
-                        shell::activate(visible);
+                if active {
+                    stage::cancel_switch_for(front);
+                    return self.act(Act::Minimize {fg:front, wins:vec![front]},source);
+                }
+                // Explicit Hide restores only the windows it hid. Stage parks
+                // and manual minimizes must never be mixed into that set.
+                let hidden = genie::take_hidden(&wins);
+                if let Some(&first) = hidden.first() {
+                    // Explicit Hide only remembers non-parked windows. The
+                    // Genie owns their restore, Stage still protects the source.
+                    if stage::activate_from_dock(first) {
+                        self.switch_to(first);
                         return true;
                     }
-                    let minimized: Vec<_> = wins.into_iter().filter(|&h| unsafe { IsIconic(h).as_bool() }).collect();
-                    if minimized.is_empty() {
-                        shell::activate(front);
-                        return true;
-                    }
-                    Act::Restore { front, minimized }
-                };
-                return self.act(action, source);
+                    return self.act(Act::Restore {front:first,minimized:hidden},source);
+                }
+                if stage::activate_from_dock(front) {
+                    self.switch_to(front);
+                    return true;
+                }
+                if !unsafe { IsIconic(front) }.as_bool() {
+                    self.switch_to(front);
+                    shell::activate(front);
+                    return true;
+                }
+                let minimized = wins.into_iter().filter(|&h|
+                    unsafe { IsIconic(h) }.as_bool() && !stage::parked(h)
+                ).collect::<Vec<_>>();
+                if !minimized.is_empty() {
+                    return self.act(Act::Restore {front,minimized},source);
+                }
+                return true;
             }
             Act::Quit => return false,
             Act::Resize(value,done)=>return self.on_settings(fly_settings::Change::Set(fly_settings::Key::IconSize,value,done)),
@@ -294,12 +325,19 @@ impl App {
                     self.close_flyout();
                     let right = unsafe { GetSystemMetrics(SM_CXSCREEN) } - 10;
                     let top = self.bar.as_ref().map_or(8, |b| b.bottom_px());
-                    let content = Box::new(fly_tray::TrayFly::for_wechat(session, &self.dock.cfg.tray_order));
+                    let content = Box::new(fly_tray::TrayFly::for_wechat(session, &self.dock.cfg.tray_order).pin_controls(&self.dock.cfg));
                     self.fly = Some(flyout::Flyout::open(menubar::Extra::Tray, content, right, top, self.dock.dpi));
                 }
             }
             Act::OpenSettings => self.open_settings(),
             Act::OpenLaunchpad => self.open_launchpad(),
+            Act::OpenAppFolder(name) => {
+                self.close_flyout();
+                let cfg=self.dock.config();
+                let content=apps::Apps::new(!cfg.motion_reduced()).dock_groups(cfg.folder_pins,Some(name));
+                let dpi=self.dock.dpi;
+                self.fly=Some(flyout::Flyout::open(menubar::Extra::Launchpad,Box::new(content),0,(80.*dpi) as i32,dpi));
+            }
             Act::Fullscreen => self.update_fullscreen(),
             Act::Minimize { fg, wins } => {
                 let (icon, pour) = self.icon_for(fg, Some(source));
@@ -323,24 +361,22 @@ impl App {
         let found = fullscreen_window(self.fs_window.map(|h| HWND(h as *mut _)));
         self.fs_window = found.map(|(h, _)| h.0 as isize);
         let full_rect = found.map(|(_, r)| r);
-        stage::fullscreen(full_rect);
-        // each dock steps aside for a full-screen app on its own screen (and can be brought up over it from
-        // that screen's bottom edge: Dock::set_fullscreen)
         let fg = unsafe { GetForegroundWindow() };
-        let monitor = window_monitor(fg);
-        let other_app=!fg.0.is_null() && shell::window_pid(fg)!=std::process::id();
-        let owner=|screen:RECT, previous:Option<HWND>| {
-            let front=found.filter(|(_,r)|*r==screen).map(|(h,_)|h);
-            screen_owner(front,previous,other_app && monitor==Some(screen),|h|fullscreen_rect(h)==Some(screen))
-        };
+        let local=if !fg.0.is_null() && shell::window_pid(fg)!=std::process::id(){window_monitor(fg)}else{None};
+        self.screens.update(found,local);
+        let per_screen=self.dock.cfg.pause_per_screen;
+        let changed=self.screens.publish(per_screen);
+        stage::fullscreen(full_rect);
+        shelf::fullscreen(self.screens.bounds());
         let mut primary=None;
         for d in std::iter::once(&mut self.dock).chain(self.secondary.iter_mut()) {
-            d.full_owner=owner(d.display.rect,d.full_owner);
+            d.full_owner=self.screens.owner(d.display.rect);
             if d.display.primary{primary=Some(d.full_owner);}
             d.set_fullscreen(d.full_owner.is_some());
+            d.check_overlap();
         }
         let previous=self.primary_owner.is_some();
-        self.primary_owner=primary.unwrap_or_else(||owner(display::Display::primary().rect,self.primary_owner));
+        self.primary_owner=primary.unwrap_or_else(||self.screens.owner(display::Display::primary().rect));
         let primary_on=self.primary_owner.is_some();
         if primary_on!=previous {
             snow::pause(primary_on);
@@ -348,11 +384,16 @@ impl App {
         }
         // A movie remaining on a second display must not disable animations on the active display.
         let on = found.is_some();
+        if let Some(g)=self.genie.as_mut(){
+            // Retain the low-input single-display path. With an unaffected
+            // monitor, reject only captures and flights crossing a busy screen.
+            let all=per_screen && self.screens.count()>0 &&
+                self.screens.count()>=unsafe{GetSystemMetrics(SM_CMONITORS)}.max(1) as usize;
+            g.pause(if per_screen {all || (on && shell::exclusive_fullscreen())}else{on});
+            if changed{g.screens_changed();}
+        }
         if on != self.fullscreen {
             self.fullscreen = on;
-            if let Some(g) = self.genie.as_mut() {
-                g.pause(on); // game mode: nothing of ours in the input path
-            }
             if !on {
                 taskbar::keep_hidden(); // Explorer re-shows it as the fullscreen app leaves
             }
@@ -403,7 +444,10 @@ impl App {
             return;
         }
         let origin=self.fly.as_ref().and_then(|f|f.active_origin());
-        if let Some(mut f)=self.fly.take() { f.close(); }
+        if let Some(mut f)=self.fly.take() {
+            if kind == menubar::Extra::Tray { f.restore_focus(); }
+            f.close();
+        }
         if kind==menubar::Extra::Settings {
             if let Some(b)=self.bar.as_mut() {b.set_open_extra(None);}
         }
@@ -412,13 +456,13 @@ impl App {
             menubar::Extra::Wifi => Box::new(fly_wifi::WifiFly::new()),
             menubar::Extra::ControlCenter => Box::new(fly_cc::ControlCenter::new()),
             menubar::Extra::Sound => Box::new(fly_cc::ControlCenter::sound()),
-            menubar::Extra::Tray => Box::new(fly_tray::TrayFly::new(&self.dock.cfg.tray_order)),
+            menubar::Extra::Tray => Box::new(fly_tray::TrayFly::new(&self.dock.cfg.tray_order).pin_controls(&self.dock.cfg)),
             menubar::Extra::Ai => Box::new(fly_ai::AiFly::new()),
             menubar::Extra::Notifications =>Box::new(badges::Center::new()),
             menubar::Extra::Calendar => Box::new(fly_cal::CalFly::new()),
             menubar::Extra::Settings => return self.open_settings(),
             menubar::Extra::Launchpad => self.all_apps(),
-            menubar::Extra::Spotlight => Box::new(spotlight::Spotlight::new(!self.dock.config().reduce_motion)),
+            menubar::Extra::Spotlight => Box::new(spotlight::Spotlight::new(!self.dock.config().motion_reduced()).with_window_search(self.dock.cfg.window_search)),
         };
         let Some(b) = self.bar.as_mut() else { return };
         b.set_open_extra(Some(kind));
@@ -478,7 +522,7 @@ impl App {
         if open {
             return;
         }
-        let content = Box::new(spotlight::Spotlight::new(!self.dock.config().reduce_motion));
+        let content = Box::new(spotlight::Spotlight::new(!self.dock.config().motion_reduced()).with_window_search(self.dock.cfg.window_search));
         self.fly = Some(flyout::Flyout::open(menubar::Extra::Spotlight, content, 0, (80.0 * self.dock.dpi) as i32, self.dock.dpi));
     }
 
@@ -497,9 +541,9 @@ impl App {
     fn all_apps(&self) -> Box<dyn flyout::Content> {
         let c = self.dock.config();
         if c.launchpad_style == "classic" {
-            Box::new(launchpad::Launchpad::new(!c.reduce_motion))
+            Box::new(launchpad::Launchpad::new(!c.motion_reduced()))
         } else {
-            Box::new(apps::Apps::new(!c.reduce_motion))
+            Box::new(apps::Apps::new(!c.motion_reduced()).dock_groups(c.folder_pins,None))
         }
     }
 
@@ -568,6 +612,8 @@ impl App {
                 let c = self.dock.config().clone();
                 match k {
                     Key::WidgetFrost if done => widgets::set_frost(c.widget_frost),
+                    Key::DropShelf if !c.drop_shelf=>shelf::clear(),
+                    Key::StagePair => stage::set_pair(c.stage_pair),
                     Key::StageSidebar => stage::set_sidebar(c.stage_sidebar),
                     Key::StageIconsOnly => stage::set_icons_only(c.stage_icons_only),
                     Key::Stage => {
@@ -585,17 +631,10 @@ impl App {
                         }
                     }
                     Key::Switcher | Key::SwitcherElevated | Key::AltBacktick | Key::ThisScreen | Key::PerWindow => switcher::configure(&c),
-                    Key::MenuBarFullscreen => self.update_fullscreen(),
-                    Key::Genie => {
-                        if c.genie && self.genie.is_none() {
-                            let mut g = genie::Genie::new();
-                            g.start();
-                            self.genie = Some(g);
-                        } else if !c.genie {
-                            if let Some(mut g) = self.genie.take() {
-                                g.stop();
-                            }
-                        }
+                    Key::MenuBarFullscreen | Key::PausePerScreen => self.update_fullscreen(),
+                    Key::Genie | Key::FollowMotion | Key::ReduceMotion => {
+                        if k==Key::FollowMotion{config::refresh_motion();}
+                        self.sync_motion();
                     }
                     Key::InterfaceFont => {
                         gfx::set_interface_font(&c.interface_font);
@@ -611,7 +650,8 @@ impl App {
                             b.redraw();
                         }
                     }
-                    Key::HideTaskbar => {
+                    Key::HideTaskbar | Key::TaskbarGuard => {
+                        taskbar::set_guard(c.taskbar_guard && c.hide_taskbar);
                         if c.hide_taskbar {
                             taskbar::hide();
                         } else {
@@ -619,16 +659,13 @@ impl App {
                         }
                     }
                     Key::MenuLogo => if let Some(b) = self.bar.as_mut() { b.set_logo(&c.menu_logo); b.redraw(); },
-                    Key::BarAutoHide | Key::InputState | Key::ClockFormat | Key::ShowVolume | Key::NetSpeed | Key::InlineTray => {
+                    Key::BarAutoHide | Key::InputState | Key::ClockFormat | Key::ShowVolume | Key::NetSpeed | Key::InlineTray | Key::TrayFavorites => {
                         if let Some(b)=self.bar.as_mut() {b.configure_status(&c);b.redraw();}
                         if k==Key::BarAutoHide{self.update_fullscreen();}
+                        if matches!(k,Key::InlineTray|Key::TrayFavorites) && !self.fullscreen {tray::refresh_favorites();}
                     }
                     Key::MenuBarSolid => {
                         if let Some(b) = self.bar.as_mut() { b.set_solid_option(c.menu_bar_solid); }
-                    }
-                    Key::ReduceMotion => {
-                        widgets::reduce_motion(c.reduce_motion);
-                        if let Some(b) = self.bar.as_mut() { b.set_reduce_motion(c.reduce_motion); }
                     }
                     Key::BatteryPct | Key::AiUsage | Key::TrayIcons => {
                         let (o, on) = match k {
@@ -655,6 +692,7 @@ impl App {
         if old.secondary_docks != self.dock.cfg.secondary_docks || old.dock_position != self.dock.cfg.dock_position {
             self.reconcile_displays();
         }
+        stage::set_dock_inset(self.dock.stage_inset());
         self.sync_config(self.dock.hwnd, done);
         self.apply_genie_timing();
         if done { snow::sync(&self.dock.cfg); }
@@ -675,6 +713,7 @@ impl App {
         } else {
             self.dock.place_on(primary);
         }
+        stage::set_dock_inset(self.dock.stage_inset());
         let wanted = if edge.vertical() || !self.dock.cfg.secondary_docks { Vec::new() } else { display::secondary() };
         self.secondary.retain_mut(|dock| {
             if let Some(d) = wanted.iter().find(|d| d.id == dock.display.id) {
@@ -693,6 +732,7 @@ impl App {
             dock.start();
             self.secondary.push(dock);
         }
+        overlay::set_docks(std::iter::once(self.dock.hwnd).chain(self.secondary.iter().map(|d|d.hwnd)));
     }
 
     // Propagate a saved change before another screen handles input and saves its copy.
@@ -711,13 +751,32 @@ impl App {
         for d in &mut self.secondary { if d.hwnd != source { d.mirror_config(&cfg, relayout); } }
     }
 
+    fn sync_motion(&mut self){
+        let reduced=self.dock.cfg.motion_reduced();
+        widgets::reduce_motion(reduced);
+        if let Some(b)=self.bar.as_mut(){b.set_reduce_motion(reduced);}
+        if self.dock.cfg.play_transitions(){
+            if self.genie.is_none(){
+                let mut g=genie::Genie::new();
+                g.start();
+                self.genie=Some(g);
+                self.update_fullscreen();
+            }
+        }else if let Some(mut g)=self.genie.take(){g.stop();}
+        self.apply_genie_timing();
+        snow::sync(&self.dock.cfg);
+        for d in std::iter::once(&mut self.dock).chain(self.secondary.iter_mut()){d.wake();}
+    }
+
     fn apply_genie_timing(&mut self) {
         let c = self.dock.config();
-        flyout::set_motion(!c.reduce_motion);
+        switcher::search_host(self.dock.hwnd,c.window_search);
+        flyout::set_motion(!c.motion_reduced());
         crate::backdrop::PANEL_LIVE.store(c.live_glass && platform::features().live_glass, std::sync::atomic::Ordering::Relaxed);
         let secs = (c.genie_secs(false), c.genie_secs(true));
         if let Some(g) = self.genie.as_mut() {
             g.secs = secs;
+            g.simple_zoom=c.simple_zoom;
         }
     }
 
@@ -789,15 +848,33 @@ impl App {
                         for d in &mut self.secondary { d.wake(); }
                     }
                 }
+                let press=matches!(de,DockEv::Down(..));
+                let release=matches!(de,DockEv::Up(..) | DockEv::DiscardPress | DockEv::CancelPress);
+                if matches!(de,DockEv::EdgeArrival){
+                    if let Some(g)=&mut self.genie{g.warm_device();}
+                }
                 let action = if primary { self.dock.handle(de) } else {
                     let Some(d) = self.secondary.iter_mut().find(|d| d.hwnd == source) else { return true };
                     d.handle(de)
                 };
+                if press {
+                    if let Some(g)=self.genie.as_mut(){
+                        g.cancel_press();
+                        let dock=if primary{Some(&self.dock)}else{self.secondary.iter().find(|d|d.hwnd==source)};
+                        if let Some(d)=dock{
+                            if let Some(h)=d.motion_press_target(){
+                                if let Some(icon)=d.live_target(h){g.prime_press(h,icon,d.pour());}
+                            }
+                        }
+                    }
+                }
                 self.sync_config(source, true);
-                if let Some(a) = action { return self.act(a, source); }
+                let keep=action.is_none_or(|a|self.act(a,source));
+                if release{if let Some(g)=self.genie.as_mut(){g.cancel_press();}}
+                return keep;
             }
-            Ev::Stage(h,msg,wp) if stage::geometry(h,msg,wp)=>self.update_fullscreen(),
-            Ev::Stage(h,msg,wp)=>stage::event(h,msg,wp),
+            Ev::Stage(h,msg,wp,_) if stage::geometry(h,msg,wp)=>self.update_fullscreen(),
+            Ev::Stage(h,msg,wp,p)=>stage::event(h,msg,wp,p),
             Ev::Foreground(h) => {
                 shell::observe_placement(HWND(h as *mut _));
                 stage::foreground(HWND(h as *mut _));
@@ -871,10 +948,12 @@ impl App {
             }
             Ev::Fly(h, fe) => {
                 if let Some(cmd) = self.fly.as_mut().filter(|f| f.hwnd.0 as isize == h).and_then(|f| f.handle(fe)) {
-                    if !matches!(cmd, flyout::Cmd::Manage(..) | flyout::Cmd::Pin(_) | flyout::Cmd::TrayOrder(_)) {
+                    if !matches!(cmd, flyout::Cmd::Manage(..) | flyout::Cmd::Pin(_) | flyout::Cmd::RenameFolder(..)
+                        | flyout::Cmd::PreviewPin(..) | flyout::Cmd::PinAt(..) | flyout::Cmd::TrayOrder(_) | flyout::Cmd::TrayPins(_)) {
                         self.close_flyout();
                     }
                     match cmd {
+                        flyout::Cmd::ActivateWindow(h,pid) => window_search::activate(h,pid),
                         flyout::Cmd::Launch(t) => {
                             let mon=display::cursor_work_area().0;
                             let point=windows::Win32::Foundation::POINT{x:(mon.left+mon.right)/2,y:(mon.top+mon.bottom)/2};
@@ -883,6 +962,13 @@ impl App {
                             shell::launch(&t);
                         }
                         flyout::Cmd::NativeTray => taskbar::open_native_tray(),
+                        flyout::Cmd::TrayPins(pins) => {
+                            if self.dock.cfg.tray_favorites && self.dock.cfg.tray_pins!=pins{
+                                self.dock.update_config(|c| c.set_tray_pins(pins));
+                                self.sync_config(self.dock.hwnd,false);
+                                if let Some(b)=self.bar.as_mut(){b.configure_status(&self.dock.cfg);b.redraw();}
+                            }
+                        }
                         flyout::Cmd::TrayOrder(order) => {
                             if self.dock.cfg.tray_order != order {
                                 self.dock.update_config(|c| c.tray_order = order);
@@ -892,6 +978,25 @@ impl App {
                         flyout::Cmd::Overview => overview::open(),
                         flyout::Cmd::Stage => return self.on_settings(fly_settings::Change::Set(fly_settings::Key::Stage,if stage::enabled(){0.}else{1.},true)),
                         flyout::Cmd::Notices => push(Ev::Notices),
+                        flyout::Cmd::PreviewPin(x,y)=>{
+                            if let Some(d)=std::iter::once(&mut self.dock).chain(self.secondary.iter_mut()).find(|d|d.accepts_pin(x,y)){
+                                d.peek(0.9);
+                            }
+                        }
+                        flyout::Cmd::PinAt(t,x,y)=>{
+                            if std::iter::once(&self.dock).chain(self.secondary.iter()).any(|d|d.accepts_pin(x,y)){
+                                self.close_flyout();
+                                self.dock.pin(&t);
+                                self.sync_config(self.dock.hwnd,true);
+                                for d in std::iter::once(&mut self.dock).chain(self.secondary.iter_mut()){
+                                    if d.accepts_pin(x,y){d.peek(1.5);}
+                                }
+                            }
+                        }
+                        flyout::Cmd::RenameFolder(old,new)=>{
+                            self.dock.rename_app_folder(&old,&new);
+                            self.sync_config(self.dock.hwnd,true);
+                        }
                         flyout::Cmd::Pin(t) => {
                             self.dock.pin(&t);
                             self.sync_config(self.dock.hwnd, true);
@@ -902,6 +1007,9 @@ impl App {
                                 apps::MenuChange::TogglePin => {
                                     if pinned { self.dock.unpin_spec(&t); } else { self.dock.pin(&t); }
                                     self.sync_config(self.dock.hwnd, true);
+                                }
+                                apps::MenuChange::RenameFolder => {
+                                    if let Some(f)=self.fly.as_mut(){f.rename_folder(&t);}
                                 }
                                 apps::MenuChange::Metadata => {
                                     if let Some(f) = self.fly.as_mut() { f.apps_changed(); }
@@ -923,8 +1031,17 @@ impl App {
                 }
             }
             Ev::Settings(ch) => return self.on_settings(ch),
+            Ev::StageSwitch(key,pid) => {
+                let h=HWND(key as *mut _);
+                if switcher::take_stage(key,pid) && pid!=0 && shell::window_pid(h)==pid {
+                    self.switch_to(h);
+                    if !stage::activate_parked(h) { shell::activate(h); }
+                }
+            }
             Ev::OverviewPick(h,pid) => {
-                if shell::window_pid(h)==pid {
+                if pid!=0 && shell::window_pid(h)==pid {
+                    self.switch_to(h);
+                    if stage::activate_parked(h) { return true; }
                     if unsafe { IsIconic(h) }.as_bool() {
                         let (icon,pour)=self.icon_for(h,None);
                         if let Some(g)=self.genie.as_mut() { g.restore(h,vec![h],icon,pour); }
@@ -950,6 +1067,15 @@ impl App {
                 }
             }
             Ev::Spotlight => self.open_spotlight(),
+            Ev::MotionChanged=>{if self.dock.cfg.follow_motion && config::refresh_motion(){self.sync_motion();}}
+            Ev::WindowSearch => {
+                if self.dock.cfg.window_search{
+                    self.close_flyout();
+                    let content=Box::new(spotlight::Spotlight::windows(!self.dock.cfg.motion_reduced()));
+                    let dpi=self.dock.dpi;
+                    self.fly=Some(flyout::Flyout::open(menubar::Extra::Spotlight,content,0,(80.*dpi) as i32,dpi));
+                }
+            }
             Ev::Notices=>{
                 let right=unsafe{GetSystemMetrics(SM_CXSCREEN)}-10;
                 if self.bar.is_some(){self.toggle_flyout(menubar::Extra::Notifications,right);}
@@ -993,7 +1119,7 @@ mod monitor_tests {
         cfg.hide_taskbar = false;
         cfg.badges = false;
         let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(),
-            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, primary_owner:None, bar_away: false, explorer_pid: None, desktop_pending:false, started: [false; 3] };
+            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, primary_owner:None, screens:game::Screens::default(), bar_away: false, explorer_pid: None, desktop_pending:false, started: [false; 3] };
         app.reconcile_displays();
         assert_eq!(app.secondary.len(), displays.len());
         let first = app.secondary[0].hwnd;
@@ -1212,6 +1338,10 @@ fn set_spotlight_hotkey(on: bool)->bool {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|s|s=="--taskbar-guard"){
+        taskbar::guard::run();
+        return;
+    }
     if std::env::args_os().nth(1).is_some_and(|s|s=="--switcher-status") {
         std::process::exit(if switcher::status(){0}else{1});
     }
@@ -1275,6 +1405,7 @@ fn main() {
     }
     stage::recover();
     let mut cfg = Config::load();
+    config::refresh_motion();
     stage::recover_interrupted(&mut cfg);
     if std::env::args_os().any(|a|a=="--no-stage"){cfg.stage_manager=false;}
     if std::env::args_os().any(|a|a=="--stage-icons"){cfg.stage_icons_only=true;}
@@ -1301,6 +1432,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         let _ = windows::Win32::System::Ole::OleInitialize(None); // drag and drop onto the dock
     }
     switcher::configure(&cfg);
+    taskbar::set_guard(cfg.taskbar_guard && cfg.hide_taskbar);
     if cfg.hide_taskbar {
         taskbar::hide();
     }else{
@@ -1308,13 +1440,13 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     }
     let hwnd = dock::create_window();
     dropfiles::register(hwnd);
-    let genie = cfg.genie.then(genie::Genie::new);
+    let genie = cfg.play_transitions().then(genie::Genie::new);
     let bar = cfg.menu_bar.then(|| {
         let mut b = menubar::MenuBar::new(menubar::create_window(), cfg.tray_icons, cfg.ai_usage, cfg.battery_percent);
         b.set_logo(&cfg.menu_logo);
         b.configure_status(&cfg);
         b.set_solid_option(cfg.menu_bar_solid);
-        b.set_reduce_motion(cfg.reduce_motion);
+        b.set_reduce_motion(cfg.motion_reduced());
         b
     });
     if cfg.menu_bar && cfg.ai_usage {
@@ -1323,7 +1455,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     widgets::set_frost(cfg.widget_frost);
     let want_widgets = cfg.desktop_widgets;
     let started = [cfg.menu_bar, want_widgets, cfg.claude_usage_oauth];
-    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, primary_owner:None, bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
+    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, primary_owner:None, screens:game::Screens::default(), bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
     app.apply_genie_timing();
     if app.dock.config().launchpad_style == "classic" {
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)
@@ -1334,7 +1466,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     app.dock.start();
     app.reconcile_displays();
     if want_widgets {
-        widgets::reduce_motion(app.dock.cfg.reduce_motion);
+        widgets::reduce_motion(app.dock.cfg.motion_reduced());
         widgets::start(); // after the bar and dock reserved their strips, so the work area is final
     }
     // Hover previews belong to Dock, independently of Alt+Tab.
@@ -1346,6 +1478,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     hang::watch(hwnd);
     update::start(app.dock.cfg.update_check);
     stage::set_icons_only(app.dock.cfg.stage_icons_only);
+    stage::set_pair(app.dock.cfg.stage_pair);
     stage::set_sidebar(app.dock.cfg.stage_sidebar);
     if !std::env::args_os().any(|a|a=="--no-stage") && (app.dock.cfg.stage_manager || std::env::args_os().any(|a|a=="--stage" || a=="--stage-icons")) {
         stage::startup();
@@ -1358,6 +1491,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         g.start();
     }
     app.update_fullscreen();
+    if !app.fullscreen && app.bar.is_some(){tray::refresh_favorites();}
     let hooks: Vec<HWINEVENTHOOK> = OBSERVED_EVENTS
         .iter()
         .map(|&e| unsafe { SetWinEventHook(e, e, None, Some(on_win_event), 0, 0, WINEVENT_SKIPOWNPROCESS) })
@@ -1374,22 +1508,28 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         let overview_key=RegisterHotKey(HWND::default(),2,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F3.0 as u32).is_ok();
         let mut msg = MSG::default();
         let mut scans = Vec::new();
+        let mut events = Vec::new();
+        let mut clock=frame_clock::FrameClock::new();
         'run: loop {
             let animating = desktop_slide::active() || stage::animating() || app.genie.as_ref().is_some_and(|g|g.busy());
             widgets::window_motion(animating);
             // Run before blocking in GetMessage after the last animation frame.
-            if app.desktop_pending && !animating {
+            if app.desktop_pending && !animating && !stage::switching() {
                 app.desktop_pending=false;
                 app.keep_over_desktop(GetForegroundWindow());
             }
-            if !scans.is_empty() && !animating {
+            if !scans.is_empty() && !app.defer_scans() {
                 for source in scans.drain(..) {
                     if source == app.dock.hwnd || app.secondary.iter().any(|d| d.hwnd == source) {
                         push(Ev::Dock(source, DockEv::Refresh));
                     }
                 }
             }
-            if !app.awake() && EVENTS.with(|q|q.borrow().is_empty()) {
+            let empty=EVENTS.with(|q|q.borrow().is_empty());
+            if empty && app.awake() {
+                hang::mark(hang::FLUSH, 0, 0);
+                clock.ready(true);
+            } else if empty {
                 // asleep: block until something happens
                 hang::mark(hang::IDLE, 0, 0);
                 match GetMessageW(&mut msg, HWND::default(), 0, 0).0 {
@@ -1411,7 +1551,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             }
             // Do not let a flood of window messages monopolize a display frame.
             // Never drop input or timer messages: resume the pump on the next frame.
-            let pumping = animating.then(std::time::Instant::now);
+            let pumping = app.defer_scans().then(std::time::Instant::now);
             while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
                     if note_editor::allow_exit() {break 'run;}
@@ -1430,15 +1570,14 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 if pumping.is_some_and(|t|t.elapsed().as_micros() >= 1800) { break; }
             }
             loop {
-                let events: Vec<Ev> = EVENTS.with(|q| q.borrow_mut().drain(..).collect());
+                EVENTS.with(|q| std::mem::swap(&mut events, &mut *q.borrow_mut()));
                 if events.is_empty() {
                     break;
                 }
-                for e in events {
-                    let busy = desktop_slide::active() || stage::animating() || app.genie.as_ref().is_some_and(|g|g.busy());
+                for e in events.drain(..) {
                     // Defer shell enumeration until the entire animation burst ends.
                     if let Ev::Dock(source, DockEv::Refresh) = &e {
-                        if busy {
+                        if app.defer_scans() {
                             if !scans.contains(source) { scans.push(*source); }
                             continue;
                         }
@@ -1449,11 +1588,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     }
                 }
             }
-            if app.desktop_pending && !desktop_slide::active() && !app.genie.as_ref().is_some_and(|g|g.busy()) {
+            if app.desktop_pending && !desktop_slide::active() && !stage::animating() && !stage::switching() && !app.genie.as_ref().is_some_and(|g|g.busy()) {
                 app.desktop_pending=false;
                 app.keep_over_desktop(GetForegroundWindow());
             }
-            if app.awake() {
+            if app.awake() && clock.ready(false) {
                 let t0 = std::time::Instant::now();
                 hang::mark(hang::FRAME, 0, 0);
                 if app.dock.awake {
@@ -1477,16 +1616,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     g.track_icon(std::iter::once(&app.dock).chain(app.secondary.iter()));
                     g.frame();
                 }
-                let t2 = std::time::Instant::now();
-                hang::mark(hang::FLUSH, 0, 0);
-                if DwmFlush().is_err() {
-                    // Remote or disconnected desktops may have no compositing clock.
-                    std::thread::sleep(std::time::Duration::from_millis(8));
-                }
-                genie::loop_times((t1 - t0).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
+                clock.submitted((t1 - t0).as_secs_f64() * 1e3);
             }
         }
         desktop_slide::cancel();
+        tray::finish_refresh();
         stage::off();
         overview::opening_frame(true);
         overview::close();

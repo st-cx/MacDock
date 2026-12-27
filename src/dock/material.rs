@@ -130,3 +130,594 @@ mod tests {
         }
     }
 }
+
+/// Press and release change only one tile when all other frame inputs are
+/// identical. Retain one narrow strip, exchanging it with the existing DIB.
+/// Any movement, backdrop or item change invalidates this reversible pair.
+pub(super) struct PressPatch {
+    pub index: usize,
+    pub rect: windows::Win32::Foundation::RECT,
+    pixels: Vec<u8>,
+}
+
+impl PressPatch {
+    pub fn capture(
+        surface: &mut crate::gfx::Surface,
+        index: usize,
+        vertical: bool,
+        center: f64,
+        extent: f64,
+    ) -> Option<Self> {
+        use windows::Win32::Foundation::RECT;
+        let (w, h) = (surface.w as i32, surface.h as i32);
+        let limit = if vertical { h } else { w };
+        let low = ((center - extent).floor() as i32).clamp(0, limit);
+        let high = ((center + extent).ceil() as i32).clamp(0, limit);
+        if low >= high { return None; }
+        let rect = if vertical {
+            RECT { left: 0, top: low, right: w, bottom: high }
+        } else {
+            RECT { left: low, top: 0, right: high, bottom: h }
+        };
+        let span = (rect.right - rect.left) as usize * 4;
+        let len = span * (rect.bottom - rect.top) as usize;
+        if len > 1 << 20 { return None; }
+        let mut pixels = Vec::with_capacity(len);
+        let data = surface.bytes();
+        for y in rect.top..rect.bottom {
+            let start = (y as usize * w as usize + rect.left as usize) * 4;
+            pixels.extend_from_slice(&data[start..start + span]);
+        }
+        Some(Self { index, rect, pixels })
+    }
+
+    pub fn swap(&mut self, surface: &mut crate::gfx::Surface) {
+        let r = self.rect;
+        let stride = surface.w as usize * 4;
+        let span = (r.right - r.left) as usize * 4;
+        let data = surface.bytes();
+        for (y, row) in (r.top..r.bottom).zip(self.pixels.chunks_exact_mut(span)) {
+            let start = y as usize * stride + r.left as usize * 4;
+            row.swap_with_slice(&mut data[start..start + span]);
+        }
+    }
+}
+
+/// The icon plane is mostly clear. Skip entire empty blocks without changing
+/// the premultiplied blend or the rounding of any partially covered pixel.
+pub(super) fn composite(dst:&mut [u8], src:&[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let (d, tail) = dst.as_chunks_mut::<64>();
+    let (s, rest) = src.as_chunks::<64>();
+    for (d, s) in d.iter_mut().zip(s) {
+        if *s != [0;64] { crate::gfx::over_sparse(d,s); }
+    }
+    crate::gfx::over_sparse(tail,rest);
+}
+
+#[test]
+fn sparse_composite_matches_full_blend_including_partial_blocks() {
+    for w in [1,15,16,17,129,320] {
+        let mut bg = vec![87;w*4];
+        let mut actual = bg.clone();
+        let mut fg = vec![0;w*4];
+        for (i, p) in fg.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if i%49 < 9 { p.copy_from_slice(&[17,16,8,19]); }
+            if i%49 == 19 { p.copy_from_slice(&[118,16,8,255]); }
+        }
+        crate::gfx::over_sparse(&mut bg,&fg);
+        composite(&mut actual,&fg);
+        assert_eq!(actual,bg);
+    }
+}
+
+// Auto-hide tears down all WGC sessions. The first frame now uses the actual
+// desktop composite from *before* the Dock appeared, through the same blur
+// and refraction as subsequent live frames. A small blurred swatch and the
+// old transition are reserved for capture failure, never the normal path.
+use super::{Duration, Instant, RECT};
+use tiny_skia::{FilterQuality, PixmapPaint, Transform};
+
+type Scene = (RECT, u64, usize, Pixmap);
+type Owner = (isize, u32);
+const SEED_TTL: Duration = Duration::from_millis(1200);
+const FIRST_FRAME: Duration = Duration::from_millis(400);
+const FADE_SECONDS: f64 = 0.120;
+const HOLD_SECONDS: f64 = 0.070;
+const MAX_FADE_BYTES: usize = 4 * 1024 * 1024;
+
+struct Swatch {
+    owner: Owner,
+    region: RECT,
+    wallpaper: usize,
+    when: Instant,
+    sample: Pixmap,
+}
+
+// Window capture can differ from the displayed image (HDR conversion, a
+// window shadow, a transparent title bar or a desktop widget). A late WGC
+// frame is a *reference*, not evidence the actual scene changed. Preserve
+// the already-blurred on-screen material in unchanged spans. For the few
+// spans that disagree, keep two local channel means, never a second image.
+// Compare to the last applied WGC values (not the previous frame) so one
+// or two levels of conversion noise cannot release a span, but a slow
+// change still accumulates. Small changes use their real colour deltas.
+const SPAN: usize = 32 * 4;
+const NOISE: u8 = 2;
+const SCENE_CUT: u8 = 24;
+struct Reference {
+    start: u32,
+    end: u32,
+    means: [u8; 8],
+}
+
+struct Continuity {
+    owner: Owner,
+    spans: Vec<Reference>,
+}
+
+fn levels(bytes: &[u8]) -> [u8; 8] {
+    let mut means = [0; 8];
+    for (part, mean) in bytes.chunks(SPAN / 2).zip(means.chunks_exact_mut(4)) {
+        let mut sum = [0u16; 4];
+        let pixels = part.as_chunks::<4>().0;
+        for p in pixels {
+            for c in 0..4 { sum[c] += u16::from(p[c]); }
+        }
+        let n = pixels.len() as u16;
+        for c in 0..4 { mean[c] = ((sum[c] + n / 2) / n) as u8; }
+    }
+    means
+}
+
+impl Continuity {
+    fn between(owner: Owner, screen: &Pixmap, live: &Pixmap) -> Option<Self> {
+        if !same_size(screen, live) || live.data().len() > MAX_FADE_BYTES
+            || screen.data() == live.data()
+        {
+            return None;
+        }
+        let mut spans = Vec::new();
+        let stride = live.width() as usize * 4;
+        let rows = screen.data().chunks_exact(stride).zip(live.data().chunks_exact(stride));
+        for (y, (left, right)) in rows.enumerate() {
+            if left == right { continue; }
+            for (x, (a, b)) in left.chunks(SPAN).zip(right.chunks(SPAN)).enumerate() {
+                if a == b || a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= NOISE) { continue; }
+                let start = y * stride + x * SPAN;
+                spans.push(Reference {
+                    start: start as u32,
+                    end: (start + b.len()) as u32,
+                    means: levels(b),
+                });
+            }
+        }
+        (!spans.is_empty()).then_some(Self { owner, spans })
+    }
+
+    fn follow(&mut self, shown: &Pixmap, live: &mut Pixmap) -> bool {
+        if !same_size(shown, live) { return false; }
+        let bytes = live.data_mut();
+        self.spans.retain_mut(|first| {
+            let (start, end) = (first.start as usize, first.end as usize);
+            let Some(span) = bytes.get_mut(start..end) else { return false };
+            let current = levels(span);
+            let change = current.into_iter().zip(first.means)
+                .map(|(v, base)| v.abs_diff(base)).max().unwrap_or(0);
+            // A different object has replaced the old source. From now on
+            // this span can pass through directly, with no per-frame work.
+            if change >= SCENE_CUT { return false; }
+            span.copy_from_slice(&shown.data()[start..end]);
+            if change > NOISE {
+                // A three-level source change must not turn into a huge jump
+                // just because DWM and WGC use different transfer functions.
+                for (i, half) in span.chunks_mut(SPAN / 2).enumerate() {
+                    let delta: [i16; 3] = std::array::from_fn(|c| {
+                        let j = 4 * i + c;
+                        i16::from(current[j]) - i16::from(first.means[j])
+                    });
+                    for pixel in half.as_chunks_mut::<4>().0 {
+                        for c in 0..3 {
+                            pixel[c] = (i16::from(pixel[c]) + delta[c]).clamp(0, i16::from(pixel[3])) as u8;
+                        }
+                    }
+                }
+                first.means = current;
+            }
+            true
+        });
+        !self.spans.is_empty()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Reveal {
+    swatch: Option<Swatch>,
+    started: Option<Instant>,
+    from: Option<Pixmap>,
+    remaining: f64,
+    hold: f64,
+    revision: u32,
+    armed: Option<Owner>,
+    open: Option<Pixmap>,
+    waiting: Option<Owner>,
+    continuity: Option<Continuity>,
+}
+
+fn same_size(a:&Pixmap,b:&Pixmap)->bool {
+    (a.width(),a.height())==(b.width(),b.height())
+}
+
+fn resize(src:&Pixmap, w:u32, h:u32)->Option<Pixmap> {
+    let mut out=Pixmap::new(w,h)?;
+    out.draw_pixmap(0,0,src.as_ref(),&PixmapPaint {
+        quality: FilterQuality::Bilinear,
+        ..Default::default()
+    },Transform::from_scale(w as f32/src.width() as f32,h as f32/src.height() as f32),None);
+    Some(out)
+}
+
+impl Reveal {
+    pub fn remember(&mut self, now: Instant, owner: Owner, scene:&Scene) {
+        *self=Self::default();
+        if owner.0==0 || owner.1==0 {return;}
+        let src=&scene.3;
+        let (w,h)=if src.width()>src.height(){(32,6)}else{(6,32)};
+        if let Some(sample)=resize(src,w,h) {
+            self.swatch=Some(Swatch { owner,region:scene.0,wallpaper:scene.2,when:now,sample });
+        }
+    }
+
+    pub fn start(&mut self, now: Instant, owner: Owner) {
+        self.swatch=self.swatch.take().filter(|s|s.owner==owner && now.saturating_duration_since(s.when)<=SEED_TTL);
+        self.armed=Some(owner);
+        self.open=None;
+        self.waiting=None;
+        self.continuity=None;
+        self.started=Some(now);
+        self.from=None;
+        self.hold=0.;
+        self.remaining=0.;
+    }
+
+    pub fn start_immediate(&mut self, now: Instant, owner: Owner) {
+        self.start(now, owner);
+        // Still use the real opening strip. If no DC is available, honour
+        // reduced motion even for the emergency recovery path.
+        self.started = None;
+        self.swatch = None;
+    }
+
+    /// Only called while the presented layered bitmap is still transparent.
+    /// Consume the permit even on failure: a retry could sample the Dock.
+    pub fn prime(&mut self, backdrop: &mut crate::backdrop::Backdrop, region: RECT) {
+        let Some(owner) = self.armed.take() else { return };
+        let Some(image) = backdrop.open_strip(region, owner) else { return };
+        self.open = Some(image);
+        self.waiting = Some(owner);
+        self.swatch = None;
+        self.started = None;
+    }
+
+    pub fn take_open(&mut self) -> Option<Pixmap> {
+        self.open.take()
+    }
+
+    pub fn replace(&mut self, now: Instant, old: Option<Scene>, new: &mut Scene, source: Option<&crate::backdrop::Backdrop>) {
+        let live = source.is_some_and(|b| b.has_pixels());
+        if live && self.waiting.is_some() && source.is_some_and(|b| b.saw_desktop()) {
+            // The worker confirmed an empty desktop before this app arrived.
+            // Its first visible frame is a genuine change, even if the same
+            // foreground HWND was simply dragged over this monitor.
+            self.waiting = None;
+        }
+        self.replace_for(now, old, new, live, super::glass_owner);
+    }
+
+    fn replace_for(&mut self, now: Instant, old: Option<Scene>, new: &mut Scene, live: bool, owner: impl FnOnce() -> Owner) {
+        self.armed = None;
+        if let Some(source) = self.waiting.take() {
+            let Some(old) = old else {
+                // First rendering of the real pre-open sample. If WGC won
+                // the race too, the next delivered frame is a real update.
+                if !live { self.waiting = Some(source); }
+                return;
+            };
+            // The initial WGC frame may arrive after the entire slide (cold
+            // GPU, monitor resume). Hand off by scene identity, not a timeout.
+            if old.0 != new.0 || old.2 != new.2 || !same_size(&old.3, &new.3)
+                || source != owner()
+            {
+                return;
+            }
+            if live {
+                self.continuity = Continuity::between(source, &old.3, &new.3);
+            } else {
+                // No WGC pixels yet, including the empty catalog of a real
+                // desktop. A subsequent genuine app change must still work.
+                self.waiting = Some(source);
+            }
+            new.3 = old.3;
+            return;
+        }
+        if let Some(mut continuity) = self.continuity.take() {
+            if let Some(old) = old.filter(|s| live && s.0 == new.0 && s.2 == new.2) {
+                if continuity.owner == owner() && continuity.follow(&old.3, &mut new.3) {
+                    self.continuity = Some(continuity);
+                }
+            }
+            return;
+        }
+        // Both preview and on-demand sampling failed. Keep the bounded
+        // recovery path for old drivers rather than retrying a visible DC.
+        if self.from.as_ref().is_some_and(|p|!same_size(p,&new.3)){
+            self.from=None;
+        }
+        if live { self.hold=0.; if self.from.is_some() {self.started=None;} }
+        if self.from.is_some() || self.started.is_none_or(|t|now.saturating_duration_since(t)>FIRST_FRAME)
+            || new.3.data().len()>MAX_FADE_BYTES {return;}
+        if let Some(s)=self.swatch.take().filter(|s|s.region==new.0 && s.wallpaper==new.2) {
+            self.from=resize(&s.sample,new.3.width(),new.3.height());
+            if !live {self.hold=HOLD_SECONDS;}
+        } else if live {
+            self.from=old.filter(|s|s.0==new.0 && s.2==new.2 && same_size(&s.3,&new.3)).map(|s|s.3);
+        }
+        if live { self.started=None; }
+        if self.from.is_some() {
+            self.remaining=FADE_SECONDS;
+            self.revision=self.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn active(&self)->bool {self.from.is_some()}
+
+    /// A screen composite can include desktop widgets or the real wallpaper,
+    /// which the window-only feed cannot reconstruct. Until the live source
+    /// matches or genuinely changes, this narrow blurred strip is the reference.
+    pub fn needs_scene(&self) -> bool {
+        self.waiting.is_some() || self.continuity.is_some()
+    }
+
+    pub fn generation(&self, backdrop:u64)->u64 {
+        backdrop.wrapping_add(u64::from(self.revision).wrapping_mul(0x9e3779b9))
+    }
+
+    pub fn scene<'a>(&'a self, target:&'a Pixmap)->&'a Pixmap {
+        self.from.as_ref().filter(|p|same_size(p,target)).unwrap_or(target)
+    }
+
+    pub fn advance(&mut self, dt:f64, target:Option<&Pixmap>) {
+        let Some(from)=self.from.as_mut() else {return;};
+        let Some(target)=target.filter(|t|same_size(t,from)) else {
+            self.from=None;
+            self.revision=self.revision.wrapping_add(1);
+            return;
+        };
+        let dt=dt.clamp(0.,1./45.);
+        if self.hold>0. {self.hold=(self.hold-dt).max(0.);return;}
+        if dt<=0. {return;}
+        self.revision=self.revision.wrapping_add(1);
+        if self.remaining<=dt+1e-6 {
+            self.from=None;
+            return;
+        }
+        // Monotonic interpolation in premultiplied BGRA. The remaining
+        // time, rather than a fixed opacity per frame, sets the duration.
+        let q=(dt/self.remaining*256.).round().clamp(1.,255.) as u16;
+        self.remaining-=dt;
+        for (a,&b) in from.data_mut().iter_mut().zip(target.data()) {
+            *a=((u16::from(*a)*(256-q)+u16::from(b)*q+128)>>8) as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+
+    fn scene(color:u8)->Scene {
+        let mut pm=Pixmap::new(125,35).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(color,color,color,255));
+        (RECT{left:-125,top:-35,right:0,bottom:0},0,99,pm)
+    }
+
+    #[test]
+    fn when_screen_sampling_fails_late_live_texture_is_a_bounded_fallback() {
+        let now=Instant::now();
+        for hz in [60.,90.,120.,144.,165.,240.] {
+            let mut state=Reveal::default();
+            state.start(now,(101,2));
+            let mut dark=scene(12);
+            state.replace_for(now,Some(scene(248)),&mut dark,true,||(101,2));
+            let mut prev=state.scene(&dark.3).data()[0];
+            assert_eq!(prev,248);
+            let mut frames=0;
+            while state.active(){
+                state.advance(1./hz,Some(&dark.3));
+                let pixel=state.scene(&dark.3).data();
+                assert!(pixel[0]<=prev && prev-pixel[0]<=35);
+                assert_eq!(pixel[3],255);
+                prev=pixel[0];
+                frames+=1;
+                assert!(frames<=40);
+            }
+            assert_eq!(prev,12);
+            assert!((frames as f64/hz-FADE_SECONDS).abs()<1./hz+1e-6);
+            // Steady-state video frames never restart the fade.
+            state.replace_for(now,Some(scene(12)),&mut scene(40),true,||(101,2));
+            assert!(!state.active());
+        }
+    }
+
+    #[test]
+    fn rapid_reveal_reuses_only_a_tiny_current_foreground_swatch() {
+        let now=Instant::now();
+        let owner=(37,2);
+        let mut wallpaper=scene(242);
+        for (elapsed,other,usable) in [(45,owner,true),(45,(37,3),false),(1500,owner,false)] {
+            let mut state=Reveal::default();
+            state.remember(now,owner,&scene(20));
+            assert_eq!(state.swatch.as_ref().unwrap().sample.data().len(),768);
+            let start=now+Duration::from_millis(elapsed);
+            state.start(start,other);
+            state.replace(start,None,&mut wallpaper,None);
+            assert_eq!(state.active(),usable);
+            let c=state.scene(&wallpaper.3).data()[2000];
+            if usable {
+                assert!(c<=21);
+                for _ in 0..3 {state.advance(0.016,Some(&wallpaper.3));}
+                assert_eq!(state.scene(&wallpaper.3).data()[2000],c);
+                for _ in 0..20 {state.advance(0.016,Some(&wallpaper.3));}
+                assert!(!state.active(),"unavailable live texture must not leave stale pixels");
+            }else{assert_eq!(c,242);}
+        }
+    }
+
+    fn open_screen(owner: Owner, value: u8) -> (Reveal, Scene) {
+        let mut state = Reveal::default();
+        let mut b = crate::backdrop::Backdrop::test_source();
+        let mut rendered = scene(242);
+        state.remember(Instant::now(), owner, &scene(80));
+        state.start(Instant::now(), owner);
+        b.test_open_color(tiny_skia::Color::from_rgba8(value, value, value, 255));
+        state.prime(&mut b, rendered.0);
+        rendered.3 = state.take_open().unwrap();
+        state.replace_for(Instant::now(), None, &mut rendered, false, || owner);
+        assert!(!state.active());
+        assert_eq!(rendered.3.data()[0], value);
+        assert!(state.swatch.is_none() && state.open.is_none());
+        // A second draw of this visible Dock has no permission to sample.
+        b.test_open_color(tiny_skia::Color::WHITE);
+        state.prime(&mut b, rendered.0);
+        assert!(state.take_open().is_none());
+        (state, rendered)
+    }
+
+    #[test]
+    fn hidden_real_pixels_stay_identical_across_late_hdr_handoff_and_fresh_updates() {
+        let owner = (37, 2);
+        for hz in [60., 90., 120., 144., 165., 240.] {
+            let (mut state, shown) = open_screen(owner, 12);
+            let mut first = scene(98);
+            let delay = if hz > 120. { 850 } else { 145 };
+            let now = Instant::now() + Duration::from_millis(delay);
+            state.replace_for(now, Some(shown), &mut first, true, || owner);
+            for _ in 0..(hz as usize / 3) {
+                state.advance(1. / hz, Some(&first.3));
+                assert_eq!(state.scene(&first.3).data()[0], 12);
+                assert!(!state.active());
+            }
+            // A moving part updates immediately. Static portions keep the
+            // actual pre-open colour, including the final short span.
+            let mut next = scene(98);
+            next.3.data_mut()[..SPAN].fill(255);
+            state.replace_for(now, Some(first), &mut next, true, || owner);
+            assert_eq!(next.3.data()[0], 255);
+            assert_eq!(next.3.data()[SPAN], 12);
+            assert_eq!(next.3.data()[next.3.data().len() - 4], 12);
+            let mut changed = scene(137);
+            state.replace_for(now, Some(next), &mut changed, true, || owner);
+            assert_eq!(changed.3.data(), scene(137).3.data());
+            assert!(state.continuity.is_none());
+        }
+    }
+
+    #[test]
+    fn two_levels_of_hdr_noise_do_not_reveal_a_colour_cut_or_hide_accumulated_motion() {
+        let owner = (17, 53);
+        let (mut state, mut shown) = open_screen(owner, 9);
+        let now = Instant::now();
+        for level in [146, 145, 147, 144, 148, 146, 147, 148] {
+            let mut next = scene(level);
+            state.replace_for(now, Some(shown), &mut next, true, || owner);
+            assert_eq!(next.3.data(), scene(9).3.data());
+            shown = next;
+        }
+        // Even a very large difference in the initial colour calibration
+        // cannot amplify small source movements into a flash.
+        for (input, expected) in [(149, 12), (152, 15), (162, 25), (210, 210)] {
+            let mut next = scene(input);
+            state.replace_for(now, Some(shown), &mut next, true, || owner);
+            assert_eq!(next.3.data(), scene(expected).3.data());
+            shown = next;
+        }
+        assert!(state.continuity.is_none());
+    }
+
+    #[test]
+    fn changing_a_short_end_span_never_releases_the_opposite_edge() {
+        let owner = (17, 53);
+        let (mut state, shown) = open_screen(owner, 9);
+        let now = Instant::now();
+        let mut first = scene(146);
+        state.replace_for(now, Some(shown), &mut first, true, || owner);
+        let mut next = scene(146);
+        let stride = next.3.width() as usize * 4;
+        next.3.data_mut()[stride - 12..stride].fill(255);
+        state.replace_for(now, Some(first), &mut next, true, || owner);
+        assert_eq!(next.3.data()[stride - 4], 255);
+        assert_eq!(next.3.data()[stride], 9);
+        assert_eq!(next.3.data()[0], 9);
+    }
+
+    #[test]
+    fn desktop_without_windows_never_paints_wallpaper_over_the_opening() {
+        let owner = (122, 53);
+        let (mut state, shown) = open_screen(owner, 36);
+        let mut empty = scene(235);
+        let now = Instant::now();
+        state.replace_for(now, Some(shown), &mut empty, false, || owner);
+        assert_eq!(empty.3.data()[0], 36);
+        assert!(!state.active());
+        // A new window over a confirmed desktop is not a delayed cold frame.
+        let mut app = scene(146);
+        let mut b = crate::backdrop::Backdrop::test_source();
+        b.test_new_window_after_desktop(app.0);
+        state.replace(now + Duration::from_millis(20), Some(empty), &mut app, Some(&b));
+        assert_eq!(app.3.data()[0], 146);
+        assert!(state.waiting.is_none() && state.continuity.is_none());
+    }
+
+    #[test]
+    fn reduced_motion_never_fades_even_if_both_capture_paths_fail() {
+        let mut state = Reveal::default();
+        let now = Instant::now();
+        let owner = (17, 8);
+        state.remember(now, owner, &scene(45));
+        state.start_immediate(now, owner);
+        let mut b = crate::backdrop::Backdrop::test_source();
+        let mut wall = scene(244);
+        state.prime(&mut b, wall.0);
+        assert!(state.take_open().is_none());
+        state.replace_for(now, None, &mut wall, false, || owner);
+        let mut live = scene(22);
+        state.replace_for(now, Some(wall), &mut live, true, || owner);
+        assert_eq!(state.scene(&live.3).data()[0], 22);
+        assert!(!state.active());
+    }
+
+    #[test]
+    fn geometry_owner_wallpaper_and_real_desktop_changes_release_opening() {
+        let owner = (122, 53);
+        for change in 0..4 {
+            let (mut state, shown) = open_screen(owner, 36);
+            let mut next = scene(210);
+            if change == 0 { next.0.left -= 1; next.0.right -= 1; }
+            if change == 1 { next.2 += 1; }
+            if change == 2 { next.3 = Pixmap::new(11, 3).unwrap(); }
+            let target = next.3.data()[0];
+            state.replace_for(Instant::now(), Some(shown), &mut next, true,
+                || if change == 3 { (owner.0, 54) } else { owner });
+            assert_eq!(next.3.data()[0], target);
+            assert!(state.waiting.is_none() && state.continuity.is_none());
+        }
+        let (mut state, shown) = open_screen(owner, 36);
+        let mut initial = scene(123);
+        state.replace_for(Instant::now(), Some(shown), &mut initial, true, || owner);
+        assert!(state.continuity.is_some());
+        let mut desktop = scene(244);
+        state.replace_for(Instant::now(), Some(initial), &mut desktop, false, || owner);
+        assert_eq!(desktop.3.data()[0], 244);
+        assert!(state.continuity.is_none());
+    }
+}

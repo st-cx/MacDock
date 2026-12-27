@@ -13,6 +13,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOW,
 };
 
+pub(crate) mod guard;
+static GUARDED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+pub fn set_guard(on:bool){
+    GUARDED.store(on,Ordering::Release);
+    if !on{guard::disarm();}
+}
+
 const ABS_AUTOHIDE: isize = 1;
 // A panic can occur on any worker thread. Keep the actual original setting
 // process-wide. -1 means we have not touched Explorer.
@@ -160,13 +167,21 @@ fn data(h: HWND, state: isize) -> APPBARDATA {
 pub fn hide() {
     notification_area::clear();
     let Some((main, _)) = main_bar() else { return };
+    let guarded=GUARDED.load(Ordering::Acquire);
+    if guarded && !guard::arm(){
+        if hidden(){restore(false);}else{recover_if_needed();}
+        return;
+    }
     unsafe {
         let mut d = data(main, 0);
         let state = appbar_message(ABM_GETSTATE, &mut d) as isize;
         if !hidden() {
             let original=prior_state(state,saved());
+            if crate::config::write_file(&journal(),original.to_string().as_bytes()).is_err() && guarded{
+                guard::disarm();
+                return;
+            }
             ORIGINAL.store(original,Ordering::Release);
-            let _=crate::config::write_file(&journal(),original.to_string().as_bytes());
         }
         // autohide so the taskbar stops reserving space, then hide it outright. Only send the state when it
         // differs: every ABM_SETSTATE makes Explorer re-show the bar a moment later.
@@ -200,7 +215,10 @@ pub fn restore(force: bool) {
     let Some((main, _)) = main_bar() else { return };
     unsafe {
         let mut d = data(main,if original>=0 {original} else {saved().unwrap_or(0)});
-        if appbar_message(ABM_SETSTATE, &mut d)!=0 {let _=std::fs::remove_file(journal());}
+        if appbar_message(ABM_SETSTATE, &mut d)!=0 {
+            let _=std::fs::remove_file(journal());
+            guard::disarm();
+        }
         for b in bars() {
             let _ = ShowWindowAsync(b, SW_SHOW);
         }

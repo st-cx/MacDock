@@ -1124,7 +1124,7 @@ pub fn over_sparse(dst: &mut [u8], src: &[u8]) {
 
 
 mod glass_blur;
-pub use glass_blur::blur;
+pub use glass_blur::{blur, blur_background};
 
 /// Halve a picture with a box filter while it is at least 2w px wide, so it ends between w and 2w (a last
 /// bicubic step after it does not skip pixels and shimmer).

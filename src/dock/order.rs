@@ -140,6 +140,59 @@ pub(super) fn replace_pins(cfg: &mut Config, list: Vec<String>) {
     cfg.pinned = list;
 }
 
+/// Dragging a member out of a folder and choosing Keep in Dock should
+/// preserve the same mixed order. Match a unique launch target, never
+/// an executable shared by multiple browser profiles.
+pub(super) fn pin(cfg: &mut Config, items: &[Item], spec: &str) -> bool {
+    if cfg.pinned.iter().any(|s| super::eq_ic(s, spec)) {
+        return false;
+    }
+    let mut running = items.iter().filter(|it| {
+        !it.leaving && it.key.starts_with("run:")
+            && it.launch.as_deref().is_some_and(|s| super::eq_ic(s, spec))
+    });
+    if let Some(item) = running.next().filter(|_| running.next().is_none()) {
+        transfer(cfg, &item.key, Some(&format!("pin:{}", spec.to_lowercase())));
+    }
+    cfg.pinned.push(spec.to_owned());
+    true
+}
+
+/// A group rename follows its existing slot even in a mixed pinned/running order.
+pub(super) fn rename_folder(cfg:&mut Config,old:&str,new:&str)->bool{
+    if old==new || ![old,new].iter().all(|s|crate::apps::folders::name(s).is_some()){return false;}
+    let Some(at)=cfg.pinned.iter().position(|s|s==old) else{return false};
+    let from=format!("pin:{old}");
+    let to=format!("pin:{new}");
+    if cfg.pinned.iter().any(|s|s==new){
+        cfg.pinned.remove(at);
+        transfer(cfg,&from,None);
+    }else{
+        cfg.pinned[at]=new.to_owned();
+        transfer(cfg,&from,Some(&to));
+    }
+    for (a,b) in [(old,new),(from.as_str(),to.as_str())]{
+        if let Some(v)=cfg.icon_overrides.remove(a){cfg.icon_overrides.entry(b.to_owned()).or_insert(v);}
+    }
+    true
+}
+
+#[test]
+fn renamed_folder_keeps_mixed_order_without_duplicating_members(){
+    let (a,b)=(crate::apps::folders::spec("学习"),crate::apps::folders::spec("资料"));
+    let mut cfg=Config::default();
+    cfg.pinned=vec!["app.exe".into(),a.clone(),"other.exe".into()];
+    cfg.dock_order=vec![pin_id("app.exe"),id("run:background"),pin_id(&a),pin_id("other.exe")];
+    assert!(rename_folder(&mut cfg,&a,&b));
+    assert_eq!(cfg.dock_order[2],pin_id(&b));
+    assert_eq!(cfg.pinned[1],b);
+    assert!(!rename_folder(&mut cfg,"app.exe",&b));
+    cfg.pinned.push(a.clone());
+    assert!(rename_folder(&mut cfg,&a,&b));
+    assert_eq!(cfg.pinned,vec!["app.exe",&b,"other.exe"]);
+    assert_eq!(cfg.dock_order[1],id("run:background"));
+}
+
 /// "Keep in Dock" and "Remove from Dock" change an identity, not its slot.
 pub(super) fn transfer(cfg: &mut Config, current: &str, replacement: Option<&str>) {
     let old = id(current);

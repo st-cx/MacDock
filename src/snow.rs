@@ -170,7 +170,7 @@ pub fn sync(cfg: &crate::config::Config) -> bool {
     thread_local! {
         static CITY: std::cell::RefCell<(u32, String)> = std::cell::RefCell::new((u32::MAX, String::new()));
     }
-    let reading = if cfg.precipitation == "weather" && !cfg.reduce_motion {
+    let reading = if cfg.precipitation == "weather" && !cfg.motion_reduced() {
         CITY.with(|cache| {
             let mut slot = cache.borrow_mut();
             let generation = crate::widget_cfg::saves();
@@ -185,7 +185,7 @@ pub fn sync(cfg: &crate::config::Config) -> bool {
     let code = reading.map(|r| r.0);
     WIND.store(reading.map_or(-32,|r| (r.2*100.) as i32),Ordering::Relaxed);
     PITCH.store(reading.map_or(24, |r| rain_spacing(r.1)), Ordering::Relaxed);
-    let mode = if cfg.reduce_motion { 0 } else { effect(&cfg.precipitation, code) };
+    let mode = if cfg.motion_reduced() { 0 } else { effect(&cfg.precipitation, code) };
     DENSITY.store(reading.map_or(100, |r| (100.*snow_density(r.0,r.1)) as u8),Ordering::Relaxed);
     LIGHT.store(reading.map_or(100, |r| (100.*ambient(r.3,r.4)) as u8),Ordering::Relaxed);
     STORM.store(matches!(code,Some(95..=99)),Ordering::Relaxed);

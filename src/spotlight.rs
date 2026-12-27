@@ -10,7 +10,8 @@ use std::time::Instant;
 
 use tiny_skia::Pixmap;
 
-use crate::flyout::{white, Cmd, Content, Ui, ACCENT, MARGIN};
+use crate::flyout::{white, Cmd, Content, ItemPointer, Ui, ACCENT, MARGIN};
+use windows::Win32::Foundation::RECT;
 use crate::i18n::t;
 use crate::launchpad::{ease_out, notify, rank, refresh, App, BLINK_MS, CATALOG, NOTIFY, RESULTS_IN_MS};
 
@@ -39,6 +40,7 @@ enum Hit {
     App(usize),
     Setting(usize),
     File(usize),
+    Window(usize),
     Web,
 }
 
@@ -384,6 +386,13 @@ pub struct Spotlight {
     recent: Vec<Recent>,
     /// apps opened from here or the Apps window, newest first (their specs)
     used: Vec<String>,
+    allow_windows: bool,
+    only_windows: bool,
+    windows: Option<Vec<crate::window_search::Entry>>,
+    first: usize,
+    wheel_delta: i32,
+    pressed: Option<Hit>,
+    window_area: Option<(RECT, f64)>,
     query: String,
     /// the rows under the field, top first (the web row last)
     hits: Vec<Hit>,
@@ -419,6 +428,30 @@ fn page_rank(p: &Page, q: &str) -> Option<u8> {
     [by_name, by_word].into_iter().flatten().min()
 }
 
+// Keep the active end of a long query visible. Window titles can be 511
+// UTF-16 units: avoid measuring every truncated prefix on every paint.
+fn query_tail(query: &str, fits: impl Fn(&str) -> bool) -> &str {
+    if fits(query) { return query; }
+    let starts: Vec<_> = query.char_indices().map(|(i, _)| i).collect();
+    let cut = starts.partition_point(|&i| !fits(&query[i..]));
+    starts.get(cut).map_or("", |&i| &query[i..])
+}
+
+fn window_title(title: &str, fits: impl Fn(&str) -> bool) -> std::borrow::Cow<'_, str> {
+    if fits(title) { return title.into(); }
+    let starts: Vec<_> = title.char_indices().map(|(i, _)| i).collect();
+    let cut = starts.partition_point(|&i| fits(&format!("{}…", &title[..i])));
+    if cut == 0 { return "".into(); }
+    format!("{}…", &title[..starts[cut - 1]]).into()
+}
+
+fn fit_search_scale(work: RECT, requested: f64) -> f64 {
+    let w = f64::from(work.right - work.left);
+    let h = f64::from(work.bottom - work.top);
+    if w < 1. || h < 1. { return requested; }
+    requested.min(w / f64::from(W + 2. * MARGIN)).min(h / f64::from(MAX_H + 2. * MARGIN))
+}
+
 impl Spotlight {
     pub fn new(motion: bool) -> Spotlight {
         let mut s = Spotlight::empty(Vec::new(), motion);
@@ -429,11 +462,34 @@ impl Spotlight {
         s
     }
 
+    pub fn with_window_search(mut self,on:bool)->Self{
+        self.allow_windows=on;
+        self
+    }
+
+    pub fn windows(motion: bool) -> Self {
+        let mut s = Self::empty(Vec::new(), motion).with_window_search(true);
+        s.only_windows = true;
+        // Keep the same work area for the entire search, even if the pointer
+        // crosses onto another display while a query is being typed.
+        let (work, scale) = crate::display::cursor_work_area();
+        s.window_area = Some((work, fit_search_scale(work, scale)));
+        s.set_query("/".into());
+        s
+    }
+
     fn empty(apps: Vec<App>, motion: bool) -> Spotlight {
         Spotlight {
             apps,
             recent: Vec::new(),
             used: Vec::new(),
+            allow_windows: false,
+            only_windows: false,
+            windows: None,
+            first: 0,
+            wheel_delta: 0,
+            pressed: None,
+            window_area: None,
             query: String::new(),
             hits: Vec::new(),
             sum: None,
@@ -453,6 +509,15 @@ impl Spotlight {
     }
 
     fn filter(&mut self) {
+        if let Some(q) = self.query.trim().strip_prefix('/').filter(|_| self.allow_windows) {
+            let items = self.windows.get_or_insert_with(crate::window_search::snapshot);
+            self.hits = crate::window_search::ranked(items, q).into_iter().map(Hit::Window).collect();
+            self.sum = None;
+            self.sel = self.sel.min(self.hits.len().saturating_sub(1));
+            self.reveal();
+            return;
+        }
+        if self.windows.take().is_some() { crate::gfx::clear_panel_text(); }
         let raw = self.query.trim().to_lowercase();
         let (scope, q) = match raw.split_once([':', '：']) {
             Some(("app" | "应用", q)) => (1, q.trim()),
@@ -536,7 +601,24 @@ impl Spotlight {
 
     /// Rows under the field (none while the field is empty).
     fn rows(&self) -> usize {
-        self.hits.len()
+        self.hits.len().min(MAX_ROWS+1)
+    }
+
+    fn reveal(&mut self) {
+        let rows = self.rows();
+        if rows == 0 {
+            self.first = 0;
+            self.sel = 0;
+            return;
+        }
+        self.sel = self.sel.min(self.hits.len() - 1);
+        self.first = self.first.min(self.sel).min(self.hits.len() - rows);
+        if self.sel >= self.first + rows { self.first = self.sel + 1 - rows; }
+    }
+
+    fn visible_row(&self, id: u32) -> Option<usize> {
+        let row = id.checked_sub(ID_ROW)? as usize;
+        (self.first..self.first + self.rows()).contains(&row).then_some(row)
     }
 
     fn want_h(&self) -> f32 {
@@ -547,6 +629,10 @@ impl Spotlight {
     }
 
     fn set_query(&mut self, q: String) {
+        if self.only_windows && !q.starts_with('/') { return; }
+        self.first = 0;
+        self.wheel_delta = 0;
+        self.pressed = None;
         self.query = q;
         self.hits.clear();
         self.sel = 0;
@@ -561,6 +647,8 @@ impl Spotlight {
 
     fn open(&self, row: usize) -> Cmd {
         match self.hits.get(row) {
+            Some(&Hit::Window(i)) => self.windows.as_ref().and_then(|w| w.get(i))
+                .map_or(Cmd::None,|w| Cmd::ActivateWindow(w.hwnd,w.pid)),
             Some(Hit::Calc) => self.sum.clone().map_or(Cmd::None, Cmd::Copy),
             Some(&Hit::App(ai)) => {
                 let spec = self.apps[ai].spec.clone();
@@ -587,12 +675,35 @@ impl Spotlight {
         ui.hit(ID_FIELD, 0.0, 0.0, cw, BAR);
         let tx = 30.0;
         let max = cw - tx - 8.0;
-        if ui.composing_search(&self.query, tx, my, max, 21., white(0xF5)) { return; }
+        // The leading slash is a scope marker, not editable text in a
+        // dedicated window search. Use the same origin for preedit and caret.
+        let query = if self.only_windows { self.query.strip_prefix('/').unwrap_or(&self.query) } else { &self.query };
+        if ui.composing_search(query, tx, my, max, 21., white(0xF5)) { return; }
         let caret_on = (self.blink.elapsed().as_millis() / BLINK_MS) % 2 == 0;
         let caret = (ACCENT.0, ACCENT.1, ACCENT.2, 255);
+        let mut available = max;
+        if self.windows.is_some() {
+            let hint = if self.hits.is_empty() {
+                t("No matching windows").to_owned()
+            } else {
+                format!("{} / {}", self.sel + 1, self.hits.len())
+            };
+            let w = ui.smooth_label_width(&hint, 13.);
+            ui.smooth_label_mid(cw - w - 8., my, &hint, 13., white(192), None);
+            available -= w + 16.;
+        }
         let end = if self.query.is_empty() {
             ui.text_mid(tx, my, t("Spotlight Search"), 21.0, 400, white(0x8C), max);
             0.0
+        } else if self.windows.is_some() {
+            let visible = query_tail(query, |s| ui.smooth_label_width(s, 21.) <= available - 2.);
+            let end = ui.smooth_label_mid(tx, my, visible, 21., white(0xF5), None);
+            if self.query.trim() == "/" {
+                let pad = if query.is_empty() { 5. } else { 12. };
+                ui.smooth_label_mid(tx + end + pad, my, t("Window title, pinyin or initials"), 16.,
+                    white(184), Some(available - end - pad));
+            }
+            end
         } else {
             ui.text_mid(tx, my, &self.query, 21.0, 400, white(0xF5), max)
         };
@@ -613,16 +724,27 @@ impl Spotlight {
             None => 1.0,
         };
         let view = self.h - BAR;
-        let (hits, sel, q) = (self.hits.clone(), self.sel, self.query.trim().to_string());
+        let windows = &self.windows;
+        let first = self.first;
+        let total = self.hits.len();
+        let (hits, sel, q) = (&self.hits[first..first+n], self.sel, self.query.trim());
         let (apps, recent, sum) = (&self.apps, &self.recent, self.sum.as_deref().unwrap_or(""));
         ui.layer(-PAD.0, BAR, cw + 2.0 * PAD.0, view, 1.0, 1.0, [0.0, 0.0, 0.0, 0.0], |ui| {
             ui.line(0.0, BAR + 0.5, cw, BAR + 0.5, 1.0, white(0x1F));
             let rise = (1.0 - a) * 6.0;
+            if windows.is_some() && total > n {
+                let track = ROW * n as f32 - 10.;
+                let thumb = (track * n as f32 / total as f32).max(18.);
+                let y = LIST_TOP + 5. + (track - thumb) * first as f32 / (total - n) as f32;
+                ui.fill(cw + 10., y, 3., thumb, 1.5, white((155. * a) as u8));
+            }
             for (r, hit) in hits.iter().enumerate() {
                 let y = LIST_TOP + r as f32 * ROW + rise;
-                let id = ID_ROW + r as u32;
-                let hov = ui.hit(id, -8.0, y, cw + 16.0, ROW);
-                let on = r == sel;
+                let id = ID_ROW + (first+r) as u32;
+                let visible = (BAR + view - y).min(ROW);
+                if visible <= 0. { break; }
+                let hov = ui.hit(id, -8.0, y, cw + 16.0, visible);
+                let on = first+r == sel;
                 if on {
                     ui.fill(-8.0, y + 1.0, cw + 16.0, ROW - 2.0, 11.0, (ACCENT.0, ACCENT.1, ACCENT.2, (0xC8 as f32 * a) as u8));
                 } else if hov {
@@ -636,6 +758,16 @@ impl Spotlight {
                     ui.glyph(14.0, ty, g, 15.0, white(fade(0xF5)));
                 };
                 let (name, kind): (String, &str) = match *hit {
+                    Hit::Window(i) => {
+                        let Some(w) = windows.as_ref().and_then(|w| w.get(i)) else { continue };
+                        tile(ui, '\u{E737}', if on { (22, 75, 167, 205) } else { (46, 118, 214, 255) });
+                        let kw = ui.smooth_label_width(&w.status, 12.) + 12.;
+                        let name = window_title(&w.title, |s| ui.smooth_label_width(s, 14.5) <= cw - 48. - kw);
+                        ui.smooth_label_mid(40., ty, &name, 14.5, white(fade(248)), None);
+                        ui.smooth_label_mid(cw - kw + 4., ty, &w.status, 12.,
+                            white(fade(if on { 238 } else { 191 })), None);
+                        continue;
+                    }
                     Hit::Calc => {
                         tile(ui, '\u{E8EF}', (0xFF, 0x9F, 0x0A, 0xFF));
                         (format!("= {sum}"), t("Calculator"))
@@ -692,6 +824,10 @@ impl Content for Spotlight {
         Some(self.h)
     }
 
+    fn centered_work_area(&self) -> Option<(RECT, f64)> {
+        self.window_area
+    }
+
     fn glass_top(&self) -> Option<(f32, f32)> {
         Some((TOP, MAX_H))
     }
@@ -721,15 +857,25 @@ impl Content for Spotlight {
     }
 
     fn opened(&mut self, hwnd: isize) {
-        NOTIFY.store(hwnd, Ordering::Relaxed);
+        if !self.only_windows{NOTIFY.store(hwnd, Ordering::Relaxed);}
     }
 
     fn closing(&mut self) {
-        crate::launchpad::close_catalog();
+        if !self.only_windows { crate::launchpad::close_catalog(); }
+        if self.windows.take().is_some() {
+            // The glyph cache also owns copies of the query and window titles.
+            crate::gfx::clear_panel_text();
+            self.hits.clear();
+            self.query.clear();
+            self.first = 0;
+            self.sel = 0;
+            self.wheel_delta = 0;
+            self.pressed = None;
+        }
     }
 
     fn data(&mut self) {
-        self.pick_up();
+        if !self.only_windows{self.pick_up();}
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
@@ -738,25 +884,45 @@ impl Content for Spotlight {
         self.h
     }
 
+    fn redraw_on_move(&self) -> bool {
+        false
+    }
+
     fn hover(&mut self, id: Option<u32>) {
-        if let Some(r) = id.and_then(|i| i.checked_sub(ID_ROW)) {
-            self.sel = r as usize;
+        if let Some(r) = id.and_then(|i| self.visible_row(i)) { self.sel = r; }
+    }
+
+    fn item_pointer(&mut self, event: ItemPointer) -> Option<Cmd> {
+        // A result can move while the button is down (typing, async catalog
+        // refresh, wheel). Never open the replacement at the same row index.
+        match event {
+            ItemPointer::Down(id, _) => {
+                self.pressed = self.visible_row(id).map(|i| self.hits[i]);
+            }
+            ItemPointer::Up(_, over) => {
+                let pressed = self.pressed.take();
+                if let Some(i) = over.and_then(|id| self.visible_row(id)) {
+                    if pressed != Some(self.hits[i]) { return Some(Cmd::None); }
+                }
+            }
+            ItemPointer::Cancel => {
+                self.pressed = None;
+                return Some(Cmd::None);
+            }
+            ItemPointer::Move(_) => {}
         }
+        None
     }
 
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
-        match id.checked_sub(ID_ROW) {
-            Some(r) => self.open(r as usize),
-            None => {
-                self.blink = Instant::now();
-                Cmd::None
-            }
-        }
+        if let Some(r) = self.visible_row(id) { return self.open(r); }
+        self.blink = Instant::now();
+        Cmd::None
     }
 
     fn right_click(&mut self, id: u32) -> Cmd {
-        match id.checked_sub(ID_ROW).and_then(|r| self.hits.get(r as usize)) {
-            Some(&Hit::App(ai)) => {
+        match self.visible_row(id).map(|i| self.hits[i]) {
+            Some(Hit::App(ai)) => {
                 if self.apps[ai].spec == "macdock:settings" {
                     Cmd::Settings
                 } else {
@@ -774,6 +940,7 @@ impl Content for Spotlight {
                 q.pop();
                 self.set_query(q);
             }
+            '\r' if self.windows.is_some() && crate::ime::inline::pending().is_some() => {}
             '\r' => return self.open(self.sel),
             '\t' => {}
             c if !c.is_control() && self.query.chars().count() < 60 => {
@@ -785,18 +952,36 @@ impl Content for Spotlight {
         Cmd::None
     }
 
+    fn wheel(&mut self, delta: i32) {
+        let rows = self.rows();
+        if self.windows.is_none() || self.hits.len() <= rows { return; }
+        // Precision trackpads can send several fractional notches per frame.
+        self.wheel_delta = self.wheel_delta.saturating_add(delta);
+        let steps = self.wheel_delta / 120;
+        self.wheel_delta %= 120;
+        let offset = self.sel - self.first;
+        self.first = self.first.saturating_add_signed(-steps as isize).min(self.hits.len() - rows);
+        self.sel = self.first + offset;
+    }
+
     fn key(&mut self, vk: u32) -> Cmd {
-        let n = self.rows();
+        let n = self.hits.len();
         match vk {
             0x26 if n > 0 => self.sel = (self.sel + n - 1) % n,
             0x28 if n > 0 => self.sel = (self.sel + 1) % n,
-            _ => {}
+            0x21 if self.windows.is_some() => self.sel = self.sel.saturating_sub(self.rows()),
+            0x22 if self.windows.is_some() => self.sel = (self.sel + self.rows()).min(n.saturating_sub(1)),
+            0x24 if self.windows.is_some() => self.sel = 0,
+            0x23 if self.windows.is_some() => self.sel = n.saturating_sub(1),
+            _ => return Cmd::None,
         }
+        self.wheel_delta = 0;
+        self.reveal();
         Cmd::None
     }
 
     fn escape(&mut self) -> Cmd {
-        if self.query.is_empty() {
+        if self.query.is_empty() || self.only_windows {
             Cmd::Close
         } else {
             self.set_query(String::new());
@@ -825,6 +1010,181 @@ mod tests {
 
     fn app_names(s: &Spotlight) -> Vec<&str> {
         s.hits.iter().filter_map(|h| if let Hit::App(i) = h { Some(s.apps[*i].name.as_str()) } else { None }).collect()
+    }
+
+    fn window_panel(names: &[&str]) -> Spotlight {
+        let mut s = Spotlight::empty(Vec::new(), false).with_window_search(true);
+        s.only_windows = true;
+        s.windows = Some(names.iter().enumerate().map(|(i, &title)| {
+            crate::window_search::Entry::new(title.into(), 100 + i as isize, 200 + i as u32)
+        }).collect());
+        s.set_query("/".into());
+        s
+    }
+
+    #[test]
+    fn window_text_never_closes_or_launches_and_releases_state() {
+        let mut s = window_panel(&["文件", "文青期刊", "草稿🧩"]);
+        for c in ['w', 'q'] {
+            assert!(matches!(s.key(c.to_ascii_uppercase() as u32), Cmd::None));
+            assert!(matches!(s.char(c), Cmd::None));
+        }
+        assert_eq!(s.query, "/wq");
+        assert!(matches!(s.char('\r'), Cmd::ActivateWindow(101, 201)));
+        s.set_query("/".into());
+        let h = windows::Win32::Foundation::HWND::default();
+        for unit in "草稿🧩".encode_utf16() {
+            if let Some(ch) = crate::ime::character(h, unit as usize) {
+                assert!(matches!(s.char(ch), Cmd::None));
+            }
+        }
+        assert_eq!(s.query, "/草稿🧩");
+        assert!(matches!(s.char('\r'), Cmd::ActivateWindow(102, 202)));
+        s.set_query("/app:Chrome".into());
+        s.data();
+        assert!(s.apps.is_empty() && s.recent.is_empty() && s.hits.is_empty());
+        assert!(matches!(s.char('\r'), Cmd::None));
+        assert!(matches!(s.escape(), Cmd::Close));
+        s.closing();
+        assert!(s.windows.is_none() && s.hits.is_empty() && s.query.is_empty());
+    }
+
+    #[test]
+    fn window_slash_scope_exits_without_reusing_previous_results() {
+        let mut s = window_panel(&["窗口甲", "窗口乙"]);
+        s.only_windows = false;
+        s.set_query("/ck".into());
+        assert_eq!(s.hits.len(), 2);
+        assert!(matches!(s.escape(), Cmd::None));
+        assert!(s.windows.is_none() && s.query.is_empty() && s.hits.is_empty());
+        assert!(matches!(s.click(ID_ROW, 0.), Cmd::None));
+        assert!(matches!(s.escape(), Cmd::Close));
+    }
+
+    #[test]
+    fn window_wheel_and_hit_testing_follow_the_visible_page() {
+        let mut s = window_panel(&["一"; 40]);
+        s.hover(Some(ID_ROW + 4));
+        for _ in 0..3 { s.wheel(-30); }
+        assert_eq!((s.first, s.sel), (0, 4));
+        s.wheel(-270);
+        assert_eq!((s.first, s.sel), (3, 7));
+        s.hover(Some(ID_ROW));
+        assert_eq!(s.sel, 7);
+        assert!(matches!(s.click(ID_ROW, 0.), Cmd::None));
+        assert!(matches!(s.click(ID_ROW + 7, 0.), Cmd::ActivateWindow(107, 207)));
+        for (key, index) in [(0x23,39), (0x21,30), (0x24,0), (0x22,9)] {
+            s.key(key);
+            assert_eq!(s.sel, index);
+            assert_eq!(s.visible_row(ID_ROW + index as u32), Some(index));
+        }
+        for delta in [i32::MAX, i32::MIN, 1, -1] {
+            s.wheel(delta);
+            assert!(s.first <= s.sel && s.sel < s.first + s.rows() && s.first + s.rows() <= s.hits.len());
+        }
+        s.set_query("/absent".into());
+        for key in [0x26,0x28,0x21,0x22,0x23,0x24] { s.key(key); }
+        assert_eq!((s.first, s.sel), (0, 0));
+    }
+
+    #[test]
+    fn window_results_cannot_change_under_a_held_pointer() {
+        let mut s = window_panel(&["文档", "文件"]);
+        let point = (0., LIST_TOP + 10.);
+        s.item_pointer(ItemPointer::Down(ID_ROW, point));
+        s.char('j');
+        assert!(matches!(s.item_pointer(ItemPointer::Up(point, Some(ID_ROW))), Some(Cmd::None)));
+        s.item_pointer(ItemPointer::Down(ID_ROW, point));
+        assert!(matches!(s.item_pointer(ItemPointer::Cancel), Some(Cmd::None)));
+        assert!(s.pressed.is_none());
+        s.item_pointer(ItemPointer::Down(ID_ROW, point));
+        assert!(s.item_pointer(ItemPointer::Up(point, Some(ID_ROW))).is_none());
+        assert!(matches!(s.click(ID_ROW, 0.), Cmd::ActivateWindow(101, 201)));
+    }
+
+    #[test]
+    fn window_layout_keeps_text_and_search_inside_rotated_work_areas() {
+        for (w,h,dpi) in [(1080,1920,2.),(1920,1080,1.5),(1024,600,2.),(2560,1440,3.)] {
+            let work = RECT { left: -w, right: 0, top: -80, bottom: h - 80 };
+            let scale = fit_search_scale(work, dpi);
+            assert!(scale <= dpi && scale > 0.);
+            assert!((W + MARGIN * 2.) as f64 * scale <= w as f64 + 0.0001);
+            assert!((MAX_H + MARGIN * 2.) as f64 * scale <= h as f64 + 0.0001);
+        }
+        let fit = |s: &str| s.chars().count() <= 5;
+        assert_eq!(query_tail("文件1234🌙", fit), "1234🌙");
+        assert_eq!(window_title("文件1234🌙", fit), "文件12…");
+        assert_eq!(window_title("文件123", fit), "文件123");
+        assert_eq!(query_tail("A", |_| false), "");
+    }
+
+    #[test]
+    #[ignore = "offscreen synthetic window search and hit regions"]
+    fn window_panel_render() {
+        let old = crate::i18n::lang();
+        crate::i18n::set("zh-CN");
+        crate::gfx::load_fonts();
+        let mut s = window_panel(&[
+            "项目文件 · 文件资源管理器", "设计文件交接 · 编辑器", "文件归档与整理 · 备忘录",
+            "排版预览 · 阅读器", "参考文件 · 浏览器", "窗口协作 · 白板",
+            "发布清单 · 编辑器", "文件传输 · 消息", "插画工作区 · 画板",
+            "归档记录 · 备忘录", "演示文稿 · 播放器", "会议纪要 · 编辑器",
+        ]);
+        for (i, w) in s.windows.as_mut().unwrap().iter_mut().enumerate() {
+            w.status = ["主屏", "副屏 1", "主屏 · 已最小化", "副屏 1 · 已最小化"][i % 4].to_string();
+        }
+        for (query, file) in [("/", "window-search"), ("/wj", "window-search-pinyin")] {
+            s.set_query(query.to_owned());
+            s.key(0x28);
+            for scale in [1., 1.25, 1.5, 1.75, 2., 2.5] {
+                let (pm, spots) = crate::flyout::control_preview(&mut s, scale);
+                assert_eq!(spots.len(), s.rows() + 1);
+                for (i, spot) in spots.iter().skip(1).enumerate() {
+                    assert_eq!(spot.id, ID_ROW + i as u32);
+                    assert!(spot.y >= BAR && spot.y + spot.h <= s.h);
+                    assert!(spot.x >= -PAD.0 && spot.x + spot.w <= W);
+                }
+                assert!(pm.data().as_chunks::<4>().0.iter().any(|p| p[0] > 180 && p[0] > p[2].saturating_add(75)));
+            }
+            s.blink = Instant::now();
+            let (w,h,pixels) = crate::flyout::snapshot_glass(&mut s, 1.5);
+            let path = std::env::temp_dir().join(format!("macdock-{file}.png"));
+            assert!(crate::gfx::save_png(path.to_str().unwrap(), w, h, &pixels));
+            println!("synthetic {file}: {w}x{h}, {} visible rows", s.rows());
+        }
+        // During the opening motion, rows below the current glass surface
+        // cannot be clicked before they have appeared.
+        s.h = LIST_TOP + ROW + 8.;
+        let (_, spots) = crate::flyout::control_preview(&mut s, 1.);
+        assert_eq!(spots.len(), 3);
+        assert_eq!(spots.last().unwrap().h, 8.);
+        crate::i18n::set(match old {
+            crate::i18n::Lang::En => "en", crate::i18n::Lang::ZhCn => "zh-CN", crate::i18n::Lang::Id => "id"
+        });
+    }
+
+    #[test]
+    fn window_results_are_local_and_keyboard_accessible_beyond_first_page(){
+        let mut s=spot(&[]).with_window_search(true);
+        s.only_windows=true;
+        s.windows=Some((1..=30).map(|i|crate::window_search::Entry::new(format!("微信 {i}"),i,i as u32)).collect());
+        s.set_query("/wx".into());
+        assert_eq!(s.hits.len(),30);
+        assert_eq!(s.rows(),9);
+        s.key(0x26);
+        assert_eq!((s.first,s.sel),(21,29));
+        assert!(matches!(s.open(s.sel), Cmd::ActivateWindow(30,30)));
+        s.key(0x28);
+        assert_eq!((s.first,s.sel),(0,0));
+        s.wheel(-120);
+        assert_eq!((s.first,s.sel),(1,1));
+        s.set_query("/missing".into());
+        assert!(s.hits.is_empty());
+        assert!(matches!(s.open(0), Cmd::None));
+        s.set_query("/".into());
+        s.char(char::from(8));
+        assert_eq!(s.query,"/");
+        assert!(matches!(s.escape(),Cmd::Close));
     }
 
     #[test]

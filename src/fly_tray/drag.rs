@@ -124,9 +124,12 @@ mod tests {
     fn fast_drop_empty_tail_and_cancellation_are_distinct_from_clicks() {
         let icon = super::super::Target {
             hwnd: 88,
+            pid: 5,
+            generation: 1,
+            preference: [1, 0, 1],
             uid: 1,
             guid: None,
-            callback: 1,
+            callback: 0x400,
             version: 3,
         };
         let mut cells = vec![Some(icon); 33];
