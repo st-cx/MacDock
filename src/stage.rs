@@ -5,7 +5,7 @@ use crate::{display, gfx, shell};
 mod guard;
 mod pair;
 mod dock_switch;
-pub(crate) use dock_switch::{activate_from_dock, cancel_switch_for, dirty_client, switching};
+pub(crate) use dock_switch::{activate_from_dock, cancel_switch_for, dirty_client, reselecting, switching};
 mod handoff;
 use handoff::{Handoff,Still};
 #[cfg(test)] mod stress;
@@ -684,7 +684,7 @@ impl Face {
 struct Rail{
     direct:Option<dock_switch::Direct>,
     spare:Option<Fan>,faces:Vec<(Face,tiny_skia::Pixmap)>,
-    pair:Option<pair::Pair>,pair_down:bool,
+    pair:Option<pair::Pair>,pair_down:bool,claimed:bool,
     shell:shell::Shell,first:usize,full_owner:Option<Id>,expanded:bool,spread:Spring,scroll:Scroll,
     host:HWND, overlay:Option<HWND>, badge_buf:Option<gfx::Surface>, screen:RECT, scale:f32, area:RECT, groups:Vec<Group>, thumbs:Vec<Fan>,
     rows:RowMotion,scratch:Option<gfx::Surface>,
@@ -740,7 +740,7 @@ impl Rail {
             RegisterClassW(&wc);
             let host=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_LAYERED,class,
                 w!("台前调度"),WS_POPUP,0,0,1,1,None,None,instance,None).ok()?;
-            let mut r=Self{direct:None,pair:None,pair_down:false,probe:guard::Probe::default(),shell:shell::Shell::default(),first:0,full_owner:None,expanded:false,spread:Spring::default(),scroll:Scroll::default(),host,overlay:None,badge_buf:None,screen:d.rect,area:d.rect,scale:(d.scale as f32).clamp(0.8,2.5),groups:vec![],
+            let mut r=Self{direct:None,pair:None,pair_down:false,claimed:false,probe:guard::Probe::default(),shell:shell::Shell::default(),first:0,full_owner:None,expanded:false,spread:Spring::default(),scroll:Scroll::default(),host,overlay:None,badge_buf:None,screen:d.rect,area:d.rect,scale:(d.scale as f32).clamp(0.8,2.5),groups:vec![],
                 spare:None,faces:vec![],thumbs:vec![],rows:RowMotion::default(),scratch:None,reveal:Spring::default(),lift:Default::default(),tick:frame_time(),closing:false,reveal_pending:false,icons:vec![],page:0,visible:0,hover_point:None,hot:None,drag:None,peek:None,open:false,blocked:false,engaged:false,flight:None,follow:None};
             r.collapse();
             Some(r)
@@ -1440,6 +1440,12 @@ impl Rail {
             .and_then(|id|self.groups.iter().flatten().find(|e|e.id==id))
             .or_else(||self.groups.first()?.first()).cloned()
     }
+    // Only a committed selection can interrupt a Dock click. Merely
+    // touching the edge or cancelling a drag must not retire the mesh.
+    fn claim_selection(&mut self) {
+        self.claimed = true;
+    }
+
     fn choose(&mut self,id:Id,join:bool,slot:usize){
         if !id.valid() || self.blocked || !unsafe{eligible(id.0)}{return;}
         // A modal dialog, close or external restore may have arrived during a drag.
@@ -1454,6 +1460,7 @@ impl Rail {
         }else{id};
         let changed=!self.groups.first().is_some_and(|g|g.iter().any(|e|e.id==id));
         if !select(&mut self.groups,id,join){return;}
+        self.claim_selection();
         self.follow=None;cancel(self.host,FOLLOW);
         let last=self.flight.take();
         cancel(self.host,MOTION);
@@ -1482,6 +1489,7 @@ impl Rail {
                 && !crate::desktop_slide::active() && !crate::desktop_raised() && !crate::overview::awake()=>{
                 if self.peek.is_none(){self.scan();}
                 self.wallpaper(true);
+                if self.flight.as_ref().is_some_and(|f|f.sweeping){self.claim_selection();}
             }
             WM_MOUSEMOVE=>{
                 cancel(self.host,CLOSE);
@@ -1542,6 +1550,7 @@ impl Rail {
                     unsafe{let _=ReleaseCapture();}
                     if std::mem::take(&mut self.pair_down){
                         if start.x.abs_diff(p.x)<6 && start.y.abs_diff(p.y)<6{
+                            if PAIR_ENABLED.get() && id.valid() {self.claim_selection();}
                             self.toggle_pair(id);
                         }
                         return;
@@ -1560,7 +1569,7 @@ impl Rail {
             WM_RBUTTONUP if self.open && self.pending().is_none() && self.pair.is_none()=>{
                 if let Some(i)=self.index(p) {
                     let Some(id)=self.rows.ids[i] else{return;};
-                    if split(&mut self.groups,id){self.apply(true);self.paint();}
+                    if split(&mut self.groups,id){self.claim_selection();self.apply(true);self.paint();}
                 }
             }
             WM_MOUSEWHEEL if self.open && self.drag.is_none()=>{
@@ -1606,13 +1615,20 @@ pub(crate) fn frame() {
     });
 }
 
-pub fn event(h:HWND,msg:u32,wp:usize,p:Option<POINT>){
-    RAILS.with(|v|{
-        let Ok(mut rails)=v.try_borrow_mut() else{return};
-        if let Some(r)=rails.iter_mut().find(|r|r.host==h){
-            if let Some(point)=p{r.event_at(msg,wp,point);}else{r.event(msg,wp);}
-        }
+pub fn event(h:HWND,msg:u32,wp:usize,p:Option<POINT>,genie:Option<&mut crate::genie::Genie>){
+    // End the rail borrow before destroying an old overlay. Destruction
+    // and focus changes can synchronously re-enter Win32 window dispatch.
+    let accepted=RAILS.with(|v|{
+        let Ok(mut rails)=v.try_borrow_mut() else{return false};
+        let Some(r)=rails.iter_mut().find(|r|r.host==h) else{return false};
+        r.claimed=false;
+        if let Some(point)=p{r.event_at(msg,wp,point);}else{r.event(msg,wp);}
+        std::mem::take(&mut r.claimed)
     });
+    if accepted {
+        crate::genie::supersede_restore();
+        if let Some(g)=genie {g.yield_to_stage();}
+    }
 }
 pub fn off(){
     if !enabled() || RAILS.with(|v|v.try_borrow_mut().is_err()){return;}

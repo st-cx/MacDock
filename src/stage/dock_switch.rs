@@ -247,10 +247,32 @@ pub(crate) fn switching() -> bool {
     })
 }
 
+/// During a cross-over the old foreground is still active on purpose.
+/// Selecting it again means "stay here", not "minimize and expose desktop".
+pub(crate) fn reselecting(h: HWND) -> bool {
+    RAILS.with(|rails| rails.try_borrow().is_ok_and(|r| r.iter().any(|rail| {
+        rail.pending().is_some_and(|next| next.0 != h)
+            && (rail.groups.iter().flatten().any(|e| e.id.0 == h && e.id.valid())
+                || rail.direct.as_ref().is_some_and(|d|d.prior_foreground(h)))
+    })))
+}
+
 pub(crate) fn cancel_switch_for(h: HWND) {
     with_rails_mut(|rail| {
         if rail.direct.as_ref().is_some_and(|s| s.target.0 == h) {
             rail.cancel_direct();
+        }
+        if rail.groups.first().is_some_and(|g|g.iter().any(|e|e.id.0 == h)) {
+            // A click on the already restored owner starts a real minimize.
+            // A late landing fade must never cover that new motion.
+            if rail.flight.as_ref().is_some_and(|f|f.pending.is_none()) {
+                rail.flight = None;
+                rail.spare = None;
+                cancel(rail.host, MOTION);
+                rail.release_idle_surfaces();
+            }
+            rail.follow = None;
+            cancel(rail.host, FOLLOW);
         }
     });
 }

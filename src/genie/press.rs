@@ -86,6 +86,7 @@ impl Genie {
             || crate::game::on_game_display(h)
             || crate::fullscreen_rect(h).is_some()
             || crate::stage::parked(h)
+            || crate::stage::reselecting(h)
         {
             return;
         }

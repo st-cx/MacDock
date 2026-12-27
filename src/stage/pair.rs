@@ -473,7 +473,7 @@ mod tests {
                     if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {
                         assert_eq!(p, Some(point));
                     }
-                    super::super::event(h, m, w, p);
+                    super::super::event(h, m, w, p, None);
                 }
             }
         }

@@ -132,7 +132,7 @@ impl Drop for Scene {
         crate::EVENTS.take();
     }
 }
-fn click_card(r: &mut Rail) -> Id {
+fn clickable(r: &Rail) -> (POINT,Id) {
     let (p, i) = (0..r.visible)
         .map(|offset| (offset + 1) % r.visible)
         .find_map(|i| {
@@ -149,7 +149,10 @@ fn click_card(r: &mut Rail) -> Id {
                 r.open, r.closing, r.visible, r.reveal.v, r.rows.offset, r.rows.opacity
             )
         });
-    let selected = r.rows.ids[i].unwrap();
+    (p, r.rows.ids[i].unwrap())
+}
+fn click_card(r: &mut Rail) -> Id {
+    let (p,selected) = clickable(r);
     r.event_at(WM_LBUTTONDOWN, 0, p);
     r.event_at(WM_LBUTTONUP, 0, p);
     assert_eq!(r.pending(), Some(selected));
@@ -993,4 +996,92 @@ fn rail_landing_waits_for_opaque_and_painted_content() {
     }
     check_active(&r, target);
     scene.reset(r);
+}
+
+fn footprint() -> (usize, usize, usize) {
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(h: isize, ptr: *mut usize, len: u32) -> i32;
+    }
+    let mut counters = [0usize; 12];
+    let len = std::mem::size_of_val(&counters) as u32;
+    assert_ne!(unsafe {GetProcessMemoryInfo(-1,counters.as_mut_ptr(),len)},0);
+    (counters[2]>>10,counters[9]>>10,counters[10]>>10)
+}
+
+#[test]
+#[ignore = "private Win32 desktop, actual rail dispatch with interrupted QHD Dock gestures"]
+fn user_alternates_rail_and_dock_without_parallel_overlays() {
+    crate::desktop_tests::resource_test("stage::stress::user_alternates_rail_and_dock_without_parallel_overlays", || {
+        let _desktop = crate::desktop_tests::Desktop::isolated();
+        let scene = Scene::new();
+        let mut genie = crate::genie::Genie::new();
+        let mut img = tiny_skia::Pixmap::new(2560,1392).unwrap();
+        img.fill(tiny_skia::Color::from_rgba8(54,156,94,255));
+        let tile = std::sync::Arc::new(img);
+        let mut peak = footprint();
+        let mut timings = Vec::new();
+        let mut initial = (0,0);
+        let mut track = || {
+            let (ws, private, pws) = footprint();
+            peak = (peak.0.max(ws),peak.1.max(private),peak.2.max(pws));
+        };
+        let runs = if cfg!(debug_assertions) {2} else {5};
+        for run in 0..runs {
+            let mut r = scene.open();
+            if run == 1 { initial = resources(); }
+            for j in 0..6 {
+                let restore = j%2 == 0;
+                genie.burst_play(&tile,restore);
+                genie.burst_advance(Duration::from_millis(12));
+                track();
+                let host = r.host;
+                let (pt, selected) = clickable(&r);
+                let original = r.groups[0][0].id;
+                RAILS.set(vec![r]);
+                event(host,WM_MOUSEMOVE,0,Some(pt),Some(&mut genie));
+                event(host,WM_LBUTTONDOWN,0,Some(pt),Some(&mut genie));
+                assert!(genie.busy(),"hover or press cancelled a live gesture");
+                let now = Instant::now();
+                event(host,WM_LBUTTONUP,0,Some(pt),Some(&mut genie));
+                timings.push(now.elapsed().as_secs_f64()*1e3);
+                assert!(!genie.busy(),"rail and Dock both own an animation");
+                assert_eq!(std::sync::Arc::strong_count(&tile),1,"old large screenshot still held");
+                assert!(reselecting(original.0));
+                r = RAILS.take().pop().unwrap();
+                assert_eq!(r.pending(), Some(selected));
+                advance(&mut r,21);
+                // Interrupt once during travel, once during destination handoff.
+                if j%2 != 0 { advance(&mut r,330); advance(&mut r,14); }
+                track();
+                let desired = r.groups.iter().flatten()
+                    .find(|e|e.id!=original && e.id!=selected && e.id.marked()).unwrap().id;
+                RAILS.set(vec![r]);
+                assert!(activate_from_dock(desired.0));
+                genie.yield_to_switch(desired.0);
+                r = RAILS.take().pop().unwrap();
+                assert!(r.flight.is_none() && !genie.busy());
+                pump();
+                for _ in 0..24 {
+                    r.direct_tick(desired.0);
+                    advance(&mut r,17);
+                    track();
+                }
+                assert!(r.direct.is_none());
+                assert_eq!(r.groups[0][0].id,desired);
+                if j==5 {
+                    for _ in 0..40 {advance(&mut r,17);}
+                    check_active(&r,desired);
+                }
+            }
+            if run > 0 {
+                let after = resources();
+                assert!(after.0<=initial.0+8 && after.1<=initial.1+4,"GDI/USER {initial:?} -> {after:?}");
+            }
+            scene.reset(r);
+            println!("mixed run {run} end KiB (WS, private commit, private WS) {:?}",footprint());
+        }
+        println!("mixed QHD peak KiB (WS, private commit, private WS) {peak:?}, selection {}",summary(&mut timings));
+        genie.burst_close();
+    });
 }

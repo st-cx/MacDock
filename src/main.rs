@@ -307,7 +307,7 @@ impl App {
                 if self.genie.as_mut().is_some_and(|g| g.reverse_click(&[front])) {
                     return true;
                 }
-                if active {
+                if active && !stage::reselecting(front) {
                     stage::cancel_switch_for(front);
                     return self.act(Act::Minimize {fg:front, wins:vec![front]},source);
                 }
@@ -897,7 +897,7 @@ impl App {
                 return keep;
             }
             Ev::Stage(h,msg,wp,_) if stage::geometry(h,msg,wp)=>self.update_fullscreen(),
-            Ev::Stage(h,msg,wp,p)=>stage::event(h,msg,wp,p),
+            Ev::Stage(h,msg,wp,p)=>stage::event(h,msg,wp,p,self.genie.as_mut()),
             Ev::Foreground(h) => {
                 shell::observe_placement(HWND(h as *mut _));
                 stage::foreground(HWND(h as *mut _));

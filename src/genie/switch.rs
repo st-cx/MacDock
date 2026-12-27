@@ -366,6 +366,20 @@ impl Genie {
         self.finish_dissolve(None);
     }
 
+    /// A rail press already submitted its own surface. Never stack another
+    /// cover over it, revive discarded commands or keep an unused capture.
+    pub(crate) fn yield_to_stage(&mut self) {
+        self.capture = None;
+        self.pending = None;
+        unsafe { let _ = KillTimer(self.hwnd, TIMER_PENDING); }
+        if self.cover.is_some() { self.hide_overlay(); }
+        self.cancel_obsolete();
+        // A visible foreground can be sampled again. Keep genuine minimize
+        // snapshots so reversing a window still has its exact pixels.
+        self.snaps.retain(|&key, s| s.minimized ||
+            (s.pid != 0 && s.img.data().len() <= SNAP_BYTES_ON_SCREEN && shell::window_pid(hwnd_of(key)) == s.pid));
+    }
+
     pub(crate) fn yield_to_switch(&mut self, target: HWND) {
         self.intent = claim();
         let previous = self.cover.take();
