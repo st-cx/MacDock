@@ -75,7 +75,7 @@ pub(super) fn matches(rect: R, r: RECT) -> bool {
         )
 }
 impl Genie {
-    pub(super) fn new_capture(&self, h: HWND, wins: &[HWND], icon: R, pour: Pour) -> Option<Click> {
+    pub(super) fn new_capture(&mut self, h: HWND, wins: &[HWND], icon: R, pour: Pour) -> Option<Click> {
         let pid = shell::window_pid(h);
         if pid == 0 || pid == std::process::id() || unsafe { GetForegroundWindow() } != h {
             return None;
@@ -103,6 +103,11 @@ impl Genie {
             return None;
         }
         let permit = Permit::take()?;
+        // Release stale pixels before the worker allocates its DIB and output.
+        // A recent image remains available if the worker misses CLICK_WAIT.
+        if !has_full {
+            self.retire_before_capture(h, pid, Instant::now(), source::CAPTURE_LIMIT);
+        }
         let (tx, rx) = sync_channel(1);
 
         let started = Instant::now();

@@ -1009,16 +1009,7 @@ fn rail_landing_waits_for_opaque_and_painted_content() {
     scene.reset(r);
 }
 
-fn footprint() -> (usize, usize, usize) {
-    #[link(name = "psapi")]
-    unsafe extern "system" {
-        fn GetProcessMemoryInfo(h: isize, ptr: *mut usize, len: u32) -> i32;
-    }
-    let mut counters = [0usize; 12];
-    let len = std::mem::size_of_val(&counters) as u32;
-    assert_ne!(unsafe {GetProcessMemoryInfo(-1,counters.as_mut_ptr(),len)},0);
-    (counters[2]>>10,counters[9]>>10,counters[10]>>10)
-}
+use crate::desktop_tests::footprint;
 
 #[test]
 #[ignore = "private Win32 desktop, actual rail dispatch with interrupted QHD Dock gestures"]

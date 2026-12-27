@@ -1791,7 +1791,8 @@ impl Genie {
         if pid==0{return;}
         if self.snaps.get(&(h.0 as isize)).is_some_and(|s|
             s.pid==pid && !s.cold && (s.rect.x,s.rect.y,s.rect.w,s.rect.h)==(rect.x,rect.y,rect.w,rect.h)
-                && s.at.elapsed()<Duration::from_secs(6)) {return;}
+                && s.at.elapsed()<source::REAR_LIMIT) {return;}
+        self.retire_before_capture(h, pid, Instant::now(), source::REAR_LIMIT);
         let slot = Arc::new(Mutex::new(None));
         let out = Arc::downgrade(&slot);
         self.capture_id = self.capture_id.wrapping_add(1);
@@ -2636,15 +2637,8 @@ impl Genie {
                         crate::gfx::release_idle_device();
                     }
                     let pressure=under_memory_pressure();
-                    // Keep the current foreground and recent full-resolution frames. Cold
-                    // minimized frames retain a smaller in-memory copy even on disk failure.
-                    self.snaps.retain(|&k,s| {
-                        let win=hwnd_of(k);
-                        let ttl=if pressure { 2 } else if idle { 3 } else { 6 };
-                        s.pid!=0 && shell::window_pid(win)==s.pid &&
-                            ((!idle && win==h) || unsafe {IsIconic(win).as_bool()} ||
-                            s.at.elapsed()<Duration::from_secs(ttl))
-                    });
+                    // Typing in a restored window must not pin a full-size image indefinitely.
+                    self.sweep_previews(h, Instant::now(), idle, pressure);
                     // Revisit completed asynchronous writes even if no further
                     // windows have been minimized since the previous animation.
                     if self.snaps.len() > 1 { self.prune(); }

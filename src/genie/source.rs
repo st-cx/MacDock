@@ -41,7 +41,58 @@ fn fallback_waits_out_a_switch_burst_but_not_normal_window_movement() {
     assert_eq!(pace.deadline(at + QUIET), at + QUIET + SETTLE);
 }
 
-const REAR_LIMIT: Duration = Duration::from_secs(6);
+pub(super) const REAR_LIMIT: Duration = Duration::from_secs(6);
+
+// A freshly restored window keeps its exact image for a quick reversal.
+// A new foreground capture can retire it once even a timed-out click
+// couldn't use it. Without a click, keep the longer rear-window lifetime.
+impl Snap {
+    fn expired_large_preview(&self, now: Instant, limit: Duration) -> bool {
+        !self.minimized
+            && !self.cold
+            && self.img.data().len() > SNAP_BYTES_ON_SCREEN
+            && now.saturating_duration_since(self.at) > limit
+    }
+}
+
+impl Genie {
+    pub(super) fn retire_before_capture(
+        &mut self,
+        h: HWND,
+        pid: u32,
+        now: Instant,
+        limit: Duration,
+    ) {
+        let key = h.0 as isize;
+        let Some(s) = self.snaps.get(&key) else {
+            return;
+        };
+        if s.pid == pid
+            && s.expired_large_preview(now, limit)
+            && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
+        {
+            self.snaps.remove(&key);
+        }
+    }
+
+    pub(super) fn sweep_previews(&mut self, front: HWND, now: Instant, idle: bool, pressure: bool) {
+        let ttl = if pressure {
+            Duration::from_secs(2)
+        } else if idle {
+            Duration::from_secs(3)
+        } else {
+            REAR_LIMIT
+        };
+        self.snaps.retain(|&key, s| {
+            let win = hwnd_of(key);
+            s.pid != 0
+                && shell::window_pid(win) == s.pid
+                && (now.saturating_duration_since(s.at) < ttl
+                    || (!idle && win == front && !s.expired_large_preview(now, REAR_LIMIT))
+                    || unsafe { IsIconic(win).as_bool() })
+        });
+    }
+}
 
 pub(super) fn proportional(img: &Pixmap, rect: R) -> bool {
     // Scaled previews round their dimensions independently, by up to one
@@ -135,6 +186,171 @@ pub(super) fn screen(h: HWND, pid: u32, rect: RECT, limit: i32) -> Option<Pixmap
 mod tests {
     use super::*;
     use windows::Win32::Foundation::COLORREF;
+
+    #[test]
+    fn large_preview_expires_only_after_its_last_fallback() {
+        let at = Instant::now();
+        let mut s = Snap {
+            pid: 1,
+            minimized: false,
+            cold: false,
+            at,
+            rect: R {
+                x: 0.,
+                y: 0.,
+                w: 2560.,
+                h: 1440.,
+            },
+            img: Arc::new(Pixmap::new(2560, 1440).unwrap()),
+        };
+        for ms in [0, 85, 115, 175, 449, 450] {
+            assert!(!s.expired_large_preview(at + Duration::from_millis(ms), CAPTURE_LIMIT));
+        }
+        let expired = at + CAPTURE_LIMIT + Duration::from_millis(1);
+        assert!(s.expired_large_preview(expired, CAPTURE_LIMIT));
+        assert!(!s.expired_large_preview(expired, REAR_LIMIT));
+        assert!(!s.expired_large_preview(at + REAR_LIMIT, REAR_LIMIT));
+        let later = at + REAR_LIMIT + Duration::from_secs(1);
+        assert!(s.expired_large_preview(later, REAR_LIMIT));
+        s.minimized = true;
+        assert!(!s.expired_large_preview(later, CAPTURE_LIMIT));
+        s.minimized = false;
+        s.img = Arc::new(Pixmap::new(1536, 1024).unwrap());
+        assert_eq!(s.img.data().len(), SNAP_BYTES_ON_SCREEN);
+        assert!(!s.expired_large_preview(later, CAPTURE_LIMIT));
+    }
+
+    #[test]
+    #[ignore = "private desktop, synthetic QHD pixels only, no screen reads or input"]
+    fn qhd_replacement_drops_stale_pixels_before_new_capture() {
+        qhd_replacement(true);
+    }
+
+    #[test]
+    #[ignore = "private desktop, synthetic control holding the previous QHD cache until insert"]
+    fn qhd_replacement_control_retains_previous_until_insert() {
+        qhd_replacement(false);
+    }
+
+    fn qhd_replacement(retire: bool) {
+        let _desktop = crate::desktop_tests::Desktop::isolated();
+        let mut g = Genie::new();
+        g.gpu_tried = true;
+        let h = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("QHD cache fixture"),
+                WS_POPUP,
+                0,
+                0,
+                2560,
+                1440,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+        let key = h.0 as isize;
+        let pid = std::process::id();
+        let rect = R {
+            x: 0.,
+            y: 0.,
+            w: 2560.,
+            h: 1440.,
+        };
+        let icon = R {
+            x: 1250.,
+            y: 1350.,
+            w: 72.,
+            h: 72.,
+        };
+        let mut image = Pixmap::new(2560, 1440).unwrap();
+        image.fill(tiny_skia::Color::WHITE);
+        let bytes = image.data().len();
+        assert_eq!(bytes, 14_745_600);
+        assert!(g.play(
+            key,
+            Arc::new(image),
+            rect,
+            icon,
+            true,
+            Then::Nothing,
+            Then::Nothing,
+            Pour::Down
+        ));
+        g.finish_dissolve(None);
+        let at = g.snaps[&key].at;
+        let old = Arc::downgrade(&g.snaps[&key].img);
+        g.retire_before_capture(h, pid, at + CAPTURE_LIMIT, CAPTURE_LIMIT);
+        g.retire_before_capture(h, pid ^ 1, at + REAR_LIMIT, CAPTURE_LIMIT);
+        g.sweep_previews(h, at + REAR_LIMIT, false, false);
+        assert_eq!(old.strong_count(), 1);
+        g.sweep_previews(h, at + REAR_LIMIT + Duration::from_millis(1), false, false);
+        assert!(
+            old.upgrade().is_none(),
+            "active foreground kept an expired QHD frame"
+        );
+
+        // Use the real DIB-to-Pixmap conversion on generated pixels. This
+        // measures live source bytes, not process working set or GPU memory.
+        let mut seed = Pixmap::new(2560, 1440).unwrap();
+        seed.fill(tiny_skia::Color::BLACK);
+        g.store(key, seed, rect);
+        let mut peak = 0;
+        let mut high = (0, 0, 0);
+        for value in 1..=8u8 {
+            let s = &g.snaps[&key];
+            let old = Arc::downgrade(&s.img);
+            let next = s.at + CAPTURE_LIMIT + Duration::from_millis(1);
+            if retire {
+                g.retire_before_capture(h, pid, next, CAPTURE_LIMIT);
+            }
+            assert_eq!(old.strong_count(), usize::from(!retire));
+            let mut dib = Surface::new(2560, 1440).unwrap();
+            dib.bytes().fill(value);
+            let frame = Pixmap::from_vec(
+                opaque_copy(dib.bytes()),
+                IntSize::from_wh(2560, 1440).unwrap(),
+            )
+            .unwrap();
+            let cache: usize = g.snaps.values().map(|s| s.img.data().len()).sum();
+            peak = peak.max(cache + dib.bytes().len() + frame.data().len());
+            let (ws, commit, private) = crate::desktop_tests::footprint();
+            high = (high.0.max(ws), high.1.max(commit), high.2.max(private));
+            drop(dib);
+            assert_eq!(frame.data()[..4], [value, value, value, 255]);
+            g.store(key, frame, rect);
+        }
+        assert_eq!(peak, (2 + usize::from(!retire)) * bytes);
+        println!("QHD 8 replacements retire={retire} pixels_bytes={peak} peak_KiB_ws_commit_pws={high:?}");
+        let at = g.snaps[&key].at + Duration::from_secs(10);
+        // Preserve both a native minimize and a committed minimize whose
+        // asynchronous window-state notification has not arrived yet.
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+        }
+        assert!(unsafe { IsIconic(h) }.as_bool());
+        g.retire_before_capture(h, pid, at, CAPTURE_LIMIT);
+        g.sweep_previews(h, at, true, true);
+        assert_eq!(g.snaps[&key].img.data().len(), bytes);
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+        g.snaps.get_mut(&key).unwrap().minimized = true;
+        g.retire_before_capture(h, pid, at, CAPTURE_LIMIT);
+        assert_eq!(g.snaps[&key].img.data().len(), bytes);
+        g.snaps.clear();
+        g.burst_close();
+        unsafe {
+            DestroyWindow(h).unwrap();
+        }
+    }
 
     #[test]
     fn foreground_copy_rejects_changed_owners_and_preserves_green_pages() {

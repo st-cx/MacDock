@@ -11,6 +11,18 @@ use windows::{
     },
 };
 
+/// Resident set, private commit and private resident set, in KiB on x64.
+pub(crate) fn footprint() -> (usize, usize, usize) {
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(h: isize, ptr: *mut usize, len: u32) -> i32;
+    }
+    let mut counters = [0usize; 12];
+    let len = std::mem::size_of_val(&counters) as u32;
+    assert_ne!(unsafe {GetProcessMemoryInfo(-1,counters.as_mut_ptr(),len)},0);
+    (counters[2]>>10,counters[9]>>10,counters[10]>>10)
+}
+
 /// GetGuiResources is per process, even on an isolated desktop. Keep other
 /// tests and their worker threads out of the delta without relaxing the limit.
 /// The child executes this same test with the same cycle count and assertions.
