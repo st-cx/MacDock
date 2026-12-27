@@ -72,8 +72,17 @@ impl Switcher {
         };
         let (px, _, pw, _) = self.panel();
         let s = self.s;
+        // Keep a new label under its owner even on a whole-row jump.
+        // Let it drift the last fraction of a cell together with the glass.
+        let anchor = if self.slide.is_some_and(|g| g.pointer) {
+            let to = self.cell_origin(self.sel).0;
+            let limit = 0.14 * self.cell;
+            to + (sx - to).clamp(-limit, limit)
+        } else {
+            sx
+        };
         let x = name_x(
-            sx + self.cell / 2.,
+            anchor + self.cell / 2.,
             t.width() as f32,
             px,
             pw - if self.search { 28. * s } else { 0. },
@@ -166,9 +175,12 @@ impl Switcher {
         ))
     }
 
-    /// The pointer has already travelled to the destination. Replaying that path
-    /// after the event creates a long tail, especially on quick reversals.
+    /// Commit the hit immediately, but keep the glass and icon zoom in motion.
     pub(super) fn point_to(&mut self, pointer: (i32, i32)) -> bool {
+        self.point_at(pointer, Instant::now(), crate::flyout::motion())
+    }
+
+    pub(super) fn point_at(&mut self, pointer: (i32, i32), now: Instant, motion: bool) -> bool {
         if !self.shown || self.pointer == Some(pointer) {
             return false;
         }
@@ -177,11 +189,17 @@ impl Switcher {
         let Some(i) = self.cell_at(x, y) else {
             return false;
         };
-        if self.sel == i && self.slide.is_none() && self.shown_at.is_none() {
-            return false;
+        if self.sel == i {
+            return false; // no restart for motion within the same tile
         }
-        self.shown_at = None;
-        self.slide = None;
+        self.slide = if motion {
+            let turning = self.slide.is_some_and(|g| g.progress(now) < 1.);
+            let (from, to) = (self.highlight_x(now), self.cell_origin(i).0);
+            ((to - from).abs() > 0.01).then(|| Glide::pointer(from, to, self.cell, now, turning))
+        } else {
+            self.shown_at = None;
+            None
+        };
         self.sel = i;
         true
     }

@@ -47,7 +47,38 @@ const RADIUS: f32 = 26.0;
 const MARGIN: f32 = 40.0; // shadow room around the panel
 const SHOW_DELAY_MS: u32 = 68; // a quicker Alt+Tab tap switches without flashing the panel
 const FADE_MS: f32 = 110.0; // the panel fades in
-const SLIDE_MS: f32 = 78.0; // keyboard only; pointer changes always snap
+const SLIDE_MS: f32 = 78.0; // keyboard and single-cell mouse moves
+#[derive(Clone, Copy)]
+struct Glide {
+    from: f32,
+    at: Instant,
+    pointer: bool,
+    ms: f32,
+}
+
+impl Glide {
+    fn key(from: f32, at: Instant) -> Self {
+        Self { from, at, pointer: false, ms: SLIDE_MS }
+    }
+    fn pointer(from: f32, to: f32, cell: f32, at: Instant, turning: bool) -> Self {
+        // Give adjacent icons a full glide. A long jump or quick reversal
+        // must not spend the next 78 ms replaying old hover targets.
+        let cells = ((to - from).abs() / cell.max(1.) - 1.).clamp(0., 4.);
+        let ms = (SLIDE_MS - 5. * cells).min(if turning { 56. } else { SLIDE_MS });
+        Self { from, at, pointer: true, ms }
+    }
+    fn progress(self, now: Instant) -> f32 {
+        (now.saturating_duration_since(self.at).as_secs_f32() * 1000. / self.ms).min(1.)
+    }
+    fn sample(self, now: Instant, to: f32) -> f32 {
+        let t = self.progress(now);
+        if t >= 1. {return to;}
+        // Pointer input needs a non-zero initial velocity on the very first
+        // refresh, even when a new event interrupts the previous curve.
+        let f = if self.pointer { 1. - (1. - t).powi(3) } else { ease_out(t) };
+        self.from + (to - self.from) * f
+    }
+}
 const GLASS_WAIT: Duration = Duration::from_millis(8); // then the panel shows on plain glass rather than wait on
 const ICON_CACHE: usize = 48; // icons kept, apps no longer running included, before the cache is trimmed
 
@@ -327,7 +358,7 @@ struct Switcher {
     frame: Option<redraw::Frame>,
     pointer: Option<(i32,i32)>,
     shown_at: Option<Instant>,                    // fading in since
-    slide: Option<(f32, Instant)>,                // the selection gliding from this x since
+    slide: Option<Glide>,                // the selection gliding from this x since
     vdm: Option<IVirtualDesktopManager>, // None if COM has no virtual desktops: every window is taken as on this one
     mon: isize, // HMONITOR the switcher opens on, picked per Alt+Tab
     this_screen: bool, // list only the windows on `mon`
@@ -710,13 +741,7 @@ impl Switcher {
     /// The selection square's x: gliding from where it was towards the selected cell.
     fn highlight_x(&self, now: Instant) -> f32 {
         let to = self.cell_origin(self.sel).0;
-        match self.slide {
-            Some((from, at)) => {
-                let t = (now - at).as_secs_f32() * 1000.0 / SLIDE_MS;
-                if t >= 1.0 { to } else { from + (to - from) * ease_out(t) }
-            }
-            None => to,
-        }
+        self.slide.map_or(to, |g|g.sample(now,to))
     }
 
     fn alpha(&self, now: Instant) -> u8 {
@@ -731,7 +756,7 @@ impl Switcher {
 
     fn animating(&self, now: Instant) -> bool {
         let busy = |at: Instant, ms: f32| (now - at).as_secs_f32() * 1000.0 < ms;
-        self.shown_at.is_some_and(|at| busy(at, FADE_MS)) || self.slide.is_some_and(|(_, at)| busy(at, SLIDE_MS))
+        self.shown_at.is_some_and(|at| busy(at, FADE_MS)) || self.slide.is_some_and(|g|g.progress(now) < 1.)
     }
 
     /// The selected app's name, made once per selection (and panel width) rather than every frame. With one
@@ -769,7 +794,19 @@ impl Switcher {
         let inset = cell * CELL_PAD / (ICON + 2.0 * CELL_PAD);
         let target = cell - 2.0 * inset;
         let sx = self.highlight_x(now);
-        let sy = self.cell_origin(self.sel).1;
+        let (tx, sy) = self.cell_origin(self.sel);
+        // A soft pool of light marks the actual target on the input frame.
+        // It merges continuously into the travelling glass, including when
+        // the pointer reverses direction in the middle of a glide.
+        let lead = if self.slide.is_some_and(|g|g.pointer) {
+            ((tx - sx).abs()/cell.max(1.)).min(1.)
+        } else { 0. };
+        if lead > 0.01 {
+            if let Some(p) = gfx::rrect(tx+2.*s,sy+2.*s,cell-4.*s,cell-4.*s,20.*cell/(ICON+2.*CELL_PAD)) {
+                pm.fill_path(&p, &paint((214,236,255),(30.*lead).round() as u8),
+                    FillRule::Winding, Transform::identity(), None);
+            }
+        }
         if let Some(p) = gfx::rrect(sx + 2.0 * s, sy + 2.0 * s, cell - 4.0 * s, cell - 4.0 * s, 20.0 * s * cell / ((ICON + 2.0 * CELL_PAD) * s)) {
             pm.fill_path(&p, &paint((222,238,255), 0x45), FillRule::Winding, Transform::identity(), None);
             pm.stroke_path(&p,&paint((255,255,255),105),&tiny_skia::Stroke{width:s,..Default::default()},Transform::identity(),None);
@@ -779,7 +816,7 @@ impl Switcher {
             if !damage.cell(i,cx,cell){continue;}
             match self.icons.get(&a.icon).and_then(|ic| ic.pm.as_ref()) {
                 Some(ic) => {
-                    let proximity=(1.-((cx-sx)/cell).abs()).max(0.);
+                    let proximity=(1.-((cx-sx)/cell).abs()).max(0.) + if i==self.sel {0.39*lead} else {0.};
                     let k = target*(0.94+0.12*proximity) / ic.width().max(ic.height()) as f32;
                     let (iw, ih) = (ic.width() as f32 * k, ic.height() as f32 * k);
                     let (x, y) = (cx + (cell - iw) / 2.0, cy + (cell - ih) / 2.0);
@@ -991,7 +1028,7 @@ impl Switcher {
         }
         let now = Instant::now();
         if self.shown {self.pointer=self.local_pointer();}
-        self.slide = (self.shown && crate::flyout::motion()).then(|| (self.highlight_x(now), now));
+        self.slide = (self.shown && crate::flyout::motion()).then(|| Glide::key(self.highlight_x(now), now));
         self.sel = i;
         let before = self.first;
         self.reveal();
@@ -1353,7 +1390,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_SW_FRAME => {
             FRAME_QUEUED.store(false, Ordering::Relaxed);
-            if ANIMATING.load(Ordering::Relaxed){with(|s| s.render());}
+            if ANIMATING.load(Ordering::Relaxed) {
+                with(|s| {
+                    // WM_MOUSEMOVE can sit behind posted animation messages.
+                    // Sample once per frame without stealing a keyboard choice.
+                    if s.shown && s.pressed.is_none() {
+                        if let Some(p) = s.local_pointer() { s.point_to(p); }
+                    }
+                    s.render();
+                });
+            }
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_PREP => {
@@ -1384,7 +1430,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
             let p=(lp.0 as i16 as i32, (lp.0>>16) as i16 as i32);
-            with(|s| {if s.point_to(p){s.render();}});
+            with(|s| {
+                let latest = s.local_pointer().unwrap_or(p);
+                if s.point_to(latest) {s.render();}
+            });
             return LRESULT(0);
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP => {
@@ -1657,7 +1706,7 @@ mod tests {
             assert_eq!(sw.close_at(x+sw.cell/2., y+sw.cell/2.), None);
         }
         let now = Instant::now();
-        sw.slide = Some((sw.cell_origin(0).0, now - Duration::from_millis(30)));
+        sw.slide = Some(Glide::pointer(sw.cell_origin(0).0,sw.cell_origin(2).0,sw.cell,now - Duration::from_millis(16),false));
         sw.sel = 2;
         for (file, slide) in [("switcher_glide", sw.slide), ("switcher", None)] {
             sw.slide = slide;
