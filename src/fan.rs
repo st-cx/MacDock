@@ -20,6 +20,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{self, Font, Surface};
+mod frame;
+#[cfg(test)]
+mod fixture;
+use frame::{make_framed, picture_slot};
 
 /// What the dock asks the fan to show.
 pub struct Request {
@@ -49,20 +53,20 @@ const WM_FAN_HIDE: u32 = WM_APP + 2;
 // DIPs
 const CARD_W: f32 = 232.0;
 const RADIUS: f32 = 640.0; // of the arc the cards' bottoms sit on
-const MAX_STEP: f32 = 12.0; // degrees between two cards
+const MAX_STEP: f32 = 12.0; // degrees in a group of three or more
 const MAX_SPREAD: f32 = 64.0; // degrees from the first card to the last
 const GAP: f32 = 18.0; // lowest card corner to the top of the icon
 const LIFT: f32 = 30.0; // a hovered card moves out of the hand this far
 const MARGIN: f32 = 44.0; // room for shadows and the lift around the cards
 const CORNER: f32 = 12.0;
-const MAX_CARDS: usize = 9;
+pub(crate) const MAX_CARDS: usize = 9;
 const OPEN_SECS: f32 = 0.26;
 const LINGER_SECS: f32 = 0.28; // off the fan this long and it closes
 
 static HWND_FAN: AtomicIsize = AtomicIsize::new(0);
 static OPEN: AtomicBool = AtomicBool::new(false);
 static KEY: Mutex<String> = Mutex::new(String::new());
-static PENDING: Mutex<Option<(usize, Request)>> = Mutex::new(None);
+static PENDING: Mutex<Option<(usize, Request, bool)>> = Mutex::new(None);
 static REVISION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn post(msg: u32, revision: usize) {
@@ -75,14 +79,14 @@ fn post(msg: u32, revision: usize) {
 }
 
 /// Fan out this app's windows (replaces a fan already up).
-pub fn show(r: Request) {
+pub fn show(r: Request, framed: bool) {
     if HWND_FAN.load(Ordering::Relaxed) == 0 {
         return;
     }
     *KEY.lock().unwrap() = r.key.clone();
     let mut pending = PENDING.lock().unwrap();
     let revision = REVISION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    *pending = Some((revision,r));
+    *pending = Some((revision,r,framed));
     OPEN.store(true, Ordering::Release);
     post(WM_FAN_SHOW, revision);
 }
@@ -147,6 +151,8 @@ struct Fan {
     side: i8,
     surface: Option<Surface>,
     drawn: bool,
+    // Positive pitch places upright, framed cards along a shallow arc.
+    pitch: f32,
 }
 
 thread_local! {
@@ -171,7 +177,8 @@ fn angles(n: usize) -> Vec<f32> {
     if n < 2 {
         return vec![0.0; n];
     }
-    let step = MAX_STEP.min(MAX_SPREAD / (n - 1) as f32);
+    // Keep a short caption on the rear card clear of the front corner.
+    let step = if n == 2 { 15.0 } else { MAX_STEP.min(MAX_SPREAD / (n - 1) as f32) };
     (0..n).map(|i| (i as f32 - (n - 1) as f32 / 2.0) * step).collect()
 }
 
@@ -215,44 +222,21 @@ fn cover_rect(p: &Pose, w:f32, h:f32) -> RECT {
     }
 }
 
-// Inscribe an upright preview into the moving card above its title. Use
-// the actual transformed axes. A monitor mounted vertically can have
-// the fan open to either side and a portrait source should stay upright.
-fn picture_slot(p:Pose,w:f32,h:f32,s:f32,src:(i32,i32),covers:&[RECT])->Option<RECT>{
-    let mut center=Point::from_xy(w*0.5, (h-22.*s)*0.5);
-    transform(&p,w,h).map_points(std::slice::from_mut(&mut center));
-    let (sn,cs)=p.angle.to_radians().sin_cos();
-    let (sw,sh)=(src.0 as f32,src.1 as f32);
-    if sw<=0. || sh<=0. || p.scale<=0. {return None;}
-    let room_w=(w-16.*s)*p.scale;
-    let room_h=(h-38.*s)*p.scale;
-    let k=(room_w/(sw*cs.abs()+sh*sn.abs())).min(room_h/(sh*cs.abs()+sw*sn.abs()));
-    if k<=0. {return None;}
-    let mut r=RECT{
-        left:(center.x-sw*k/2.).ceil() as i32, right:(center.x+sw*k/2.).floor() as i32,
-        top:(center.y-sh*k/2.).ceil() as i32, bottom:(center.y+sh*k/2.).floor() as i32,
-    };
-    let fit=|b:RECT| ((b.right-b.left) as f32/sw).min((b.bottom-b.top) as f32/sh);
-    for &b in covers {
-        if b.left>=r.right || b.right<=r.left || b.top>=r.bottom || b.bottom<=r.top {continue;}
-        r=[RECT{right:b.left,..r},RECT{left:b.right,..r},RECT{bottom:b.top,..r},RECT{top:b.bottom,..r}]
-            .into_iter().max_by(|a,b|fit(*a).total_cmp(&fit(*b)))?;
-    }
-    let k=fit(r);
-    let (dx,dy)=((sw*k).floor() as i32,(sh*k).floor() as i32);
-    if dx<4 || dy<4 {return None;}
-    let left=r.left+(r.right-r.left-dx)/2;
-    let top=r.top+(r.bottom-r.top-dy)/2;
-    Some(RECT{left,top,right:left+dx,bottom:top+dy})
-}
-
 // A hung PrintWindow call can outlive a hover. Bound workers across requests,
 // process the front windows first and let late cards use the app icon.
 fn pictures(wins: &[(isize, u32, String)], scale: f32, revision: usize) -> Vec<Option<Pixmap>> {
     let edge = (2. * CARD_W * scale).round().clamp(320., 1536.) as u32;
-    collect_current(wins, std::time::Duration::from_millis(170),
-        move || REVISION.load(Ordering::Acquire) == revision,
-        move |h| crate::genie::window_picture(HWND(h as *mut _),edge))
+    let current = move || REVISION.load(Ordering::Acquire) == revision;
+    let budget = std::time::Duration::from_millis(170);
+    let deadline = Instant::now() + budget;
+    let mut pics = collect_current(wins, budget, current,
+        move |h| crate::genie::window_picture(HWND(h as *mut _),edge));
+    if pics.iter().any(Option::is_none) && current() {
+        let sources: Vec<_> = wins.iter().map(|w| (w.0,w.1)).collect();
+        crate::backdrop::card_sheet::fill(&sources, &mut pics,
+            (CARD_W * scale).round() as u32, deadline, current);
+    }
+    pics
 }
 
 #[cfg(test)]
@@ -386,13 +370,18 @@ fn make_card(pic: Option<Pixmap>, icon: Option<&Pixmap>, title: &str, s: f32) ->
         }
     }
     // title on a dark fade
-    let fade = 44.0 * s;
+    let fade = (52.0 * s).min(ch * 0.48);
     if let (Some(rect), Some(shader)) = (
         Rect::from_xywh(0.0, ch - fade, cw, fade),
         LinearGradient::new(
             Point::from_xy(0.0, ch - fade),
             Point::from_xy(0.0, ch),
-            vec![GradientStop::new(0.0, Color::from_rgba8(0, 0, 0, 0)), GradientStop::new(1.0, Color::from_rgba8(0, 0, 0, 0xC0))],
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(0, 0, 0, 0)),
+                GradientStop::new(0.23, Color::from_rgba8(0, 0, 0, 24)),
+                GradientStop::new(0.67, Color::from_rgba8(0, 0, 0, 160)),
+                GradientStop::new(1.0, Color::from_rgba8(0, 0, 0, 211)),
+            ],
             SpreadMode::Pad,
             Transform::identity(),
         ),
@@ -426,11 +415,27 @@ impl Fan {
         (c.img.width() as f32, c.img.height() as f32)
     }
 
+    fn at_rest(&self,i:usize,pivot:(f32,f32),lift:f32)->Pose {
+        if self.pitch <= 0. {
+            return pose_on_arc(pivot,RADIUS*self.s,self.cards[i].angle,lift,LIFT*self.s,self.side);
+        }
+        let mid = (self.cards.len()-1) as f32*0.5;
+        let offset = (i as f32-mid)*self.pitch;
+        let arch = (1.-((i as f32-mid)/mid.max(0.5)).powi(2))*12.*self.s;
+        let outward = LIFT*self.s*lift+arch;
+        let (x,y,cy)=if self.side==0 {
+            (pivot.0+offset,pivot.1-outward,1.)
+        } else {
+            (pivot.0+self.side as f32*outward,pivot.1+offset,0.5)
+        };
+        Pose{x,y,cy,angle:0.,scale:1.+lift*0.045,alpha:1.}
+    }
+
     /// Card i's pose now: coming out of the icon while opening, lifted when hovered.
     fn pose(&self, i: usize) -> Pose {
         let n = self.cards.len();
         let c = &self.cards[i];
-        let rest = pose_on_arc(self.pivot, RADIUS * self.s, c.angle, c.lift, LIFT * self.s, self.side);
+        let rest = self.at_rest(i,self.pivot,c.lift);
         // the outer cards trail a little behind the middle ones
         let mid = (n as f32 - 1.0) / 2.0;
         let lag = if n > 1 { (i as f32 - mid).abs() / mid.max(1.0) * 0.3 } else { 0.0 };
@@ -460,7 +465,7 @@ impl Fan {
 
     /// Card i where it rests in the hand, not lifted.
     fn rest_pose(&self, i: usize) -> Pose {
-        pose_on_arc(self.pivot, RADIUS * self.s, self.cards[i].angle, 0.0, LIFT * self.s, self.side)
+        self.at_rest(i,self.pivot,0.)
     }
 
     fn contains(&self, i: usize, p: &Pose, x: f32, y: f32, slack: f32) -> bool {
@@ -489,7 +494,7 @@ impl Fan {
         (0..self.cards.len()).rev().find(|&i| self.contains(i, &self.rest_pose(i), x, y, 0.0))
     }
 
-    fn start(&mut self, r: Request, revision: usize) {
+    fn start(&mut self, r: Request, revision: usize, framed: bool) {
         self.pressed_close = None;
         let s = r.scale.max(0.5);
         self.s = s;
@@ -499,18 +504,38 @@ impl Fan {
         self.anchor = r.anchor;
         // back window on the left, the front one on the right and on top
         let wins: Vec<(isize, u32, String)> = r.wins.into_iter().take(MAX_CARDS).rev().collect();
-        let pics=pictures(&wins,s,revision);
+        // Upright frames use the compositor directly. Only the rotating
+        // presentation needs a one-shot, transformable image.
+        let mut pics: Vec<Option<Pixmap>> = if framed {
+            (0..wins.len()).map(|_| None).collect()
+        } else { pictures(&wins,s,revision) };
         if REVISION.load(Ordering::Acquire) != revision {self.finish();return;}
-        let ang = angles(wins.len());
-        self.cards = wins.iter().zip(pics).zip(ang).filter_map(|(((h, pid, title), pic), angle)| {
-            if *pid == 0 || crate::shell::window_pid(HWND(*h as *mut _)) != *pid { return None; }
-            // A native minimize, a parked Stage group and an elevated app
-            // can all lack a CPU image. A DWM thumbnail needs neither a
-            // restore nor a second synchronous PrintWindow.
-            let live = if pic.is_none() {
+        let live: Vec<_> = wins.iter().zip(&pics).map(|((h,pid,_),pic)| {
+            if pic.is_none() {
                 crate::preview::Picture::bind(self.hwnd, HWND(*h as *mut _), *pid)
-            } else { None };
-            let img = make_card(pic, r.icon.as_ref().filter(|_|live.is_none()), title, s)?;
+            } else { None }
+        }).collect();
+        if framed && live.iter().any(Option::is_none) {
+            let edge=(CARD_W*s).round().clamp(144.,640.) as u32;
+            let missing: Vec<_> = wins.iter().zip(&live).enumerate()
+                .filter_map(|(i,(w,l))| l.is_none().then_some((i,w.clone()))).collect();
+            let group: Vec<_> = missing.iter().map(|(_,w)|w.clone()).collect();
+            let extra = collect_current(&group,std::time::Duration::from_millis(100),
+                move || REVISION.load(Ordering::Acquire)==revision,
+                move |h| crate::genie::window_picture(HWND(h as *mut _),edge));
+            for ((i,_),pic) in missing.into_iter().zip(extra) {pics[i]=pic;}
+        }
+        if REVISION.load(Ordering::Acquire) != revision {self.finish();return;}
+        // When Windows cannot deliver a rotatable texture, use the full
+        // upright layout for the hand instead of a tiny horizontal inset.
+        let framed = framed || live.iter().any(Option::is_some);
+        self.pitch = if framed { 1. } else { 0. };
+        let ang = angles(wins.len());
+        self.cards = wins.iter().zip(pics).zip(ang).zip(live).filter_map(|((((h,pid,title),pic),angle),live)| {
+            if *pid == 0 || crate::shell::window_pid(HWND(*h as *mut _)) != *pid { return None; }
+            let img = if framed {
+                make_framed(pic,live.as_ref().map(|l|l.size),r.icon.as_ref(),title,s)?
+            } else { make_card(pic,r.icon.as_ref(),title,s)? };
             let (w, hh) = (img.width() as f32, img.height() as f32);
             let shadow = gfx::rrect_shadow(0.0, 6.0 * s, w, hh, CORNER * s, 16.0 * s, (0, 0, 0, 0x80));
             Some(Card { live, hwnd: *h, pid: *pid, img, shadow, angle, lift: 0.0 })
@@ -536,10 +561,17 @@ impl Fan {
         let side = self.side;
         let ax = (anchor.left + anchor.right) as f32 / 2.0;
         let ay = (anchor.top + anchor.bottom) as f32 / 2.0;
+        if self.pitch > 0. {
+            let extent = self.cards.iter().map(|c| if side==0 { c.img.width() } else { c.img.height() })
+                .max().unwrap_or(1) as f32;
+            let span = if side==0 { monitor.right-monitor.left } else { monitor.bottom-monitor.top };
+            let gaps = (self.cards.len().saturating_sub(1) as f32).max(1.);
+            self.pitch = (extent+12.*s).min((span as f32-extent*1.045-2.*MARGIN*s)/gaps).max(1.);
+        }
         let mut pivot = if side == 0 { (ax, rr) } else { (ax, ay) };
         let all = |pivot: (f32, f32), lift: f32| -> Vec<Point> {
-            self.cards.iter().flat_map(|c| {
-                corners(&pose_on_arc(pivot, rr, c.angle, lift, LIFT * s, side), c.img.width() as f32, c.img.height() as f32)
+            self.cards.iter().enumerate().flat_map(|(i,c)| {
+                corners(&self.at_rest(i,pivot,lift), c.img.width() as f32, c.img.height() as f32)
             }).collect()
         };
         if side == 0 {
@@ -722,8 +754,9 @@ impl Fan {
                 let visible = alpha != 0 && dest.is_some()
                     && crate::shell::window_pid(HWND(card.hwnd as *mut _)) == card.pid;
                 live.update(&DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: if visible { 13 } else { 8 },
-                    rcDestination: dest.unwrap_or_default(), opacity: alpha,
+                    dwFlags: if visible { 15 } else { 8 },
+                    rcDestination: dest.map(|r|r.0).unwrap_or_default(),
+                    rcSource: dest.map(|r|r.1).unwrap_or_default(), opacity: alpha,
                     fVisible: visible.into(), ..Default::default()
                 });
             }
@@ -787,10 +820,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_FAN_SHOW => {
             let r = {
                 let mut pending = PENDING.lock().unwrap();
-                pending.take_if(|(revision,_)|*revision == wp.0)
+                pending.take_if(|(revision,..)|*revision == wp.0)
             };
-            if let Some((revision,r)) = r {
-                with(|f| f.start(r,revision));
+            if let Some((revision,r,framed)) = r {
+                with(|f| f.start(r,revision,framed));
             }
             return LRESULT(0);
         }
@@ -848,7 +881,7 @@ pub fn start() {
             *st.borrow_mut() = Some(Fan {
                 hwnd, cards: Vec::new(), s: 1.0, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0), anchor: RECT::default(), low: 0.0,
                 open: 0.0, closing: false, motion: true, pressed_close: None, hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side: 0,
-                surface: None, drawn: false,
+                surface: None, pitch: 0., drawn: false,
             })
         });
         HWND_FAN.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -895,6 +928,10 @@ mod tests {
     #[test]
     fn angles_are_centred_and_capped() {
         assert_eq!(angles(1), vec![0.0]);
+        let pair = angles(2);
+        assert_eq!(pair[0], -pair[1]);
+        let pitch = 2. * RADIUS * pair[1].to_radians().sin();
+        assert!(pitch > CARD_W * 0.65 && pitch < CARD_W * 0.82);
         assert_eq!(angles(3), vec![-MAX_STEP, 0.0, MAX_STEP]);
         let a = angles(9);
         assert!((a[8] - a[0] - MAX_SPREAD).abs() < 1e-3);
@@ -932,7 +969,7 @@ mod tests {
         let mut f = Fan {
             hwnd: HWND::default(), cards, s, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
             anchor: RECT { left: 1200, top: 1840, right: 1290, bottom: 1930 }, low: 0.0, open: 1.0, closing: false, motion: true,
-            pressed_close: None, hovered: Some(2), top: Some(2), off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false,
+            pressed_close: None, hovered: Some(2), top: Some(2), off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, pitch: 0., drawn: false,
         };
         f.layout(RECT { left: 0, top: 0, right: 2560, bottom: 2000 });
         f.open = 1.0;
@@ -957,7 +994,7 @@ mod tests {
                 let mut f = Fan { hwnd: panel.hwnd, cards, s: 1., pos: (0,0), size: (1,1), pivot: (0.,0.),
                     anchor: RECT { left: 1000, top: 1400, right: 1060, bottom: 1460 }, low: 0., open: 1.,
                     closing: false, motion: false, pressed_close: None, hovered: None, top: None, off_since: None,
-                    last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false };
+                    last: Instant::now(), dock: 0, side: 0, surface: None, pitch: 0., drawn: false };
                 f.layout(RECT { left: 0, top: 0, right: 2560, bottom: 1600 });
                 let (w, h) = f.card_size(0);
                 let mut pt = Point::from_xy(w/2., h/2.);
@@ -1000,13 +1037,13 @@ mod tests {
             let mut f=Fan {
                 hwnd,cards:Vec::new(),s:1.,pos:(0,0),size:(1,1),pivot:(0.,0.),anchor,
                 low:0.,open:1.,closing:false,motion:false,pressed_close:None,hovered:None,
-                top:None,off_since:None,last:Instant::now(),dock:0,side:0,surface:None,drawn:false,
+                top:None,off_since:None,last:Instant::now(),dock:0,side:0,surface:None,pitch:0.,drawn:false,
             };
             f.start(Request {
                 key:"fixture".into(),anchor,icon:None,monitor:RECT{left:0,top:0,right:1600,bottom:1000},
                 scale:1.,motion:false,dock:0,side:0,
                 wins:clients.iter().map(|h|(h.0 as isize,std::process::id(),"Fixture".into())).collect(),
-            },REVISION.load(Ordering::Acquire));
+            },REVISION.load(Ordering::Acquire),true);
             assert_eq!(f.cards.len(),2);
             assert!(f.cards.iter().all(|c|c.live.is_some()));
             for i in 0..2 {
@@ -1022,24 +1059,20 @@ mod tests {
     #[test]
     fn live_picture_keeps_title_and_neighbour_clear() {
         for s in [0.75,1.,1.5,2.5] {
-            for side in [-1,0,1] {
-                for src in [(820,480),(380,900)] {
-                    let (w,h)=(232.*s,144.*s);
-                    let pose=|angle|pose_on_arc((800.,850.),RADIUS*s,angle,0.,LIFT*s,side);
-                    let (p,q)=(pose(-6.),pose(6.));
-                    let b=cover_rect(&q,w,h);
-                    let r=picture_slot(p,w,h,s,src,&[b]).unwrap();
-                    assert!(r.right<=b.left || r.left>=b.right || r.bottom<=b.top || r.top>=b.bottom);
-                    let inv=transform(&p,w,h).invert().unwrap();
-                    for x in [r.left,r.right] {
-                        for y in [r.top,r.bottom] {
-                            let mut point=Point::from_xy(x as f32,y as f32);
-                            inv.map_points(std::slice::from_mut(&mut point));
-                            assert!(point.x>0. && point.x<w && point.y>0. && point.y<h-27.*s);
-                        }
-                    }
-                    assert!(picture_slot(p,w,h,s,src,&[cover_rect(&p,w,h)]).is_none());
-                }
+            for src in [(820,480),(380,900)] {
+                let (w,h)=frame::framed_size(src,s);
+                let (w,h)=(w as f32,h as f32);
+                let p=Pose{x:800.,y:850.,angle:0.,cy:1.,scale:1.,alpha:1.};
+                let (full,original)=picture_slot(p,w,h,s,src,&[]).unwrap();
+                assert_eq!((original.right,original.bottom),src);
+                assert!(full.top as f32>=p.y-h+4.*s && full.bottom as f32<=p.y-26.*s);
+                if src.0>src.1 {assert!((full.right-full.left) as f32 > w*0.91);}
+                let b=RECT{left:(full.left+full.right)/2,..full};
+                let (r,cut)=picture_slot(p,w,h,s,src,&[b]).unwrap();
+                assert!(r.right<=b.left && r.left==full.left);
+                assert!(cut.left==0 && cut.right<=src.0/2);
+                assert_eq!(r.bottom-r.top,full.bottom-full.top);
+                assert!(picture_slot(p,w,h,s,src,&[cover_rect(&p,w,h)]).is_none());
             }
         }
     }
@@ -1054,7 +1087,7 @@ mod tests {
         let mut f = Fan {
             hwnd: HWND::default(), cards, s, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
             anchor: RECT { left: 1000, top: 1400, right: 1060, bottom: 1460 }, low: 0.0, open: 1.0, closing: false, motion: true,
-            pressed_close: None, hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false,
+            pressed_close: None, hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, pitch: 0., drawn: false,
         };
         f.layout(RECT { left: 0, top: 0, right: 2560, bottom: 1600 });
         f.open = 1.0;
@@ -1089,7 +1122,7 @@ mod tests {
             let mut f = Fan {
                 hwnd: HWND::default(), cards, s: 1.0, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
                 anchor, low: 0.0, open: 1.0, closing: false, motion: true,
-                pressed_close: None, hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side, surface: None, drawn: false,
+                pressed_close: None, hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side, surface: None, pitch: 0., drawn: false,
             };
             f.layout(mon);
             f.open = 1.0;

@@ -9,6 +9,7 @@
 //! A worker stuck that long is logged to hang.log and replaced; the dock shows the plain wallpaper glass meanwhile.
 
 mod coverage;
+pub(crate) mod card_sheet;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};

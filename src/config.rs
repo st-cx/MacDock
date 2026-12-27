@@ -151,8 +151,8 @@ pub struct Config {
     /// the bottom edge slides the dock up over it, as on macOS. Off (the default): the dock stays away until that
     /// app leaves.
     pub fullscreen_reveal: bool,
-    /// What hovering an app with several windows shows: "fan" (the hand of cards, the default) or "picker" (a row
-    /// of live previews with titles and close buttons).
+    /// "fan": rotating full-bleed cards, "framed": upright inset cards,
+    /// "picker": horizontal live previews with titles and close buttons.
     pub window_preview: String,
     /// An app with two windows gets two running dots, with three or more three (off, the default: always one, as
     /// on macOS).
@@ -188,8 +188,9 @@ pub const SPEED: (f64, f64) = (0.25, 4.0);
 pub const DOCK_GAP: (f64, f64) = (0.0, 24.0);
 pub const ICON_SPACING: (f64, f64) = (50.0, 200.0);
 
-/// `DockPosition` values, in the order Settings shows them.
+/// Stable choice values, in the order Settings shows them.
 pub const LOGOS: [&str; 3] = ["windows", "apple", "custom"];
+pub const PREVIEW_STYLES: [&str; 3] = ["fan", "framed", "picker"];
 pub const POSITIONS: [&str; 3] = ["left", "bottom", "right"];
 
 /// Screen edge the dock sits on.
@@ -700,7 +701,7 @@ impl Config {
             }
         }
         if let Some(l) = v.remove("WindowPreview").and_then(|x| x.as_str().map(String::from)) {
-            if ["picker", "fan"].contains(&l.as_str()) {
+            if PREVIEW_STYLES.contains(&l.as_str()) {
                 c.window_preview = l;
             }
         }
@@ -993,6 +994,11 @@ mod tests {
         let again = Config::from_value(Some(set.to_value())).unwrap();
         assert!(again.fullscreen_reveal && again.window_dots && again.click_cycles && again.menu_bar_fullscreen);
         assert_eq!(again.window_preview, "picker");
+        for value in PREVIEW_STYLES {
+            let loaded = Config::from_value(Some(json!({"WindowPreview":value}))).unwrap();
+            assert_eq!(loaded.window_preview, value);
+            assert_eq!(loaded.to_value()["WindowPreview"], value);
+        }
         // a value this build does not know falls back to the default instead of breaking the hover
         let odd = Config::from_value(Some(json!({ "WindowPreview": "grid", "AppsInDock": true }))).unwrap();
         assert_eq!(odd.window_preview, "fan");

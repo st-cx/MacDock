@@ -137,8 +137,8 @@ const STYLE_NAMES: [&str; 2] = ["Apps window", "Full screen"];
 pub const EFFECTS: [&str; 4] = ["weather", "rain", "snow", "off"];
 pub const EFFECT_NAMES: [&str; 4] = ["Weather sync", "Always rain", "Always snow", "Off"];
 const SEASONS: [&str; 3] = ["auto", "on", "off"];
-const PREVIEWS: [&str; 2] = ["fan", "picker"];
-const PREVIEW_NAMES: [&str; 2] = ["Fan", "Previews"];
+use crate::config::PREVIEW_STYLES as PREVIEWS;
+const PREVIEW_NAMES: [&str; PREVIEWS.len()] = ["Tilted", "Framed", "Row view"];
 const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
 const MATERIAL_NAMES:[&str;3]=["Glass","Frosted","Solid"];
@@ -1937,6 +1937,17 @@ mod tests {
         assert_eq!(page.pins.rows.iter().filter(|p|p.selected).count(),1);
         page.click(ID_ALL_PINS,0.);
         assert!(page.pins.rows.iter().all(|p|p.selected));
+    }
+    #[test]
+    fn hover_choices_keep_their_existing_storage_keys() {
+        let c = Config::default();
+        let mut page = Settings::new(&c);
+        let group = CHOICES.iter().position(|k| *k == Key::WindowPreview).unwrap() as u32;
+        for (idx, want) in [(1,"framed"), (2,"picker"), (0,"fan")] {
+            page.click(ID_CHOICE + 10 * group + idx, 0.);
+            assert_eq!(page.cfg.window_preview, want);
+            assert_eq!(page.value(Key::WindowPreview), idx as f64);
+        }
     }
     #[test]
     fn pin_import_needs_confirmation_and_can_be_undone() {

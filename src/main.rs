@@ -898,9 +898,6 @@ impl App {
                 }
                 let press=matches!(de,DockEv::Down(..));
                 let release=matches!(de,DockEv::Up(..) | DockEv::DiscardPress | DockEv::CancelPress);
-                if matches!(de,DockEv::EdgeArrival){
-                    if let Some(g)=&mut self.genie{g.warm_device();}
-                }
                 let action = if primary { self.dock.handle(de) } else {
                     let Some(d) = self.secondary.iter_mut().find(|d| d.hwnd == source) else { return true };
                     d.handle(de)
@@ -1652,10 +1649,13 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             if app.awake() && clock.ready(false) {
                 let t0 = std::time::Instant::now();
                 hang::mark(hang::FRAME, 0, 0);
-                if app.dock.awake {
-                    app.dock.frame();
+                let mut warm = app.dock.awake && app.dock.frame_and_motion_hint();
+                for d in &mut app.secondary {
+                    if d.awake { warm |= d.frame_and_motion_hint(); }
                 }
-                for d in &mut app.secondary { if d.awake { d.frame(); } }
+                if warm {
+                    if let Some(g) = app.genie.as_mut() { g.warm_device(); }
+                }
                 if stage::animating() { stage::frame(); }
                 flyout::fade_frame();
                 // an opening or moving flyout steps with the screen too

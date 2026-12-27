@@ -89,6 +89,12 @@ const ATTENTION_CYCLE: f64 = 1.1;
 const LAUNCH_PERIOD: f64 = 0.62;
 /// seconds the pointer rests on an app with several windows before they fan out
 const FAN_DWELL: f64 = 0.4;
+struct FanHover {
+    key: String,
+    since: Instant,
+    prepared: bool,
+    opened: bool,
+}
 /// Files held over a running app's icon this long bring its window up, to drop them into it (#34).
 const SPRING_DWELL: f64 = 0.8;
 /// how often the bottom edge is looked at while the dock is slid away, in ms
@@ -1251,7 +1257,7 @@ pub struct Dock {
     look_pending: bool,
     toasts: Arc<Vec<(String, i64)>>,
     /// the item the pointer rests on, since when, and whether its window fan was opened this time
-    fan_hover: Option<(String, Instant, bool)>,
+    fan_hover: Option<FanHover>,
     /// files dragged over a running app's icon: which app, since when, and whether its window came up already
     spring: Option<(String, Instant, bool)>,
     /// Christmas: the snow lying on the plate, brushed off by the pointer
@@ -3180,18 +3186,31 @@ impl Dock {
         true
     }
 
-    /// A hint for preparing the animation pipeline. Never activate, capture
-    /// or commit anything here. Button-up still resolves the current windows.
+    /// Only a newly hovered application that can actually start a window
+    /// motion should warm a D3D device. Never sample a window on hover.
+    pub(crate) fn frame_and_motion_hint(&mut self) -> bool {
+        let before = self.hovered;
+        self.frame();
+        before != self.hovered && self.pressed.is_none()
+            && self.hovered.and_then(|i|self.items.get(i))
+                .is_some_and(|it| self.motion_target(it).is_some())
+    }
+
+    /// Button-up still resolves the current windows before committing.
     pub(crate) fn motion_press_target(&self) -> Option<HWND> {
+        let key = self.pressed.as_deref()?;
+        let it = self.items.iter().find(|it| it.key == key && !it.leaving && it.page == self.pages.index)?;
+        self.motion_target(it)
+    }
+
+    fn motion_target(&self, it: &Item) -> Option<HWND> {
         if self.dragging || self.drag_files || self.hidden || self.fullscreen
             || self.pages.pressed.is_some() || self.control_press.is_some()
-            || !self.cfg.play_transitions() || shift_down()
+            || it.leaving || it.page != self.pages.index || it.size < 0.5
+            || !it.is_app() || !it.running() || !self.cfg.play_transitions() || shift_down()
         {
             return None;
         }
-        let key = self.pressed.as_deref()?;
-        let it = self.items.iter().find(|it| it.key == key && !it.leaving
-            && it.page == self.pages.index && it.size >= 0.5 && it.is_app() && it.running())?;
         let fg = unsafe { GetForegroundWindow() };
         let mut first = None;
         let mut all_minimized = true;
@@ -4257,7 +4276,7 @@ impl Dock {
         // WM_MOUSEMOVE/LEAVE, OLE and timers wake a stationary hover.
         // Keep a pending dwell and the delayed label alive.
         let hide_target = if slides && !show { 1.0 } else { 0.0 };
-        let dwell=self.pages.dwell.is_some() || self.fan_hover.as_ref().is_some_and(|v|!v.2) || self.spring.as_ref().is_some_and(|v|!v.2);
+        let dwell=self.pages.dwell.is_some() || self.fan_hover.as_ref().is_some_and(|v|!v.opened) || self.spring.as_ref().is_some_and(|v|!v.2);
         let waiting=slides && show && !physical_hold && !self.drag_files && !self.menu_up && !previews_open();
         if !waiting {self.stop_rest();}
         if settled && self.hide == hide_target && !dwell && self.label_hold==0. &&
@@ -4363,20 +4382,31 @@ impl Dock {
         };
         let key = &self.items[i].key;
         match &mut self.fan_hover {
-            Some((k, since, done)) if k == key => {
-                if *done || since.elapsed().as_secs_f64() < FAN_DWELL {
-                    return;
+            Some(hover) if &hover.key == key => {
+                if hover.opened { return; }
+                let elapsed = hover.since.elapsed().as_secs_f64();
+                if !hover.prepared && (0.16..FAN_DWELL).contains(&elapsed) {
+                    hover.prepared = true;
+                    if self.cfg.window_preview == "fan"
+                        && self.items[i].wins.iter().take(crate::fan::MAX_CARDS)
+                            .any(|w| unsafe { IsIconic(w.hwnd) }.as_bool())
+                    {
+                        crate::backdrop::card_sheet::prepare();
+                    }
                 }
-                *done = true;
+                if elapsed < FAN_DWELL { return; }
+                hover.opened = true;
             }
             _ => {
-                self.fan_hover = Some((key.clone(), Instant::now(), false));
+                self.fan_hover = Some(FanHover {
+                    key: key.clone(), since: Instant::now(), prepared: false, opened: false,
+                });
                 return;
             }
         }
         let it = &self.items[i];
         // the picker, unless its thread is not running (then the fan, rather than nothing)
-        let picker = self.cfg.window_preview != "fan" && crate::picker::running();
+        let picker = self.cfg.window_preview == "picker" && crate::picker::running();
         if if picker { crate::picker::open_for(&it.key) } else { crate::fan::open_for(&it.key) } {
             return;
         }
@@ -4429,7 +4459,7 @@ impl Dock {
             if drag {crate::picker::show_drag(request);} else {crate::picker::show(request);}
         } else {
             crate::picker::hide();
-            crate::fan::show(request);
+            crate::fan::show(request, self.cfg.window_preview == "framed");
         }
     }
 
