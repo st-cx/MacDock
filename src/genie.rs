@@ -670,6 +670,9 @@ fn lerp2(a: u32, b: u32, f: u32) -> u32 {
 struct Snap {
     pid: u32,
     cold: bool,
+    // Only the actual minimize endpoint remains valid for a prolonged
+    // stay in the Dock. An incidental foreground preview expires.
+    minimized: bool,
     img: Arc<Pixmap>,
     rect: R, // screen pixels
     at: Instant,
@@ -1163,7 +1166,7 @@ fn window_contour(h: HWND) -> Option<Snap> {
     let w = (rc.right as f64).min(v.right()) - x;
     let height = (rc.bottom as f64).min(v.bottom()) - y;
     if w < 80. || height < 60. || w*height > 16_000_000. { return None; }
-    Some(Snap { pid:shell::window_pid(h), img:contour(), rect:R{x,y,w,h:height}, cold:false, at:Instant::now() })
+    Some(Snap { pid:shell::window_pid(h), img:contour(), rect:R{x,y,w,h:height}, cold:false, minimized:false, at:Instant::now() })
 }
 fn contour()->Arc<Pixmap>{
     CONTOUR.get_or_init(|| {
@@ -1773,7 +1776,7 @@ impl Genie {
         if self.paused {
             return;
         }
-        self.snaps.insert(h, Snap { pid:shell::window_pid(hwnd_of(h)), cold:false, img: Arc::new(img), rect, at: Instant::now() });
+        self.snaps.insert(h, Snap { pid:shell::window_pid(hwnd_of(h)), cold:false, minimized:false, img: Arc::new(img), rect, at: Instant::now() });
         self.stack.retain(|&key, _| unsafe { IsWindow(hwnd_of(key)).as_bool() });
         self.stores += 1;
         self.prune();
@@ -1985,7 +1988,7 @@ impl Genie {
             // quick reversal neither encodes a PNG nor contends with the UI.
             for it in &a.items {
                 if it.pid==0 || shell::window_pid(hwnd_of(it.h))!=it.pid {continue;}
-                let snap = Snap { pid:it.pid, cold:false, img: it.img.clone(), rect: it.win, at: Instant::now() };
+                let snap = Snap { pid:it.pid, cold:false, minimized:true, img: it.img.clone(), rect: it.win, at: Instant::now() };
                 self.persist(hwnd_of(it.h), &snap);
                 self.snaps.insert(it.h, snap);
             }
@@ -2013,7 +2016,10 @@ impl Genie {
         while let Some(job) = self.restores.pop_front() {
             if !switch::current(self.intent) { self.restores.clear(); break; }
             let wins = job.live();
-            if let Some(&front) = wins.first() { dispatch_restore(front,wins,self.intent); }
+            if let Some(&front) = wins.first() {
+                self.intent=switch::claim();
+                dispatch_restore(front,wins,self.intent);
+            }
         }
         self.hide_overlay();
         unsafe { let _ = KillTimer(self.hwnd,TIMER_COOL); }
@@ -2123,7 +2129,7 @@ impl Genie {
         // Only the front image is needed for an immediate second click.
         // Drop the others without resampling a whole group on the frame thread.
         if let Some(it) = a.items.into_iter().rev().find(|it| a.restore && target.is_none_or(|k| k == it.h)) {
-            self.snaps.insert(it.h, Snap { pid:it.pid, cold:false, img: it.img, rect: it.win, at: Instant::now() });
+            self.snaps.insert(it.h, Snap { pid:it.pid, cold:false, minimized:false, img: it.img, rect: it.win, at: Instant::now() });
         }
         if self.cover.is_none() { self.hide_overlay(); }
         self.prune();
@@ -2395,12 +2401,13 @@ impl Genie {
         for w in order {
             let k = w.0 as isize;
             if let Some((img, rect)) = got.remove(&k) {
-                let snap = Snap { pid:shell::window_pid(w), cold:false, img: img.clone(), rect, at: Instant::now() };
+                let snap = Snap { pid:shell::window_pid(w), cold:false, minimized:false, img: img.clone(), rect, at: Instant::now() };
                 let pid=snap.pid;
                 self.snaps.insert(k, snap);
                 items.push(Item { h: k, pid, img, win: rect, delay: 0.0 });
-            } else if self.snaps.remove(&k).is_some() {
+            } else {
                 // An invalid old source must not come back on the next restore.
+                self.snaps.remove(&k);
                 forget(k);
             }
         }
@@ -2421,6 +2428,13 @@ impl Genie {
         if self.paused || icon.blocked() || crate::game::on_game_display(front) ||
             minimized.iter().copied().any(crate::game::on_game_display){
             self.new_intent();
+            dispatch_restore(front,minimized,self.intent);
+            return;
+        }
+        if self.cover.is_some() && switch::current(self.intent) {
+            // A previous switch is still covering a slow client. Transfer
+            // its remaining budget without a blank frame or a new deadline.
+            self.yield_to_switch(front);
             dispatch_restore(front,minimized,self.intent);
             return;
         }
@@ -2473,7 +2487,7 @@ impl Genie {
         for w in order {
             let key = w.0 as isize;
             let limit=if w==front {usize::MAX}else{rear_limit};
-            let mut snap=self.snaps.remove(&key).filter(|s|s.pid!=0 && shell::window_pid(w)==s.pid && !is_contour(&s.img));
+            let mut snap=self.snaps.remove(&key).filter(|s|source::restorable(s,w));
             if snap.as_ref().is_none_or(|s|s.cold) {
                 if let Some(record)=archive::Record::lookup(w,limit){
                     if snap.is_none(){snap=Some(record.preview());}

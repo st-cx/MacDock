@@ -317,6 +317,13 @@ fn stalled_landing_skips_a_second_flight_and_cannot_reclaim_focus() {
             pump_restore(c);
             assert!(visible_client(c));
             assert!(!can_focus(old));
+            let started = g.cover.as_ref().unwrap().started;
+            let _ = unsafe { ShowWindow(b, SW_SHOWMINNOACTIVE) };
+            g.restore(b, vec![b], ICON, Pour::Down);
+            assert_eq!(g.cover.as_ref().unwrap().target, b);
+            assert_eq!(g.cover.as_ref().unwrap().started, started);
+            pump_restore(b);
+            assert!(visible_client(b));
             g.cover.as_mut().unwrap().started -= COVER_LIMIT;
             g.frame();
             assert!(!g.busy());

@@ -62,6 +62,7 @@ impl Record {
             img: contour(),
             rect: self.rect,
             cold: true,
+            minimized: true,
             at: Instant::now(),
         }
     }

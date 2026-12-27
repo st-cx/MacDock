@@ -27,6 +27,14 @@ pub(super) fn foreground(h: HWND, pid: u32, rect: RECT) -> bool {
     (unsafe { GetForegroundWindow() } == h) && same_client(h, pid, rect)
 }
 
+pub(super) fn restorable(s: &Snap, h: HWND) -> bool {
+    s.pid != 0
+        && shell::window_pid(h) == s.pid
+        && !is_contour(&s.img)
+        && proportional(&s.img, s.rect)
+        && (s.minimized || s.at.elapsed() <= REAR_LIMIT)
+}
+
 pub(super) fn reusable(s: &Snap, h: HWND, front: bool) -> bool {
     let limit = if front { CAPTURE_LIMIT } else { REAR_LIMIT };
     if s.cold || s.at.elapsed() > limit || is_contour(&s.img) || !proportional(&s.img, s.rect) {
@@ -132,6 +140,7 @@ mod tests {
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
             let r = window_rect(h).unwrap();
             let mut s = Snap {
+                minimized: false,
                 pid: shell::window_pid(h),
                 img: Arc::new(Pixmap::new(240, 160).unwrap()),
                 cold: false,
@@ -149,6 +158,10 @@ mod tests {
             s.pid ^= 1;
             s.at -= REAR_LIMIT;
             assert!(!reusable(&s, h, false));
+            assert!(!restorable(&s, h));
+            s.minimized = true;
+            assert!(restorable(&s, h));
+            s.minimized = false;
             s.at = Instant::now();
             s.cold = true;
             assert!(!reusable(&s, h, false));

@@ -159,7 +159,15 @@ impl Anim {
         };
         let h = hwnd_of(front.h);
         if front.h == 0 || front.pid == 0 || shell::window_pid(h) != front.pid {
-            return if transfer { -1. } else { RESTORE_FADE };
+            return if transfer {
+                -1.
+            } else {
+                self.shown
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    .as_secs_f64()
+                    - RESTORE_PAINT
+            };
         }
         if !transfer
             && self.shown.is_none()
@@ -302,7 +310,23 @@ impl Genie {
         }
         while let Some(job) = self.restores.pop_front() {
             let (icon, pour) = (job.icon, job.pour);
+            // A -> B -> C -> B can already have posted a passive show of B.
+            // Do not throw away the latest selection just because it completed.
+            let visible = job
+                .wins
+                .first()
+                .copied()
+                .filter(|&(h, pid)| pid != 0 && shell::window_pid(h) == pid && visible_client(h));
             let wins = job.live();
+            if let Some((front, _)) = visible {
+                self.yield_to_switch(front);
+                dispatch_restore(
+                    front,
+                    if wins.is_empty() { vec![front] } else { wins },
+                    self.intent,
+                );
+                return true;
+            }
             let Some(&front) = wins.first() else { continue };
             if stalled {
                 // Never start another half-second animation on bare desktop
