@@ -1,14 +1,14 @@
-# MacDock for Windows · v50.3.0
+# MacDock for Windows · v50.4.2
 
 **English** | [简体中文](./README.zh-CN.md)
 
 Keep favorite apps, running windows, and music controls together in a **glass Dock for Windows**. Drag icons to rearrange them. Click an icon to minimize or restore its window. You can leave the Dock visible on the desktop and keep it out of the way in full-screen games.
 
-**[Download the Windows x64 ZIP · 9.8 MiB](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Windows-x64.zip.sha256) · [Reorder apps · 6s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [Genie animation · 7s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
+**[Download the Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Windows-x64.zip.sha256) · [Reorder apps · 6s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [Genie animation · 7s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
 
 ![MacDock showing hover magnification, music controls on the left and shortcuts on the right, rendered with demo apps](docs/preview/dock.png)
 
-[Quick start](docs/quick-start.en.txt) · [中文指南](docs/quick-start.zh-CN.txt) · [Changes (Chinese)](docs/changes.zh-CN.md) · [Release notes](docs/release-v50.3.0.md) · [Tests and known limits (Chinese)](docs/QA.zh-CN.md)
+[Quick start](docs/quick-start.en.txt) · [中文指南](docs/quick-start.zh-CN.txt) · [Changes (Chinese)](docs/changes.zh-CN.md) · [Release notes](docs/release-v50.4.2.md) · [Tests and known limits (Chinese)](docs/QA.zh-CN.md)
 
 ## First launch
 
@@ -41,13 +41,39 @@ Multiple entries from the same main process of either app share one menu. Other 
 
 </details>
 
+## Move files between windows
+
+1. Drag a file to an app on the Dock. After about 0.8 seconds, move over the preview you want. Hold over an arrow to see more windows.
+2. Keep holding the mouse button as the window comes forward. Release inside the application's drop area. You can also right-click an app and choose **All windows**.
+3. For a temporary split, enable Stage Manager under **Desktop**. Move to the middle of the left edge and Ctrl-click the destination card. Ctrl-click the same card again to undo. Shift-click groups the windows and lets you use Windows Snap.
+
+| Task | Where to look |
+|---|---|
+| Collect files over several trips | Right-click a Dock gap and choose **File shelf**. Drop local files there, then drag the entire selection out. The shelf holds paths in memory until exit. |
+| Drag a recent download out | Drag a file from the Downloads or folder menu. Disable this in **Drag and drop**. |
+| Pin an app folder | Right-click a **My Apps** folder in Launchpad. Renames follow the pin. |
+| Keep four tray icons handy | In **Background Apps**, choose **Pin to menu bar**, pick up to four, then finish pinning. Search the grid by name or pinyin. |
+| Find an open window | Use the switcher's search button, or type `/` and part of a title, pinyin or initials in Spotlight. |
+| Play on one monitor | **Dock** can pause effects on the full-screen monitor. Losing focus or minimizing outside the Dock cannot start a Genie minimize. |
+| Reduce animation or clutter | Choose simple zoom or follow Windows under **Motion**. Optional overlap hiding supersedes desktop auto-hide. |
+| Protect pins | **Drag and drop** offers paging, Shift to unpin, and a context menu action to undo removal. |
+
+[Measurements and upstream comparison in Chinese](docs/performance-v50.4.2.zh-CN.md)
+
+<details>
+<summary>Drag and drop settings</summary>
+
+![Preview, file shelf and drag-out options](docs/preview/drag-settings-en.png)
+
+</details>
+
 ## Switch between windows
 
 **Click a Dock icon.** Only clicking an icon to minimize the active window triggers MacDock's Genie animation. Switching away from a full-screen game, pressing Alt+Tab, using the title bar or a menu, and automatic minimization all skip it. Exclusive full-screen games and anti-cheat environments still need individual testing.
 
 The animation follows the center of the icon as it moves, bounces, or grows, accounting for display scaling and Dock position. Only the area near the icon softens and fades. Clicking again restores detail along the same path, even mid-animation. MacDock checks the previous window placement and saved state before restoring apps such as Chrome to avoid duplicate requests. [Inspect a single frame](docs/preview/genie.png). The seven-second demo above shows the renderer at normal and quarter speed.
 
-**Use the keyboard.** Tap Alt+Tab for a quick switch. Hold Alt after pressing Tab to see the panel after about 68 ms.
+**Use the keyboard.** Tap Alt+Tab to return to the previous app. A second tap returns to the one you just left, even when Stage Manager has moved it to the back. The order stays fixed while you hold Alt. Hold Alt after pressing Tab to see the panel after about 68 ms.
 
 ![Window switcher with individual close buttons](docs/preview/switcher.png)
 
@@ -57,14 +83,14 @@ The animation follows the center of the icon as it moves, bounces, or grows, acc
 | Activate or cancel | Release Alt to activate, or press Esc to cancel |
 | Request a window close | Click ×, middle-click, or press Delete, W, or F4. This targets the front window of a group. Apps can still ask you to save. |
 | Close a whole group | Press Q and confirm |
-| Restore the Windows switcher | Turn off **Mac-style Alt+Tab** in **Settings → General** |
+| Restore the Windows switcher | Turn off **Mac-style Alt+Tab** in **Settings → Window switching** |
 
 <details>
 <summary>Administrator windows, shortcut conflicts, and diagnostics</summary>
 
 A dedicated keyboard thread keeps icon loading, window enumeration, background capture, and animation out of the key callback. MacDock tracks Alt and Tab in order independently of drawing. It queues commands received while the shell lists windows. Secure desktops, other global switchers, and remote sessions can still intercept shortcuts.
 
-If the Windows switcher appears over an elevated window, open **Settings → General → Window switching** and enable **Support administrator windows**. This option is off by default. When enabled, a separate Alt+Tab component requests administrator rights each time MacDock starts. Windows decides whether to prompt. Declining leaves normal switching available. Toggle the option off and on to retry. The component exits when you disable this option, turn off Mac-style Alt+Tab, or quit MacDock. Keep the main app at standard privilege. It may be unable to close elevated windows.
+If the Windows switcher appears over an elevated window, open **Settings → Window switching** and enable **Support administrator windows**. This option is off by default. When enabled, a separate Alt+Tab component requests administrator rights each time MacDock starts. Windows decides whether to prompt. Declining leaves normal switching available. Toggle the option off and on to retry. The component exits when you disable this option, turn off Mac-style Alt+Tab, or quit MacDock. Keep the main app at standard privilege. It may be unable to close elevated windows.
 
 On first use MacDock places the bundled Rust component in `%LOCALAPPDATA%\MacDock-StCX\Components`. It compares the file byte for byte with the bundled copy before launch and accepts only the process it started. The component sends predefined switcher commands without logging input or adding services, scheduled tasks, or extra login entries. Both executables are unsigned.
 
@@ -76,13 +102,13 @@ Settings shows the connection status. Run `macdock.exe --switcher-status` for se
 
 Enable Stage Manager under **Settings → Desktop**. Pause at the middle of the left screen edge, scroll through thumbnails, and click to switch. The optional persistent sidebar moves out of the way when a window overlaps it.
 
-- **Drag a file between windows.** Bring the source window forward. Shift-click the destination group in the sidebar and release Shift. Arrange the two windows side by side before picking up the file so the modifier key does not change the file operation.
+- **Drag a file between windows.** Bring the source forward and Ctrl-click the destination card. Drag the file, then Ctrl-click that same card in the left strip again. If you prefer Windows Snap, Shift-click the card and arrange the windows with Win + Left or Win + Right.
 - **Set a group aside or bring it back.** Click an empty patch of wallpaper, away from icons and widgets. Click again to restore the group.
 - **Combine or separate groups.** Shift-click another group or drag its thumbnail out to the right to combine it with the current group. Right-click a multi-window thumbnail to separate a window.
 
-[Download the offline guide (Chinese)](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Guide-zh-CN.html). Open it in your browser and choose **练习台前调度** to practice grouping, hiding, and restoring sample windows without moving your own.
+[Download the offline guide (Chinese)](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Guide-zh-CN.html). Open it in your browser and choose **练习台前调度** to practice grouping, hiding, and restoring sample windows without moving your own.
 
-[![Download the interactive guide. The white dot marks an empty spot on the desktop.](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Guide-zh-CN.html)
+[![Download the interactive guide. The white dot marks an empty spot on the desktop.](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Guide-zh-CN.html)
 
 ### Recover from live preview problems
 
@@ -109,13 +135,14 @@ If you cannot open Settings, quit all copies of MacDock. Open PowerShell in the 
 
 | What to change | Where to find it |
 | --- | --- |
-| Size and position | Hold Ctrl and scroll over the Dock. In **Appearance**, set a base size of 16–128 logical pixels, 1–3× magnification, an inset of 0–24 logical pixels, and the Dock position. Long Docks shrink to fit. |
+| Size and position | Hold Ctrl and scroll over the Dock. In **Appearance**, set a base size of 16–128 logical pixels, 1–3× magnification, 50–200% icon spacing, an inset of 0–24 logical pixels, and the Dock position. Long Docks shrink to fit. |
 | Full-screen behavior | In **Dock**, auto-hide outside full screen and full-screen edge reveal are both off by default. Ordinary maximized windows keep the Dock visible. Upgrades retain your preferences. |
 | Side controls and volume | Under **Dock**, toggle the music controls on the left and shortcuts on the right independently. You can also use plain scrolling to adjust volume. |
 | Icons and materials | Right-click an app to replace, resize, or reset its icon. **Material** offers Glass, Frosted, Solid, and background opacity. Turn on icon reflections in **Appearance**. |
 | Import pins | **Apps & pins → Import taskbar pins** lists apps in Windows order. Select across pages or select all. Append skips duplicates, replacement requires confirmation, and you can undo while Settings stays open. Windows pins stay unchanged. |
 | Recycle Bin and close prompts | Right-click the Recycle Bin and choose **Remove from Dock** to hide its icon. **Apps & pins** can bring it back and toggle confirmation before closing windows or quitting apps. |
-| Multiple displays | **General** offers grouping by app, one entry per window, current-screen filtering, and shortcut settings. The right-click menu also offers current-screen filtering. |
+| Multiple displays | **Window switching** offers grouping by app, one entry per window, current-screen filtering, and shortcut settings. The right-click menu also offers current-screen filtering. |
+| Alerts and calendar | A pinned executable can use its window’s unambiguous app ID for notification badges. A flashing dialog can light up its owner without adding fake unread counts. The Chinese calendar shows festivals and countdowns. Lunar dates cover 2020–2050, independently of official days off. |
 | Motion | Set minimize and restore times separately from 0.15 to 1.50 seconds. On upgrade both inherit the original duration. **Reduce motion** takes precedence. |
 | Desktop and widgets | Set widget frost from 0 to 100 in **Desktop**. This also affects the editor. In Notes and Tasks, press Ctrl+S to save or Esc to exit. Rain and snow effects are also available. |
 
@@ -151,9 +178,10 @@ Launchpad refreshes installed apps in the background each time it opens. Right-c
 ## Updates, data, and privacy
 
 - **Migration.** First launch can import pins, language, and other basic preferences from `%APPDATA%\MacDock-Preview-V2\config.json`. The old directory stays in place. This fork uses `%APPDATA%\MacDock-StCX`. Custom images, account permissions, and update preferences stay with the old version. To migrate notes and tasks, quit both versions and review `notes.txt` and `tasks.txt` in both folders before copying them.
-- **Updates and rollback.** Automatic checks are off by default. Use **General** to check this fork's stable releases. Download and installation require separate actions. The updater verifies GitHub's asset digest, checks the package layout, and runs the new binary's offline self-test. It attempts rollback if replacement fails. To switch back manually, disable login startup in this version, quit normally, then launch the old copy.
+- **Updates.** In **General**, select **Check for updates** for a manual installation. **Automatically check GitHub for updates** enables notifications. **Install updates automatically** also enables checks. Both switches are off on a new profile. The only release feed is [st-cx/MacDock](https://github.com/st-cx/MacDock/releases/latest). A background installation waits for at least 90 seconds without input and defers while a game, the file shelf, an editor or settings are active. It tests the new build and checks again before restarting.
+- **Rollback.** The updater checks the stable release, package URL, SHA-256 digest, file list and offline self-test. If replacement or launch fails, it attempts to restore the previous files. Keep an independent copy for later rollback. Quit normally before changing versions.
 - **Diagnostics.** Animation snapshots under `%LOCALAPPDATA%\MacDock-StCX\snaps` may contain private images. For Stage Manager issues, review `stage-start.log` in the data directory. Share only the build, scaling, renderer, and error location. Keep configuration folders, window titles, paths, usage history, screenshots, and login details private.
-- **Local data.** Network totals come from local physical adapter counters since reset. **Menu Bar** can show up to four background app shortcuts. Open Background apps once to refresh the available tray entries. Running apps can fill in for unavailable entries.
+- **Local data.** Network totals come from local physical adapter counters since reset. **Menu Bar** can show up to four background app shortcuts. Open Background apps once to refresh the available tray entries. Automatic mode may use running apps. A missing manual pin never acts on a different application.
 - **Network requests.** Only an explicit public IP lookup contacts ipify.org. Weather uses Open-Meteo and web searches open in your browser. AI usage tracking and Claude quota queries are off by default. When enabled, the former reads local tool logs and the latter uses existing authorization to request quota information from Anthropic.
 
 ## Build and test

@@ -1,4 +1,4 @@
-MacDock v50.3.0  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.4.2  ·  Windows x64  ·  st-cx/MacDock
 
 Start here
 
@@ -28,13 +28,29 @@ Make it yours
 • In Launchpad, right-click an app to add it to My Apps or choose + to select a portable EXE or shortcut. Drop one app onto another in My Apps and type a folder name. Press Enter to save, right-click to rename or Esc to go back.
 • Desktop lets you adjust widget frost. The built-in Notes and Tasks editor supports Ctrl+S and Esc.
 
+Work with two windows
+
+Enable Stage Manager under Desktop. Move to the middle of the left edge and Ctrl-click another card. To undo, reveal the left strip again and Ctrl-click the same card. For a lasting group, Shift-click and use Win + Left or Win + Right to snap the windows.
+For a direct transfer, drag a file over a Dock app for about 0.8 seconds. Hover over a preview or a paging arrow and wait for the destination. Keep the mouse button down until the pointer is inside the actual application's drop area. The app must support dropping that type of file.
+Drag files out of the Downloads or folder menu. For multiple trips, right-click a gap in the Dock, open File shelf, collect files, then use Drag all. The shelf holds up to 64 local paths in memory, requests a copy, and clears on exit. Clearing the shelf leaves originals intact.
+
+More options
+
+• Appearance offers icon spacing from 50% to 200%. The default of 100% preserves the existing gap. The edge inset is independent.
+• Drag and drop controls window selection, showing the shelf on drag, icon paging and requiring Shift to unpin. The context menu can undo removal.
+• Right-click a My Apps folder in Launchpad to pin it to the Dock.
+• Open Background Apps, choose Pin to menu bar, pick up to four icons, then finish pinning. Search by name, pinyin or initials. Grid order and pins are independent.
+• Click the magnifier in the switcher or enter / followed by part of a title, pinyin or initials in Spotlight.
+• Dock can pause effects on the full-screen monitor. Optional overlap hiding takes priority over normal desktop auto-hide. Existing preferences carry over.
+• Motion lets you choose simple zoom or follow Windows. Menu Bar offers taskbar recovery after a crash with an extra unelevated process while hiding the taskbar.
+
 Switch windows
 
-Tap Alt+Tab to switch directly. To see the panel, hold Alt after pressing Tab. Shift+Tab reverses direction. Release Alt to activate or press Esc to dismiss.
+Tap Alt+Tab to go back to the previous app. Tap again to switch back. Stage Manager can park a window without pushing it to the end of the list. To see the panel, hold Alt after pressing Tab. Shift+Tab reverses direction. Release Alt to activate or press Esc to dismiss.
 With the panel visible, click × or use the middle button, Delete, W or F4 to request a normal window close. The app can ask you to save. The front window of a group is targeted. Q asks before closing a group.
-General offers one entry per window, current monitor filtering and the option to return Alt+Tab to Windows. Other keyboard tools, elevated apps, remote sessions or secure desktops can affect global shortcuts.
+Window switching offers one entry per window, current monitor filtering and the option to return Alt+Tab to Windows. Other keyboard tools, elevated apps, remote sessions or secure desktops can affect global shortcuts.
 Run macdock.exe --switcher-status to query the current session's local counters. A Windows switch event is only a hint, as some native shortcuts also produce one. No text, titles or individual key events are stored by this diagnostic.
-If the Windows switcher still appears over an elevated window, open Settings → General → Window switching and enable Support administrator windows. It is off by default. When enabled, the bundled Alt+Tab component requests administrator rights each time MacDock starts. Windows controls whether a prompt appears. If you decline, normal switching remains available. Toggle the option off and on to retry. The component exits when you disable this option, disable Mac-style Alt+Tab or quit MacDock. Keep MacDock itself at normal privilege. It may be unable to close elevated windows. Settings shows whether the component is running.
+If the Windows switcher still appears over an elevated window, open Settings → Window switching and enable Support administrator windows. It is off by default. When enabled, the bundled Alt+Tab component requests administrator rights each time MacDock starts. Windows controls whether a prompt appears. If you decline, normal switching remains available. Toggle the option off and on to retry. The component exits when you disable this option, disable Mac-style Alt+Tab or quit MacDock. Keep MacDock itself at normal privilege. It may be unable to close elevated windows. Settings shows whether the component is running.
 
 Stage Manager and recovery
 
@@ -52,7 +68,9 @@ Win+R → %APPDATA%\MacDock-StCX opens the data directory. stage-start.log conta
 Data and updates
 
 Window animation snapshots under %LOCALAPPDATA%\MacDock-StCX\snaps may contain private content. Never post configuration folders, window titles, app histories, screenshots or account data without reviewing them first.
-AI usage, account quota queries and automatic update checks are off by default. Weather uses Open-Meteo. General can check this fork's stable GitHub releases. Download and installation require separate actions. The updater checks SHA-256 and tests the new executable before replacing files.
+AI usage, account quotas, automatic update checks and automatic installs are off in a new profile. Weather uses Open-Meteo.
+Use General → Check for updates to download and install manually. For notifications only, enable automatic checks. To let MacDock update after at least 90 seconds without input, also enable Install updates automatically. An open editor, settings, a full-screen game or a file shelf in use postpones the restart.
+Only stable st-cx/MacDock releases are checked. The updater verifies the artifact URL, file list, SHA-256 and offline startup test before replacement. Back up the program and profile to roll back later.
 Tested on an isolated Windows 11 x64 desktop. Windows 10 22H2 x64 has a compatibility path pending device verification.
 
 Releases  https://github.com/st-cx/MacDock/releases
