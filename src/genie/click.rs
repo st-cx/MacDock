@@ -5,6 +5,26 @@ use super::*;
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 
 type Pictures = Vec<(isize, Pixmap, R)>;
+const CLICK_WAIT: Duration = Duration::from_millis(85);
+
+// The UI is the sole owner. A replacement, timeout or Stage selection
+// immediately invalidates not-yet-started reads without a UI-thread join.
+#[derive(Clone)]
+pub(super) struct Request {
+    owner: std::sync::Weak<()>,
+    until: Instant,
+}
+impl Request {
+    pub(super) fn new(owner: &Arc<()>, started: Instant) -> Self {
+        Self { owner: Arc::downgrade(owner), until: started + CLICK_WAIT }
+    }
+    pub(super) fn current(&self) -> bool {
+        self.owner.strong_count() != 0 && Instant::now() < self.until
+    }
+    pub(super) fn deadline(&self, local: Instant) -> Instant {
+        local.min(self.until)
+    }
+}
 static CAPTURES: AtomicU32 = AtomicU32::new(0);
 struct Permit;
 impl Permit {
@@ -29,6 +49,7 @@ pub(super) struct Click {
     bounds: RECT,
     started: Instant,
     rx: Receiver<Pictures>,
+    _owner: Arc<()>,
 }
 
 impl Click {
@@ -85,10 +106,13 @@ impl Genie {
         let (tx, rx) = sync_channel(1);
 
         let started = Instant::now();
+        let owner = Arc::new(());
+        let request = Request::new(&owner, started);
         let ok = std::thread::Builder::new()
             .name("dock-grab".into())
             .spawn(move || {
                 let _permit = permit;
+                if !request.current() { return; }
                 let h = hwnd_of(key);
                 let mut pictures = Vec::new();
                 if !has_full {
@@ -105,13 +129,13 @@ impl Genie {
                         ));
                     }
                 }
-                if !others.is_empty() && source::foreground(h, pid, bounds) {
+                if !others.is_empty() && request.current() && source::foreground(h, pid, bounds) {
                     let extra: Vec<_> = others
                         .into_iter()
                         .filter(|(k, p)| shell::window_pid(hwnd_of(*k)) == *p)
                         .map(|(k, _)| k)
                         .collect();
-                    pictures.extend(grab_windows(&extra));
+                    pictures.extend(grab_windows(&extra, &request));
                 }
                 let _ = tx.send(pictures);
             })
@@ -124,6 +148,7 @@ impl Genie {
             bounds,
             started,
             rx,
+            _owner: owner,
         })
     }
 
@@ -160,7 +185,7 @@ impl Genie {
         }
         let pictures = match job.rx.try_recv() {
             Ok(p) => p,
-            Err(TryRecvError::Empty) if job.started.elapsed() < Duration::from_millis(85) => {
+            Err(TryRecvError::Empty) if job.started.elapsed() < CLICK_WAIT => {
                 self.click = Some(job);
                 return;
             }
@@ -190,4 +215,20 @@ impl Genie {
             .collect();
         self.begin_minimize(job.h, live, job.icon, job.pour, pictures);
     }
+}
+
+#[test]
+fn stale_copy_requests_expire_without_extending_the_budget_for_group_members() {
+    let owner = Arc::new(());
+    let start = Instant::now();
+    let request = Request::new(&owner, start);
+    assert!(request.current());
+    assert_eq!(request.deadline(start + Duration::from_secs(1)), start + CLICK_WAIT);
+    let rear = request.clone();
+    drop(owner);
+    assert!(!request.current() && !rear.current());
+    let replacement = Arc::new(());
+    assert!(!rear.current());
+    assert!(!Request::new(&replacement, start - CLICK_WAIT).current());
+    assert!(grab_windows(&[0], &rear).is_empty());
 }

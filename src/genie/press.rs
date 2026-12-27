@@ -90,8 +90,11 @@ impl Genie {
         {
             return;
         }
+        let iconic = unsafe { IsIconic(h).as_bool() };
+        // Switching to another open window does not play a mesh.
+        if !iconic && unsafe { GetForegroundWindow() } != h { return; }
         self.warm_device();
-        if unsafe { IsIconic(h).as_bool() || GetForegroundWindow() != h } {
+        if iconic {
             return;
         }
         // The same foreground, process, bounds and age have to pass again

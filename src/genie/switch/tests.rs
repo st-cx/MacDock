@@ -332,6 +332,27 @@ fn stalled_landing_skips_a_second_flight_and_cannot_reclaim_focus() {
 }
 
 #[test]
+#[ignore = "only the private desktop's synthetic window is minimized"]
+fn selecting_a_rail_card_during_restore_keeps_the_unshown_window_pixels() {
+    isolated(|g, [h, _, _]| {
+        unsafe { let _ = ShowWindow(h, SW_SHOWMINNOACTIVE); }
+        minimized_snapshot(g, h);
+        let key = h.0 as isize;
+        let ptr = g.snaps[&key].img.data().as_ptr();
+        g.restore(h, vec![h], ICON, Pour::Down);
+        assert!(g.anim.is_some() && !g.snaps.contains_key(&key));
+        g.yield_to_stage();
+        assert!(!g.busy() && unsafe { IsIconic(h) }.as_bool());
+        let saved = g.snaps.get_mut(&key).unwrap();
+        assert!(saved.minimized);
+        saved.at -= Duration::from_secs(10);
+        assert!(source::restorable(saved, h));
+        assert_eq!(saved.img.data().as_ptr(), ptr);
+        assert!(!unsafe { IsWindowVisible(g.overlay()) }.as_bool());
+    });
+}
+
+#[test]
 #[ignore = "private desktop, synthetic compositor frame and focus samples"]
 fn retained_frame_is_bounded_and_never_runs_old_actions() {
     isolated(|g, [a, b, c]| {

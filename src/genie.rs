@@ -1076,7 +1076,7 @@ pub(crate) fn minimized_picture(h: HWND, pid: u32, edge:u32) -> Option<Pixmap> {
 /// grab_window for several windows at once, one thread each (~12-22 ms apiece). Those that fail are left out, and
 /// so are those of a hung app or that take longer than GRAB_WAIT: PrintWindow waits for the app to paint, and this
 /// runs on the bounded click worker when a window is minimized from the dock.
-fn grab_windows(hs: &[isize]) -> Vec<(isize, Pixmap, R)> {
+fn grab_windows(hs: &[isize], request: &click::Request) -> Vec<(isize, Pixmap, R)> {
     // PrintWindow can outlive the receiver's timeout. Bound outstanding
     // work across consecutive requests, not just within a single group.
     static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
@@ -1088,17 +1088,20 @@ fn grab_windows(hs: &[isize]) -> Vec<(isize, Pixmap, R)> {
     const GRAB_WAIT: std::time::Duration = std::time::Duration::from_millis(52);
     let (tx, rx) = std::sync::mpsc::channel();
     let mut n = 0;
-    let end=Instant::now()+GRAB_WAIT;
+    let end=request.deadline(Instant::now()+GRAB_WAIT);
     let count=hs.len().min(4);
     for &k in hs.iter().take(count) {
+        if !request.current() { break; }
         if unsafe { IsHungAppWindow(hwnd_of(k)) }.as_bool() {
             continue;
         }
         if IN_FLIGHT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 4).then_some(n + 1)).is_err() { break; }
         let permit = Slot;
+        let request = request.clone();
         let tx = tx.clone();
         if std::thread::Builder::new().name("window-grab".into()).spawn(move || {
             let _permit = permit;
+            if !request.current() { return; }
             let got = window_rect(hwnd_of(k)).and_then(|r| {
                 let img=print_picture(hwnd_of(k),r,Picture::Rear(count,end))?;
                 Some((k, img, R { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 }))
@@ -1109,6 +1112,7 @@ fn grab_windows(hs: &[isize]) -> Vec<(isize, Pixmap, R)> {
     drop(tx);
     let mut out = Vec::new();
     for _ in 0..n {
+        if !request.current() { break; }
         match rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
             Ok(Some(g)) => out.push(g),
             Ok(None) => {}
@@ -2133,10 +2137,21 @@ impl Genie {
 
     fn finish_dissolve(&mut self, target: Option<isize>) {
         let Some(a) = self.anim.take() else { return };
-        // Only the front image is needed for an immediate second click.
-        // Drop the others without resampling a whole group on the frame thread.
-        if let Some(it) = a.items.into_iter().rev().find(|it| a.restore && target.is_none_or(|k| k == it.h)) {
-            self.snaps.insert(it.h, Snap { pid:it.pid, cold:false, minimized:false, img: it.img, rect: it.win, at: Instant::now() });
+        // A cancelled restore may still be holding the only valid image of an
+        // iconic HWND. Return its existing Arc to the bounded minimized cache.
+        // No replay, PNG write, resample or foreground request on this path.
+        let mut keep_front = a.restore;
+        for it in a.items.into_iter().rev() {
+            let h = hwnd_of(it.h);
+            if it.pid == 0 || shell::window_pid(h) != it.pid || is_contour(&it.img) { continue; }
+            let minimized = unsafe { IsIconic(h).as_bool() };
+            if !minimized {
+                if !keep_front || target.is_some_and(|k| k != it.h) { continue; }
+                keep_front = false;
+            }
+            self.snaps.insert(it.h, Snap {
+                pid: it.pid, cold: false, minimized, img: it.img, rect: it.win, at: Instant::now(),
+            });
         }
         if self.cover.is_none() { self.hide_overlay(); }
         self.prune();
@@ -3123,7 +3138,8 @@ mod bench {
             let _ = EnumWindows(Some(each), LPARAM(&mut wins as *mut _ as isize));
         }
         let order: Vec<isize> = front_first(&wins).iter().rev().map(|h| h.0 as isize).collect();
-        let got = grab_windows(&order);
+        let owner = Arc::new(());
+        let got = grab_windows(&order, &click::Request::new(&owner, Instant::now()));
         let items: Vec<(Arc<Pixmap>, R)> = order
             .iter()
             .filter_map(|k| got.iter().find(|g| g.0 == *k).map(|g| (Arc::new(g.1.clone()), g.2)))
