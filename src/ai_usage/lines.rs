@@ -109,8 +109,8 @@ impl<R: BufRead> Read for Tail<'_, R> {
     }
 }
 
-// Only match the canonical *outer* Codex header, never a simulated record
-// inside quoted user text. Unknown formats take the full projection path.
+// Only skip records with an unambiguous outer header. A user message can
+// quote a complete example of any record, including a token_count event.
 fn irrelevant(prefix: &[u8]) -> bool {
     let Some(stamp) = prefix.strip_prefix(b"{\"timestamp\":\"") else {
         return false;
@@ -118,13 +118,40 @@ fn irrelevant(prefix: &[u8]) -> bool {
     let Some(end) = stamp.iter().take(48).position(|&b| b == b'"') else {
         return false;
     };
+    if !stamp[..end]
+        .iter()
+        .all(|b| b.is_ascii_digit() || b"-T:+.Z".contains(b))
+    {
+        return false;
+    }
     let header = &stamp[end..];
-    header.starts_with(b"\",\"type\":\"response_item\",")
+    if header.starts_with(b"\",\"type\":\"response_item\",")
         || header.starts_with(b"\",\"type\":\"compacted\",")
+    {
+        return true;
+    }
+    let Some(kind) = header.strip_prefix(b"\",\"type\":\"event_msg\",\"payload\":{\"type\":\"")
+    else {
+        return false;
+    };
+    let Some(end) = kind.iter().take(64).position(|&b| b == b'"') else {
+        return false;
+    };
+    let name = &kind[..end];
+    !name.is_empty()
+        && name != b"token_count"
+        && name.iter().all(|b| b.is_ascii_lowercase() || *b == b'_')
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    Codex,
+    Claude,
+    Titles,
 }
 
 /// Return only committed bytes. Partial final records are retried on append.
-pub(super) fn visit(input: impl Read, mut emit: impl FnMut(&str)) -> u64 {
+pub(super) fn visit(input: impl Read, source: Source, mut emit: impl FnMut(&str)) -> u64 {
     let mut r = BufReader::with_capacity(PREFIX, input);
     let mut line = Vec::with_capacity(4096);
     let mut done = 0;
@@ -133,9 +160,12 @@ pub(super) fn visit(input: impl Read, mut emit: impl FnMut(&str)) -> u64 {
         let Ok(n) = (&mut r).take(PREFIX as u64).read_until(b'\n', &mut line) else {
             break;
         };
+        let skip = matches!(source, Source::Codex) && irrelevant(&line);
         if line.last() == Some(&b'\n') {
-            if let Ok(s) = std::str::from_utf8(&line) {
-                emit(s);
+            if !skip {
+                if let Ok(s) = std::str::from_utf8(&line) {
+                    emit(s);
+                }
             }
             done += n as u64;
             continue;
@@ -148,7 +178,7 @@ pub(super) fn visit(input: impl Read, mut emit: impl FnMut(&str)) -> u64 {
             bytes: 0,
             complete: false,
         };
-        let projection = if irrelevant(&line) {
+        let projection = if skip {
             None
         } else {
             let joined = line.as_slice().chain(&mut tail);
@@ -173,6 +203,58 @@ mod tests {
     use crate::ai_usage::State;
     use std::path::Path;
 
+    #[test]
+    fn skip_only_complete_known_codex_headers_and_commit_only_complete_records() {
+        let canonical = r#"{"timestamp":"2026-01-02T00:00:00.000Z","type":"event_msg","payload":{"type":"user_message","text":"token_count"}}"#;
+        let small = r#"{"timestamp":"12","type":"response_item","payload":{}}"#;
+        let large = format!("{}{}\n", canonical, " ".repeat(PREFIX * 2));
+        let input = format!("{small}\n{large}{canonical}\r\n{small}");
+        let offset = visit(input.as_bytes(), Source::Codex, |_| {
+            panic!("unnecessary projection")
+        });
+        assert_eq!(offset as usize, input.len() - small.len());
+        let mut count = 0;
+        for source in [Source::Claude, Source::Titles] {
+            let size = visit(input.as_bytes(), source, |_| count += 1);
+            assert_eq!(size, offset);
+        }
+        assert_eq!(count, 6);
+        let mut more = input;
+        more.push_str("\n{}\n");
+        let next = visit(&more.as_bytes()[offset as usize..], Source::Codex, |line| {
+            assert_eq!(line, "{}\n")
+        });
+        assert_eq!((offset + next) as usize, more.len());
+
+        for s in [
+            canonical.replace("user_message", "token_count"),
+            canonical.replace("user_message", r"token\u005fcount"),
+            canonical.replace("user_message", "x-unknown"),
+            canonical.replace("\"type\":\"event_msg\"", "\"type\": \"event_msg\""),
+            canonical.replace("user_message", "token_count\""),
+            r#"{"text":"not a header","type":"response_item"}"#.into(),
+            r#"{"timestamp":"ok","type":"compacted","payload":{}}"#.into(),
+        ] {
+            assert!(!irrelevant(s.as_bytes()), "{s}");
+        }
+    }
+
+    #[test]
+    fn noncompact_and_reordered_usage_records_keep_their_meaning() {
+        let rows = [
+            r#"{"payload":{"id":"demo","cwd":"home"}, "type": "session_meta"}"#,
+            r#"{"type": "turn_context","payload":{"model":"model"}}"#,
+            r#"{"timestamp":"1970-01-01T00:00:01Z","type":"event_msg","payload":{"info":{"total_token_usage":{"total_tokens":12},"last_token_usage":{"input_tokens":12}},"type":"token_count"}}"#,
+        ];
+        let input = rows.join("\n") + "\n";
+        let mut st = State::new(None);
+        let n = visit(input.as_bytes(), Source::Codex, |s| {
+            st.codex_line(s, Path::new("test"))
+        });
+        assert_eq!(n as usize, input.len());
+        assert_eq!(st.codex, vec![(1, 12)]);
+        assert_eq!(st.sessions["x:demo"].model.as_deref(), Some("model"));
+    }
 
     #[test]
     #[ignore = "synthetic CPU benchmark, no files or user data"]
@@ -183,7 +265,11 @@ mod tests {
         let big = "b".repeat(256 * 1024);
         let ts = "1970-01-01T00:00:10Z";
         writeln!(data, r#"{{"timestamp":"{ts}","type":"session_meta","payload":{{"id":"fixture","cwd":"test"}}}}"#).unwrap();
-        writeln!(data, r#"{{"timestamp":"{ts}","type":"turn_context","payload":{{"model":"test-model"}}}}"#).unwrap();
+        writeln!(
+            data,
+            r#"{{"timestamp":"{ts}","type":"turn_context","payload":{{"model":"test-model"}}}}"#
+        )
+        .unwrap();
         for n in 1..=64 {
             for _ in 0..8 {
                 writeln!(data, r#"{{"timestamp":"{ts}","type":"response_item","payload":{{"type":"message","body":"{small}"}}}}"#).unwrap();
@@ -194,16 +280,20 @@ mod tests {
         let start = std::time::Instant::now();
         let mut state = State::new(None);
         let mut projected = 0;
-        let n = visit(data.as_slice(), |s| {
+        let n = visit(data.as_slice(), Source::Codex, |s| {
             projected += 1;
             state.codex_line(s, Path::new("fixture"));
         });
         let elapsed = start.elapsed().as_micros();
         assert_eq!(n, data.len() as u64);
+        assert_eq!(projected, 66);
         assert_eq!(state.codex, vec![(10, 7); 64]);
         assert_eq!(state.rl.len(), 64);
         assert_eq!(state.rl[63].used, 41.5);
-        assert_eq!(state.sessions["x:fixture"].model.as_deref(), Some("test-model"));
+        assert_eq!(
+            state.sessions["x:fixture"].model.as_deref(),
+            Some("test-model")
+        );
         println!("usage_scan bytes={n} projected={projected} elapsed_us={elapsed}");
     }
 
@@ -223,7 +313,7 @@ mod tests {
         ];
         let input = rows.join("\r\n") + "\r\n";
         let mut st = State::new(None);
-        let consumed = visit(input.as_bytes(), |s| {
+        let consumed = visit(input.as_bytes(), Source::Codex, |s| {
             assert!(s.len() < 1024);
             st.codex_line(s, Path::new("test-log"));
             st.claude_line(s);
@@ -242,11 +332,13 @@ mod tests {
         let part = format!("{{\"id\":\"2\",\"body\":\"{body}\",\"thread_name\":\"解析\"");
         let input = first.clone() + &part;
         let mut rows = Vec::new();
-        let n = visit(input.as_bytes(), |s| rows.push(s.to_owned()));
+        let n = visit(input.as_bytes(), Source::Codex, |s| rows.push(s.to_owned()));
         assert_eq!(n as usize, first.len());
         assert_eq!(rows.len(), 1);
         let input = input + "}\nnext\n";
-        let n2 = visit(&input.as_bytes()[n as usize..], |s| rows.push(s.to_owned()));
+        let n2 = visit(&input.as_bytes()[n as usize..], Source::Codex, |s| {
+            rows.push(s.to_owned())
+        });
         assert_eq!(n + n2, input.len() as u64);
         assert_eq!(rows.len(), 3);
         assert!(rows[1].contains("解析"));
@@ -263,7 +355,7 @@ mod tests {
             .chain(io::repeat(b'a').take(size))
             .chain(end.as_slice());
         let mut seen = 0;
-        let n = visit(input, |s| {
+        let n = visit(input, Source::Codex, |s| {
             assert_eq!(s, "{}\n");
             seen += 1;
         });

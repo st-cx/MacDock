@@ -477,7 +477,8 @@ impl State {
             return;
         }
         let start = tail.offset;
-        let done = lines::visit((&mut f).take(len - start), |s| {
+        let source = if claude { lines::Source::Claude } else { lines::Source::Codex };
+        let done = lines::visit((&mut f).take(len - start), source, |s| {
             if claude {
                 self.claude_line(s);
             } else {
@@ -545,7 +546,7 @@ impl State {
     }
 
     fn codex_line(&mut self, s: &str, path: &Path) {
-        if s.contains("\"type\":\"session_meta\"") || s.contains("\"type\":\"turn_context\"") {
+        if s.contains("\"session_meta\"") || s.contains("\"turn_context\"") {
             if let Ok(v) = serde_json::from_str::<Value>(s) {
                 let p = &v["payload"];
                 if v["type"] == "session_meta" {
@@ -555,6 +556,7 @@ impl State {
                         st.cwd = p["cwd"].as_str().map(String::from);
                         st.branch = p["git"]["branch"].as_str().map(String::from);
                     }
+                    return;
                 } else if v["type"] == "turn_context" {
                     if let Some(id) = self.codex_ids.get(path) {
                         let st = self.sessions.entry(format!("x:{id}")).or_default();
@@ -565,9 +567,9 @@ impl State {
                             st.cwd = Some(c.to_string());
                         }
                     }
+                    return;
                 }
             }
-            return;
         }
         if !s.contains("\"token_count\"") {
             return;
@@ -626,7 +628,7 @@ impl State {
             return;
         }
         let titles = &mut self.codex_titles;
-        tail.offset += lines::visit((&mut f).take(len - tail.offset), |line| {
+        tail.offset += lines::visit((&mut f).take(len - tail.offset), lines::Source::Titles, |line| {
             if let Ok(v) = serde_json::from_str::<Value>(line) {
                 if let (Some(id), Some(t)) = (v["id"].as_str(), v["thread_name"].as_str()) {
                     titles.insert(id.to_string(), t.to_string());
