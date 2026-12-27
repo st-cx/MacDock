@@ -1374,6 +1374,57 @@ fn opening_keeps_scene_while_idle_and_honours_only_the_requested_opacity() {
 }
 
 #[test]
+#[ignore="private desktop and delayed synthetic maximized window"]
+fn opening_visible_plate_crossfades_after_a_late_maximize_without_repainting_icons() {
+    with_dock_window(|hwnd| {
+        for scale in [1.1, 1.25, 1.5] {
+            let mut d = opening_dock(hwnd, scale);
+            d.cfg.snow = false;
+            d.cfg.music_controls = false;
+            d.cfg.quick_actions = false;
+            d.cfg.auto_hide = false;
+            d.backdrop.as_mut().unwrap().test_open_color(Color::from_rgba8(16,16,16,255));
+            let at = (-200., -200.);
+            for _ in 0..120 {
+                opening_step(&mut d, at);
+                if d.hide == 0. && !d.awake { break; }
+            }
+            d.backdrop.as_ref().unwrap().publish_test_rows(|_| 16);
+            d.handle(DockEv::BackdropReady);
+            opening_step(&mut d, at);
+            assert_eq!(d.hide, 0.);
+            let (left, top, width, height) = d.plate_box();
+            let y = ((top + height * 0.48) * scale).round() as usize;
+            let start = ((left + height) * scale).ceil() as usize;
+            let end = ((left + width - height) * scale).floor() as usize;
+            let sf = d.surface.as_mut().unwrap();
+            let row = y * sf.w as usize;
+            let over = d.over.as_ref().unwrap().data();
+            let pixels = sf.bytes();
+            let loc = (start..end).map(|x| 4 * (row + x))
+                .find(|&j| over[j + 3] == 0 && pixels[j + 3] == 255 && pixels[j] < 50).unwrap();
+            let base = pixels[loc];
+            let overlay = d.over.as_ref().unwrap().clone();
+            d.last_paint = Instant::now() - Duration::from_secs(3);
+            d.reveal_glass.foreground(Instant::now() - Duration::from_millis(740));
+            d.backdrop.as_ref().unwrap().publish_test_rows(|_| 241);
+            d.handle(DockEv::BackdropReady);
+            let mut values = vec![base];
+            for _ in 0..18 {
+                opening_step(&mut d, at);
+                values.push(d.surface.as_mut().unwrap().bytes()[loc]);
+                assert!(overlay.data() == d.over.as_ref().unwrap().data(), "static icons changed");
+            }
+            println!("late maximize, scale={scale} visible={values:?}");
+            assert_eq!(values[0], values[1]);
+            assert!(values[2] > values[1] && values[17] > 185);
+            assert!(values.windows(2).all(|p| p[1] >= p[0] && p[1] - p[0] < 30));
+            assert!(!d.reveal_glass.active());
+        }
+    });
+}
+
+#[test]
 #[ignore="real Dock, synthetic desktop compositor and pointer on a private desktop"]
 fn opening_composite_is_stable_across_a_bright_status_bar_and_real_hover() {
     with_dock_window(|hwnd| {

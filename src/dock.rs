@@ -2930,13 +2930,18 @@ impl Dock {
         true
     }
 
+    fn keep_material_strip(&self) -> bool {
+        let motion = !self.hidden && self.hide < 1. && material::capture(&self.cfg) && !self.cfg.motion_reduced();
+        self.reveal_glass.retains_strip(self.behind.as_ref(), motion)
+    }
+
     fn release_idle_surfaces(&mut self) {
         if !self.panels.beat_timer && (!self.cfg.live_glass || !self.backdrop.as_ref().is_some_and(|b| b.has_pixels())) {
             if self.press_cache.is_none() { self.surface=None; }
             self.over=None;
             self.outlines=Default::default();
             self.panels.release_resting();
-            if !self.reveal_glass.needs_scene() { self.behind=None; }
+            if !self.keep_material_strip() { self.behind=None; }
             self.wall_strip=None;
         }
     }
@@ -4728,7 +4733,8 @@ impl Dock {
             })() };
             if let Some(c) = fresh {
                 let mut scene=(region,self.backdrop_gen,glass_id,c);
-                self.reveal_glass.replace(Instant::now(),old_scene,&mut scene,self.backdrop.as_ref());
+                let motion = !self.hidden && self.hide < 1. && self.cfg.live_glass && !self.cfg.motion_reduced();
+                self.reveal_glass.replace(Instant::now(),old_scene,&mut scene,self.backdrop.as_ref(),motion);
                 self.behind=Some(scene);
             } else if !cached && self.reveal_glass.needs_scene() {
                 // A partial first WGC source cannot replace a real composite
@@ -5190,6 +5196,10 @@ impl Dock {
     }
     pub fn on_foreground(&mut self, h: HWND) {
         if !h.0.is_null() {
+            if h != self.last_app && !self.hidden && self.hide < 1. && material::capture(&self.cfg)
+                && !self.cfg.motion_reduced() {
+                self.reveal_glass.foreground(Instant::now());
+            }
             self.last_app = h;
             if !self.fullscreen && !self.hidden && self.hide<1. {
                 crate::overlay::keep_above_app(self.hwnd,h,self.display.rect);
@@ -5247,9 +5257,9 @@ impl Dock {
                             // The compositor retains the final frame. The next change
                             // rebuilds these intermediates from the unchanged source.
                             self.wall_strip=None;
-                            if !self.reveal_glass.needs_scene() { self.behind=None; }
+                            if !self.keep_material_strip() { self.behind=None; }
                             self.glass_layer=None;
-                            // Retain only the two small glass patches for control-only frames.
+                            // Keep the narrow scene reference and the control patches only.
                         }
                         let deep=idle && windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.dwTime)>60000;
                         if (idle || self.hide >= 1.0) && !self.awake && self.hovered.is_none() && !self.dragging {

@@ -448,6 +448,46 @@ impl Continuity {
     }
 }
 
+// The foreground notification and its final WGC pixels can be many refreshes
+// apart. Arm a sensitive comparison, but do not animate until the plate really
+// changes. A large scene cut also covers an in-place maximize / restore.
+#[derive(Default)]
+struct Handoff {
+    foreground: Option<Instant>,
+    last_cut: Option<Instant>,
+    live: Option<bool>,
+    extended: bool,
+}
+
+impl Handoff {
+    fn begin(&mut self, now: Instant, old: &Pixmap, new: &Pixmap, live: bool, active: bool) -> bool {
+        let changed_source = self.live.replace(live).is_some_and(|prev| prev != live);
+        let foreground = self.foreground.is_some_and(|t| now.saturating_duration_since(t) < SEED_TTL);
+        // Both images are already blurred. Compare at most 96 distributed
+        // pixels. Ignore alpha, conversion noise, cursors and small updates.
+        let a = old.data().as_chunks::<4>().0;
+        let b = new.data().as_chunks::<4>().0;
+        let n = a.len().min(96);
+        let mut delta = 0;
+        for i in 0..n {
+            let j = (2 * i + 1) * a.len() / (2 * n);
+            delta += usize::from(a[j][0].abs_diff(b[j][0])
+                .max(a[j][1].abs_diff(b[j][1])).max(a[j][2].abs_diff(b[j][2])));
+        }
+        if delta < n * (if foreground || changed_source { 5 } else { 16 }) { return false; }
+        let quiet = self.last_cut.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(180));
+        self.last_cut = Some(now);
+        self.foreground = None;
+        if foreground || changed_source || quiet {
+            self.extended = false;
+            return true;
+        }
+        // A splash can be replaced just before the fade ends. Allow a
+        // single extension. Ordinary video cannot indefinitely defer settle.
+        active && !std::mem::replace(&mut self.extended, true)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Reveal {
     swatch: Option<Swatch>,
@@ -460,6 +500,7 @@ pub(super) struct Reveal {
     open: Option<Pixmap>,
     waiting: Option<Owner>,
     continuity: Option<Continuity>,
+    handoff: Option<Handoff>,
 }
 
 fn same_size(a:&Pixmap,b:&Pixmap)->bool {
@@ -487,6 +528,7 @@ impl Reveal {
     }
 
     pub fn start(&mut self, now: Instant, owner: Owner) {
+        self.handoff = None;
         self.swatch=self.swatch.take().filter(|s|s.owner==owner && now.saturating_duration_since(s.when)<=SEED_TTL);
         self.armed=Some(owner);
         self.open=None;
@@ -521,7 +563,24 @@ impl Reveal {
         self.open.take()
     }
 
-    pub fn replace(&mut self, now: Instant, old: Option<Scene>, new: &mut Scene, source: Option<&crate::backdrop::Backdrop>) {
+    pub fn foreground(&mut self, now: Instant) {
+        self.handoff.get_or_insert_with(Handoff::default).foreground = Some(now);
+    }
+
+    pub fn retains_strip(&self, scene: Option<&Scene>, motion: bool) -> bool {
+        self.needs_scene() || (motion && scene.is_some_and(|s| s.3.data().len() <= MAX_FADE_BYTES))
+    }
+
+    pub fn replace(&mut self, now: Instant, old: Option<Scene>, new: &mut Scene,
+        source: Option<&crate::backdrop::Backdrop>, motion: bool)
+    {
+        if motion {
+            self.handoff.get_or_insert_with(Handoff::default);
+        } else {
+            self.handoff = None;
+            self.from = None;
+            self.started = None;
+        }
         let live = source.is_some_and(|b| b.has_pixels());
         if live && self.waiting.is_some() && source.is_some_and(|b| b.saw_desktop()) {
             // The worker confirmed an empty desktop before this app arrived.
@@ -534,6 +593,8 @@ impl Reveal {
 
     fn replace_for(&mut self, now: Instant, old: Option<Scene>, new: &mut Scene, live: bool, owner: impl FnOnce() -> Owner) {
         self.armed = None;
+        // Match the pre-open sample only to its own foreground. If focus
+        // moved before the worker replied, use a normal material handoff.
         if let Some(source) = self.waiting.take() {
             let Some(old) = old else {
                 // First rendering of the real pre-open sample. If WGC won
@@ -543,34 +604,51 @@ impl Reveal {
             };
             // The initial WGC frame may arrive after the entire slide (cold
             // GPU, monitor resume). Hand off by scene identity, not a timeout.
-            if old.0 != new.0 || old.2 != new.2 || !same_size(&old.3, &new.3)
-                || source != owner()
-            {
+            if old.0 != new.0 || old.2 != new.2 || !same_size(&old.3, &new.3) {
                 return;
             }
-            if live {
-                self.continuity = Continuity::between(source, &old.3, &new.3);
-            } else {
-                // No WGC pixels yet, including the empty catalog of a real
-                // desktop. A subsequent genuine app change must still work.
-                self.waiting = Some(source);
+            if source == owner() {
+                if live {
+                    self.continuity = Continuity::between(source, &old.3, &new.3);
+                } else {
+                    self.waiting = Some(source);
+                }
+                if let Some(h) = self.handoff.as_mut() { h.live = Some(live); }
+                new.3 = old.3;
+                return;
             }
-            new.3 = old.3;
+            self.accept(now, Some(old), new, live);
             return;
         }
         if let Some(mut continuity) = self.continuity.take() {
-            if let Some(old) = old.filter(|s| live && s.0 == new.0 && s.2 == new.2) {
+            if let Some(old) = old.as_ref().filter(|s| live && s.0 == new.0 && s.2 == new.2) {
                 if continuity.owner == owner() && continuity.follow(&old.3, &mut new.3) {
                     self.continuity = Some(continuity);
                 }
             }
-            return;
+        }
+        self.accept(now, old, new, live);
+    }
+
+    fn accept(&mut self, now: Instant, old: Option<Scene>, new: &Scene, live: bool) {
+        let aligned = old.as_ref().is_some_and(|s| s.0 == new.0 && same_size(&s.3, &new.3));
+        if !aligned || new.3.data().len() > MAX_FADE_BYTES {
+            self.from = None;
+            if let Some(h) = self.handoff.as_mut() { h.live = Some(live); }
+        } else if let (Some(h), Some(previous)) = (self.handoff.as_mut(), old.as_ref()) {
+            // Compare after HDR correction. Reuse the strip already on screen
+            // (including a partially blended frame), never queue old targets.
+            if h.begin(now, &previous.3, &new.3, live, self.from.is_some()) {
+                if self.from.is_none() { self.from = old.map(|s| s.3); }
+                self.remaining = FADE_SECONDS;
+                self.hold = 0.;
+                self.started = None;
+                self.revision = self.revision.wrapping_add(1);
+                return;
+            }
         }
         // Both preview and on-demand sampling failed. Keep the bounded
         // recovery path for old drivers rather than retrying a visible DC.
-        if self.from.as_ref().is_some_and(|p|!same_size(p,&new.3)){
-            self.from=None;
-        }
         if live { self.hold=0.; if self.from.is_some() {self.started=None;} }
         if self.from.is_some() || self.started.is_none_or(|t|now.saturating_duration_since(t)>FIRST_FRAME)
             || new.3.data().len()>MAX_FADE_BYTES {return;}
@@ -593,7 +671,7 @@ impl Reveal {
     /// which the window-only feed cannot reconstruct. Until the live source
     /// matches or genuinely changes, this narrow blurred strip is the reference.
     pub fn needs_scene(&self) -> bool {
-        self.waiting.is_some() || self.continuity.is_some()
+        self.waiting.is_some() || self.continuity.is_some() || self.active()
     }
 
     pub fn generation(&self, backdrop:u64)->u64 {
@@ -668,6 +746,85 @@ mod reveal_tests {
     }
 
     #[test]
+    fn delayed_foreground_and_maximize_blend_on_arrival_without_a_visible_step() {
+        let start = Instant::now();
+        for hz in [60., 90., 120., 144., 165., 240.] {
+            for (announced, end) in [(true, 29u8), (false, 243u8)] {
+                let mut state = Reveal::default();
+                if announced { state.foreground(start); }
+                let mut previous = scene(19);
+                let ptr = previous.3.data().as_ptr();
+                let now = start + Duration::from_millis(860);
+                let mut target = scene(end);
+                state.replace(now, Some(previous), &mut target, None, true);
+                assert!(state.active());
+                assert_eq!(state.scene(&target.3).data().as_ptr(), ptr);
+                let mut prior = 19;
+                let mut frames = 0;
+                while state.active() {
+                    state.advance(1. / hz, Some(&target.3));
+                    let level = state.scene(&target.3).data()[0];
+                    assert!(level >= prior && level - prior <= 34);
+                    prior = level;
+                    frames += 1;
+                    assert!(frames <= 31);
+                }
+                assert_eq!(prior, end);
+                assert!((frames as f64 / hz - FADE_SECONDS).abs() < 1. / hz + 1e-6);
+                previous = target;
+                let mut small = scene(end - 2);
+                state.replace(now, Some(previous), &mut small, None, true);
+                assert!(!state.active());
+            }
+        }
+    }
+
+    #[test]
+    fn rapid_foreground_reversal_reuses_the_displayed_strip_and_video_can_settle() {
+        let now = Instant::now();
+        let mut state = Reveal::default();
+        let mut light = scene(248);
+        state.replace(now, Some(scene(18)), &mut light, None, true);
+        for _ in 0..6 { state.advance(1. / 120., Some(&light.3)); }
+        let mid = state.scene(&light.3).data()[0];
+        assert!((90..135).contains(&mid));
+        let addr = state.scene(&light.3).data().as_ptr();
+        let mut dark = scene(27);
+        state.foreground(now + Duration::from_millis(47));
+        state.replace(now + Duration::from_millis(50), Some(light), &mut dark, None, true);
+        assert_eq!(state.scene(&dark.3).data().as_ptr(), addr);
+        assert_eq!(state.scene(&dark.3).data()[0], mid);
+        state.advance(1. / 120., Some(&dark.3));
+        assert!(state.scene(&dark.3).data()[0] < mid);
+        for i in 1..=60 {
+            let mut next = scene(if i % 2 == 0 { 230 } else { 64 });
+            state.replace(now + Duration::from_millis(50 + i * 8), Some(dark), &mut next, None, true);
+            state.advance(0.008, Some(&next.3));
+            if i >= 20 { assert!(!state.active()); }
+            dark = next;
+        }
+        assert_eq!(state.scene(&dark.3).data()[0], 230);
+    }
+
+    #[test]
+    fn reduced_motion_and_hidden_plate_do_not_hold_a_material_transition() {
+        let mut state = Reveal::default();
+        let now = Instant::now();
+        state.foreground(now);
+        let mut next = scene(215);
+        state.replace(now, Some(scene(18)), &mut next, None, false);
+        assert!(!state.active());
+        assert!(!state.retains_strip(Some(&next), false));
+        assert_eq!(state.scene(&next.3).data()[0], 215);
+        let mut dark = scene(27);
+        state.replace(now, Some(next), &mut dark, None, true);
+        assert!(state.active());
+        state.remember(now, (42, 2), &dark);
+        assert!(!state.active() && !state.needs_scene());
+        assert!(state.handoff.is_none());
+    }
+
+    #[test]
     fn rapid_reveal_reuses_only_a_tiny_current_foreground_swatch() {
         let now=Instant::now();
         let owner=(37,2);
@@ -678,7 +835,7 @@ mod reveal_tests {
             assert_eq!(state.swatch.as_ref().unwrap().sample.data().len(),768);
             let start=now+Duration::from_millis(elapsed);
             state.start(start,other);
-            state.replace(start,None,&mut wallpaper,None);
+            state.replace(start,None,&mut wallpaper,None,true);
             assert_eq!(state.active(),usable);
             let c=state.scene(&wallpaper.3).data()[2000];
             if usable {
@@ -791,7 +948,7 @@ mod reveal_tests {
         let mut app = scene(146);
         let mut b = crate::backdrop::Backdrop::test_source();
         b.test_new_window_after_desktop(app.0);
-        state.replace(now + Duration::from_millis(20), Some(empty), &mut app, Some(&b));
+        state.replace(now + Duration::from_millis(20), Some(empty), &mut app, Some(&b), true);
         assert_eq!(app.3.data()[0], 146);
         assert!(state.waiting.is_none() && state.continuity.is_none());
     }
