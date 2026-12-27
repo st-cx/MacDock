@@ -1,14 +1,14 @@
-# MacDock for Windows · v50.4.3
+# MacDock for Windows · v50.4.4
 
 **English** | [简体中文](./README.zh-CN.md)
 
 Keep favorite apps, running windows, and music controls together in a **glass Dock for Windows**. Drag icons to rearrange them. Click an icon to minimize or restore its window. You can leave the Dock visible on the desktop and keep it out of the way in full-screen games.
 
-**[Download the Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Windows-x64.zip.sha256) · [Reorder apps · 6s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [Genie animation · 7s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
+**[Download the Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.4.4/MacDock-V50.4.4-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.4.4/MacDock-V50.4.4-Windows-x64.zip.sha256) · [Reorder apps · 6s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [Genie animation · 7s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
 
 ![MacDock showing hover magnification, music controls on the left and shortcuts on the right, rendered with demo apps](docs/preview/dock.png)
 
-[Quick start](docs/quick-start.en.txt) · [中文指南](docs/quick-start.zh-CN.txt) · [Changes (Chinese)](docs/changes.zh-CN.md) · [Release notes](docs/release-v50.4.3.md) · [Tests and known limits (Chinese)](docs/QA.zh-CN.md)
+[Quick start](docs/quick-start.en.txt) · [中文指南](docs/quick-start.zh-CN.txt) · [Changes (Chinese)](docs/changes.zh-CN.md) · [Release notes](docs/release-v50.4.4.md) · [Tests and known limits (Chinese)](docs/QA.zh-CN.md)
 
 ## First launch
 
@@ -43,8 +43,8 @@ Multiple entries from the same main process of either app share one menu. Other 
 
 ## Move files between windows
 
-1. Drag a file to an app on the Dock. After about 0.8 seconds, move over the preview you want. Hold over an arrow to see more windows.
-2. Keep holding the mouse button as the window comes forward. Release inside the application's drop area. You can also right-click an app and choose **All windows**.
+1. Enable **Settings → Drag and drop → Choose a window while dragging files**. Drag a file to an app on the Dock. After about 0.8 seconds, move over the preview you want. Hold over an arrow to see more windows.
+2. Keep holding the mouse button as the window comes forward. Release inside the application's drop area. Dragging uses a row of previews regardless of your usual hover style.
 3. For a temporary split, enable Stage Manager under **Desktop**. Move to the middle of the left edge and Ctrl-click the destination card. Ctrl-click the same card again to undo. Shift-click groups the windows and lets you use Windows Snap.
 
 | Task | Where to look |
@@ -58,7 +58,7 @@ Multiple entries from the same main process of either app share one menu. Other 
 | Reduce animation or clutter | Choose simple zoom or follow Windows under **Motion**. Optional overlap hiding supersedes desktop auto-hide. |
 | Protect pins | **Drag and drop** offers paging, Shift to unpin, and a context menu action to undo removal. |
 
-[Rapid switching and memory tests](docs/performance-v50.4.3.zh-CN.md) · [Comparison with upstream v49.8](docs/performance-v50.4.2.zh-CN.md)
+[Close behavior and performance](docs/performance-v50.4.4.zh-CN.md) · [Rapid switching and memory tests](docs/performance-v50.4.3.zh-CN.md) · [Comparison with upstream v49.8](docs/performance-v50.4.2.zh-CN.md)
 
 <details>
 <summary>Drag and drop settings</summary>
@@ -66,6 +66,20 @@ Multiple entries from the same main process of either app share one menu. Other 
 ![Preview, file shelf and drag-out options](docs/preview/drag-settings-en.png)
 
 </details>
+
+## Preview an app's windows
+
+Enable **Dock Settings → Window switching → Preview windows on hover**. Open two windows in one app and rest the pointer on its Dock icon for about 0.4 seconds. Click a preview to switch to it. Choose a layout under **Dock Settings → Apps & pins → Window previews**.
+
+| Layout | What you see | How to request a close |
+| --- | --- | --- |
+| [**Tilted**](docs/preview/preview-tilted.png) (default) | Snapshots rotate with the cards and fill them from the top. Very wide or tall windows may be cropped. | Right-click a card. |
+| [**Framed**](docs/preview/preview-framed.png) | Upright previews fit within a border, with a separate title underneath. | Right-click a card. |
+| **Row view** | Thumbnails sit side by side with titles above them. Use the wheel or arrows to change pages when space runs out. | Click × or middle-click a preview. |
+
+Both fan styles show up to nine cards. If a preview is available only as a Windows thumbnail that cannot rotate, the whole fan may appear upright for that visit. Your preference stays the same. You can also right-click a Dock icon and choose a window by title. With more than 12 windows and the row picker available, the menu offers **All windows**.
+
+Mission Control and Dock previews can show the last frame Windows retained for a minimized window without restoring it. Protected content or a missing thumbnail and snapshot can leave only an icon or title.
 
 ## Switch between windows
 
@@ -84,8 +98,12 @@ Keep Alt down for about 68 ms after pressing Tab to see the panel. The order sta
 | Move forward or back | Hold Alt and press Tab or Shift+Tab |
 | Activate or cancel | Release Alt to activate, or press Esc to cancel |
 | Request a window close | Click ×, middle-click, or press Delete, W, or F4. This targets the front window of a group. Apps can still ask you to save. |
-| Close a whole group | Press Q and confirm |
+| Close a whole group | Press Q with the panel visible. Distinct browser profiles form separate groups when identifiable. |
 | Restore the Windows switcher | Turn off **Mac-style Alt+Tab** in **Settings → Window switching** |
+
+**Show Desktop** waits for a rendered surface before asking Windows to minimize the group. On return, the cover fades after the front window is ready or a timeout expires.
+
+**To skip MacDock's confirmation**, turn off **Settings → Apps & pins → Confirm before closing or quitting apps**. The same preference controls Alt+Tab, the Dock, previews, fan cards, recognized menu bar close commands, tab closing, and manual MacDock exit. With confirmation enabled, a group gets one prompt. Apps can still ask you to save.
 
 <details>
 <summary>Administrator windows, shortcut conflicts, and diagnostics</summary>
@@ -108,9 +126,9 @@ Enable Stage Manager under **Settings → Desktop**. Pause at the middle of the 
 - **Set a group aside or bring it back.** Click an empty patch of wallpaper, away from icons and widgets. Click again to restore the group.
 - **Combine or separate groups.** Shift-click another group or drag its thumbnail out to the right to combine it with the current group. Right-click a multi-window thumbnail to separate a window.
 
-[Download the offline guide (Chinese)](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Guide-zh-CN.html). Open it in your browser and choose **练习台前调度** to practice grouping, hiding, and restoring sample windows without moving your own.
+[Download the offline guide (Chinese)](https://github.com/st-cx/MacDock/releases/download/v50.4.4/MacDock-V50.4.4-Guide-zh-CN.html). Open it in your browser and choose **练习台前调度** to practice grouping, hiding, and restoring sample windows without moving your own.
 
-[![Download the interactive guide. The white dot marks an empty spot on the desktop.](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Guide-zh-CN.html)
+[![Download the interactive guide. The white dot marks an empty spot on the desktop.](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.4.4/MacDock-V50.4.4-Guide-zh-CN.html)
 
 ### Recover from live preview problems
 
@@ -176,6 +194,15 @@ If you cannot open Settings, quit all copies of MacDock. Open PowerShell in the 
 Launchpad refreshes installed apps in the background each time it opens. Right-click an app to add it to **My Apps** or use + to select a portable EXE or LNK shortcut. Drop one app onto another, type a folder name, and press Enter. Drag apps into existing folders or back to the My Apps tab to move them out. Right-click a folder to rename it, or press Esc to go back. Once customized, Launchpad opens on My Apps and search still covers the full catalog.
 
 </details>
+
+## Animation and memory
+
+- **After a pause.** Pressing the icon of a single minimized window can start loading its saved image in the background. The Dock checks the target again on release. Repeated missed refreshes now adjust animation timing. A late window list update won't replay an entrance after the window has settled.
+- **Minimize and restore.** Moving to the screen edge alone no longer warms up the graphics device for these animations. The Dock waits for the pointer to reach an eligible app. Before capturing another frame, MacDock can release an expired large image while keeping a recent one for a quick reversal.
+- **Open a new window.** The expansion uses a Windows compositor thumbnail, saving one transparent bitmap.
+- **Switch and preview.** Alt+Tab reuses its background buffer and signals the worker to stop on timeout or dismissal. Row view releases the previous app's background before building the next one and can reuse a drawing surface of the same size.
+
+Peak memory depends on window size, graphics drivers and overlapping animations. [See the test scenarios, metrics and limitations (Chinese)](docs/performance-v50.4.4.zh-CN.md).
 
 ## Updates, data, and privacy
 

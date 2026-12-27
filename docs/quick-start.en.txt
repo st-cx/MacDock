@@ -1,4 +1,4 @@
-MacDock v50.4.3  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.4.4  ·  Windows x64  ·  st-cx/MacDock
 
 Start here
 
@@ -23,15 +23,28 @@ Make it yours
 • Clock & input controls the input method indicator, volume, network speed, battery percentage and time format. Try yyyy-MM-dd ddd HH:mm:ss and press Enter to apply or Esc to cancel.
 • Motion has separate minimize and restore sliders from 0.15 to 1.50 seconds. Reduce Motion takes precedence. Choose continuous bouncing here if desired.
 • Material offers Glass, Frosted and Solid. Opacity leaves icons legible.
-• Right-click the Recycle Bin and choose Remove from Dock to hide its icon. Apps & pins can show it again and toggle the confirmation when closing or quitting from the Dock.
+• Right-click the Recycle Bin and choose Remove from Dock to hide its icon. Apps & pins can show it again.
+• Show Desktop waits for a rendered surface before asking Windows to minimize the group. On return, the cover fades after the front window is ready or a timeout expires.
+• Settings → Apps & pins → Confirm before closing or quitting apps controls the Dock, previews, fan cards, Alt+Tab, recognized menu bar close commands, tab closing and manual MacDock exit. Turning it off skips only MacDock’s prompt. Apps can still ask to save.
 • Apps & pins → Import taskbar pins lets you select apps in Windows order. Append deduplicates, replacement requires confirmation and you can undo the import while Settings stays open. Windows pins are never modified.
 • In Launchpad, right-click an app to add it to My Apps or choose + to select a portable EXE or shortcut. Drop one app onto another in My Apps and type a folder name. Press Enter to save, right-click to rename or Esc to go back.
 • Desktop lets you adjust widget frost. The built-in Notes and Tasks editor supports Ctrl+S and Esc.
 
+Preview an app’s windows
+
+Enable Dock Settings → Window switching → Preview windows on hover. With two or more windows under the same Dock icon, hover over it for about 0.4 seconds. Click a preview to switch windows. Choose the layout in Dock Settings → Apps & pins → Window previews.
+
+• Tilted fills each rotating card with a snapshot. Wide or tall images may be cropped. This is the default.
+• Framed fits an upright picture inside the card and places the title below it.
+• Row view shows thumbnails in a row. Use the wheel or arrows to change pages if needed.
+
+Right-click a fan card to request a close. In Row view, click × or middle-click the preview. Both fan styles show up to nine cards. If one window only has a thumbnail that cannot rotate, the whole fan may appear upright for that visit. Your saved layout stays the same.
+Mission Control and Dock previews can show the last frame Windows kept for a minimized window without restoring it. Protected content or unavailable images may leave only an icon or title.
+
 Work with two windows
 
 Enable Stage Manager under Desktop. Move to the middle of the left edge and Ctrl-click another card. To undo, reveal the left strip again and Ctrl-click the same card. For a lasting group, Shift-click and use Win + Left or Win + Right to snap the windows.
-For a direct transfer, drag a file over a Dock app for about 0.8 seconds. Hover over a preview or a paging arrow and wait for the destination. Keep the mouse button down until the pointer is inside the actual application's drop area. The app must support dropping that type of file.
+For a direct transfer, enable Drag and drop → Choose a window while dragging files. Drag a file over a Dock app for about 0.8 seconds. Multiple windows appear in a row regardless of your hover style. Hover over a preview or a paging arrow and wait for the destination. Keep the mouse button down until the pointer is inside the actual application's drop area. The app must support dropping that type of file.
 Drag files out of the Downloads or folder menu. For multiple trips, right-click a gap in the Dock, open File shelf, collect files, then use Drag all. The shelf holds up to 64 local paths in memory, requests a copy, and clears on exit. Clearing the shelf leaves originals intact.
 
 More options
@@ -47,7 +60,7 @@ More options
 Switch windows
 
 Tap Alt+Tab to go back to the previous app. Tap again to switch back. Stage Manager keeps your recent order. Alt+Tab and the Dock keep the previous window visible while the next one opens. Choose a card on the left to see its full expansion. To see the panel, hold Alt after pressing Tab. Shift+Tab reverses direction. Release Alt to activate or press Esc to dismiss.
-With the panel visible, click × or use the middle button, Delete, W or F4 to request a normal window close. The app can ask you to save. The front window of a group is targeted. Q asks before closing a group.
+With the panel visible, click × or use the middle button, Delete, W or F4 to request a normal window close. The app can ask you to save. The front window of a group is targeted. Q requests the whole group. With confirmation on, the group gets one prompt. Distinct browser profiles are separated when identifiable.
 Window switching offers one entry per window, current monitor filtering and the option to return Alt+Tab to Windows. Other keyboard tools, elevated apps, remote sessions or secure desktops can affect global shortcuts.
 Run macdock.exe --switcher-status to query the current session's local counters. A Windows switch event is only a hint, as some native shortcuts also produce one. No text, titles or individual key events are stored by this diagnostic.
 If the Windows switcher still appears over an elevated window, open Settings → Window switching and enable Support administrator windows. It is off by default. When enabled, the bundled Alt+Tab component requests administrator rights each time MacDock starts. Windows controls whether a prompt appears. If you decline, normal switching remains available. Toggle the option off and on to retry. The component exits when you disable this option, disable Mac-style Alt+Tab or quit MacDock. Keep MacDock itself at normal privilege. It may be unable to close elevated windows. Settings shows whether the component is running.

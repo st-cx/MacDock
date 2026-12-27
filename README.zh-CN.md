@@ -1,14 +1,14 @@
-# MacDock for Windows · v50.4.3
+# MacDock for Windows · v50.4.4
 
 **简体中文** | [English](./README.md)
 
 把常用应用、正在运行的窗口和音乐控制放进一个 **Windows 玻璃程序坞**。拖动图标就能重新排序，点按图标可以收起或恢复窗口。即使桌面上一直显示程序坞，玩全屏游戏时也能让它保持隐藏。
 
-**[下载 Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Windows-x64.zip.sha256) · [6 秒拖动演示](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
+**[下载 Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.4.4/MacDock-V50.4.4-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.4.4/MacDock-V50.4.4-Windows-x64.zip.sha256) · [6 秒拖动演示](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
 
 ![MacDock 图标悬停放大、左侧音乐控制与右侧快捷按钮，使用真实渲染器和示例应用](docs/preview/dock.png)
 
-[快速上手](docs/quick-start.zh-CN.txt) · [English guide](docs/quick-start.en.txt) · [改进汇总](docs/changes.zh-CN.md) · [发布说明](docs/release-v50.4.3.md) · [验证记录与已知限制](docs/QA.zh-CN.md)
+[快速上手](docs/quick-start.zh-CN.txt) · [English guide](docs/quick-start.en.txt) · [改进汇总](docs/changes.zh-CN.md) · [发布说明](docs/release-v50.4.4.md) · [验证记录与已知限制](docs/QA.zh-CN.md)
 
 ## 第一次运行
 
@@ -43,8 +43,8 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 
 ## 拖文件到另一扇窗口
 
-1. 把文件拖到程序坞里的目标应用，停留约 0.8 秒。应用有多扇窗口时，把指针移到目标预览。窗口很多时可停在翻页箭头上。
-2. 等目标窗口来到前面，保持按住鼠标，移进真实窗口的接收区域再松开。也可以先右键应用，选「全部窗口」浏览预览。
+1. 在「设置 → 拖放」开启「拖文件时选择目标窗口」。把文件拖到程序坞里的目标应用，停留约 0.8 秒。应用有多扇窗口时，把指针移到目标预览。窗口很多时可停在翻页箭头上。
+2. 等目标窗口来到前面，保持按住鼠标，移进真实窗口的接收区域再松开。拖文件时使用横向预览，平时的悬停样式不受影响。
 3. 想让两个窗口临时并排，先启用「设置 → 桌面 → 台前调度」。把鼠标移到屏幕左边缘中段，按住 Ctrl 单击目标卡片。拖完后再次 Ctrl 单击同一卡片即可还原。要用 Windows 贴靠，按住 Shift 单击合组，再用 Win + 方向键。
 
 | 常用操作 | 在哪里 |
@@ -58,7 +58,7 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 | 轻量模式 | 「动效」可选简洁缩放、跟随 Windows 或减弱动态效果。「程序坞」可单独启用遮挡隐藏，开启后优先于非全屏自动隐藏。 |
 | 避免误拖 | 「拖放」可以开启图标分页和按住 Shift 才能拖出取消固定。误删后可在右键菜单撤销。 |
 
-[连续切换与内存测试](docs/performance-v50.4.3.zh-CN.md) · [与上游 v49.8 对比](docs/performance-v50.4.2.zh-CN.md) · [离线图解与练习](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Guide-zh-CN.html)
+[关闭策略与性能测试](docs/performance-v50.4.4.zh-CN.md) · [连续切换与内存测试](docs/performance-v50.4.3.zh-CN.md) · [与上游 v49.8 对比](docs/performance-v50.4.2.zh-CN.md) · [离线图解与练习](https://github.com/st-cx/MacDock/releases/download/v50.4.4/MacDock-V50.4.4-Guide-zh-CN.html)
 
 <details>
 <summary>查看拖放、窗口切换和后台应用的设置截图</summary>
@@ -70,6 +70,21 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 | ![按名称或拼音筛选](docs/preview/tray-search.png) | ![选择常用图标固定到顶部](docs/preview/tray-pins.png) |
 
 </details>
+
+## 在程序坞预览同一应用的窗口
+
+在「程序坞设置 → 窗口切换」开启**悬停预览应用窗口**。用同一应用打开两扇窗口，把鼠标停在它的程序坞图标上约 0.4 秒。**单击预览**即可切换。要换样式，打开「程序坞设置 → 应用与固定项 → 窗口预览」。
+
+| 旋转铺满 | 直立留边 |
+|:---:|:---:|
+| ![旋转铺满示意，图片随扇形卡片倾斜，标题叠在下侧](docs/preview/preview-tilted.png) | ![直立留边示意，窗口按原比例缩放，标题独占下方一行](docs/preview/preview-framed.png) |
+| 默认样式。快照随卡片旋转，顶部对齐。特别宽或高的窗口会裁掉部分画面。 | 卡片沿弧线排开，窗口画面保持直立，四周留边。适合分辨竖屏窗口和标题相近的文档。 |
+
+上图使用合成窗口演示。两种扇形样式最多展示 9 张卡片。**右键点卡片会请求关闭对应窗口**。如果某扇窗口只有直立的系统缩略图可用，本次展开可能整组改用直立卡片，已选样式保持不变。
+
+**横向预览**把窗口排成一行，放不下时用滚轮或箭头翻页。点 × 或按中键请求关闭一个窗口。也可右键程序坞图标按标题选窗口。超过 12 扇窗口且横向预览可用时，菜单中还有「全部窗口」。
+
+「桌面概览」和程序坞预览会尝试显示 Windows 为最小化窗口保留的最后一帧，无需先还原窗口。遇到受保护的内容，或系统缩略图和快照都不可用时，预览可能只有图标或标题。
 
 ## 选择窗口切换方式
 
@@ -88,8 +103,12 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 | 向前或向后选择 | 按住 Alt，按 Tab 或 Shift+Tab |
 | 打开所选窗口或取消 | 松开 Alt 确认，按 Esc 取消 |
 | 请求关闭一个窗口 | 点 ×、按鼠标中键、Delete、W 或 F4。分组时针对最前面的窗口，应用仍可提示保存 |
-| 请求关闭整组 | 按 Q，再确认 |
+| 请求关闭整组 | 等面板出现后按 Q。能识别出不同的浏览器配置时，各配置分别成组 |
 | 恢复 Windows 的切换器 | 在「设置 → 窗口切换」关闭「Mac 风格的 Alt+Tab」 |
+
+**显示桌面**　右侧的「显示桌面」先等待过渡画面就绪，再让 Windows 收起窗口。再次点击时，MacDock 等待目标窗口响应和绘制，再淡出过渡画面。慢窗口有超时保护。
+
+**不想每次点确定？** 在「程序坞设置 → 应用与固定项」关闭「关闭窗口或退出应用前确认」。它同时控制 Alt+Tab、程序坞菜单、窗口预览、扇形卡片、顶部菜单中可识别的关闭命令、关闭当前标签页和手动退出程序坞。打开时整组只确认一次。应用自己的保存提示仍然有效。
 
 <details>
 <summary>管理员窗口、快捷键冲突与切换诊断</summary>
@@ -112,9 +131,9 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 - **收起或恢复整组。** 单击一块露出的空白壁纸，再点一次即可恢复。请避开图标和小组件。
 - **合并或拆分。** 按住 Shift 点击另一组，或将缩略图向右拖出侧栏，即可合并。右键多窗口组的缩略图可拆出一个窗口。
 
-[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Guide-zh-CN.html)，在浏览器打开后选择「练习台前调度」。你可以在示例桌面上练习分组、收起和恢复，不影响自己的窗口。
+[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.4.4/MacDock-V50.4.4-Guide-zh-CN.html)，在浏览器打开后选择「练习台前调度」。你可以在示例桌面上练习分组、收起和恢复，不影响自己的窗口。
 
-[![点击下载交互练习，右侧白点标出可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Guide-zh-CN.html)
+[![点击下载交互练习，右侧白点标出可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.4.4/MacDock-V50.4.4-Guide-zh-CN.html)
 
 ### 实时预览异常时如何恢复
 
@@ -180,6 +199,15 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 启动台每次打开时会在后台刷新已安装应用。右键应用添加到「我的应用」，点 + 可选择便携 EXE 或 LNK。把两个应用拖到一起，输入文件夹名后按 Enter。可以拖进现有文件夹，也可以在文件夹里把图标拖到「我的应用」标签上移出。右键文件夹可重命名，Esc 返回。已有收藏或分组时默认打开「我的应用」，搜索仍覆盖整个应用目录。
 
 </details>
+
+## 动画与内存
+
+- **隔一会儿再打开**　单窗口收起较久后，按下图标就能在后台读回已有快照，松手时复核目标。系统连续错过刷新时，动画按实际出帧节奏推进。新启动的窗口已经显示一段时间后不会补播展开动画。
+- **点击收放**　鼠标刚到屏幕边缘时不再预热收放动画的图形设备。移到具备收放条件的应用图标时才尝试预热。再次采集前台窗口前，可先释放过期大图，保留快速反向点击仍可用的画面。
+- **打开新窗口**　展开动画直接用 Windows 合成器的缩略图，省去一张透明底图。
+- **切换与预览**　Alt+Tab 复用玻璃背景缓冲，超时或切换结束后通知后台任务停止。横向预览换到另一应用时先释放旧背景，尺寸相同可复用画布。
+
+窗口分辨率、显卡驱动和同时运行动画的数量都会影响内存峰值。[查看测试场景、测量口径与限制](docs/performance-v50.4.4.zh-CN.md)。
 
 ## 升级、数据与隐私
 
