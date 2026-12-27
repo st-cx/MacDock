@@ -367,7 +367,34 @@ impl Rail {
     /// An interrupted rail flight belongs to the Dock until the next
     /// selection. Transfer it back before cancel_direct destroys its host.
     pub(super) fn take_motion(&mut self) -> Option<Flight> {
-        self.flight.take().or_else(|| self.direct.as_mut()?.cover.take())
+        self.flight.take().or_else(|| self.direct.as_mut()?.cover.take()).or_else(|| {
+            let host = self.idle_motion.take()?;
+            cancel(self.host, RETIRE_HOST);
+            Some(*host)
+        })
+    }
+
+    /// Keep one hidden NOREDIRECTIONBITMAP host only after a second rapid
+    /// interruption. Never retain a thumbnail, captured bitmap, or operation.
+    fn retire_interrupted(&mut self, mut old: Flight, now: Instant) {
+        if !self.last_transfer.replace(now).is_some_and(|t|
+            now.saturating_duration_since(t) < Duration::from_millis(900))
+        {
+            return;
+        }
+        unsafe {
+            let _ = ShowWindow(old.host, SW_HIDE);
+            if IsWindowVisible(old.host).as_bool() || SetTimer(self.host, RETIRE_HOST, 750, None) == 0 {
+                return;
+            }
+        }
+        old.handoff = None;
+        old.still = None;
+        old.tracks.clear();
+        old.restoring = None;
+        old.pending = None;
+        old.outgoing = None;
+        self.idle_motion = Some(Box::new(old));
     }
 
     pub(super) fn cancel_direct(&mut self) {
@@ -538,6 +565,9 @@ impl Rail {
                 if !id.valid() || !select(&mut self.groups, id, false) {return;}
                 self.apply(false);
                 self.sync_sidebar();
+                if let Some(old) = s.cover.take() {
+                    self.retire_interrupted(old, now);
+                }
                 return;
             }
         } else {

@@ -1041,6 +1041,7 @@ fn user_alternates_rail_and_dock_without_parallel_overlays() {
         for run in 0..runs {
             let mut r = scene.open();
             if run == 1 { initial = resources(); }
+            let created = COUNTS.get()[0];
             for j in 0..6 {
                 let restore = j%2 == 0;
                 genie.burst_play(&tile,restore);
@@ -1085,6 +1086,15 @@ fn user_alternates_rail_and_dock_without_parallel_overlays() {
                     check_active(&r,desired);
                 }
             }
+            let made = COUNTS.get()[0] - created;
+            assert_eq!(made, 2, "six gestures should create only two motion hosts");
+            let parked = r.idle_motion.as_deref().expect("interrupted host");
+            let raw = parked.host;
+            assert!(parked.tracks.is_empty() && parked.still.is_none() && parked.handoff.is_none());
+            assert!(parked.pending.is_none() && parked.restoring.is_none() && parked.outgoing.is_none());
+            assert!(!unsafe { IsWindowVisible(raw) }.as_bool());
+            r.event_at(WM_TIMER, RETIRE_HOST, POINT::default());
+            assert!(r.idle_motion.is_none() && !unsafe { IsWindow(raw) }.as_bool());
             if run > 0 {
                 let after = resources();
                 assert!(after.0<=initial.0+8 && after.1<=initial.1+4,"GDI/USER {initial:?} -> {after:?}");
