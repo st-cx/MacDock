@@ -5,7 +5,7 @@ use crate::{display, gfx, shell};
 mod guard;
 mod pair;
 mod dock_switch;
-pub(crate) use dock_switch::{activate_from_dock, cancel_switch_for, dirty_client, reselecting, switching};
+pub(crate) use dock_switch::{activate_direct, cancel_switch_for, dirty_client, reselecting, switching};
 mod handoff;
 use handoff::{Handoff,Still};
 #[cfg(test)] mod stress;
@@ -19,7 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use std::{cell::RefCell,time::Instant};
 
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
-pub static TRACK_TAP:AtomicBool=AtomicBool::new(false);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The switcher and mouse hook live on separate threads from the rails.
+pub(crate) fn active_on_ui_thread() -> bool { ACTIVE.load(Ordering::Acquire) }
 static SERIAL:AtomicUsize=AtomicUsize::new(0);
 struct DesktopTap {host:usize,seq:usize,start:Instant,down:POINT,up:POINT}
 #[derive(Default)]
@@ -1634,7 +1636,7 @@ pub fn event(h:HWND,msg:u32,wp:usize,p:Option<POINT>,genie:Option<&mut crate::ge
 pub fn off(){
     if !enabled() || RAILS.with(|v|v.try_borrow_mut().is_err()){return;}
     track_geometry(false);
-    TRACK_TAP.store(false,Ordering::Relaxed);SERIAL.fetch_add(1,Ordering::Relaxed);DOWN.take();
+    ACTIVE.store(false,Ordering::Release);SERIAL.fetch_add(1,Ordering::Relaxed);DOWN.take();
     crate::genie::stage_edge(HWND::default());
     drop(RAILS.take());
     recover();
@@ -1662,7 +1664,7 @@ pub fn toggle(){
     if enabled(){off();return;}
     let rails=std::iter::once(display::Display::primary()).chain(display::secondary()).filter_map(Rail::new).collect();
     RAILS.set(rails);
-    TRACK_TAP.store(enabled(),Ordering::Relaxed);
+    ACTIVE.store(enabled(),Ordering::Release);
     track_geometry(SIDEBAR.get() && enabled());
     RAILS.with(|v|if let Some(r)=v.borrow().first(){crate::genie::stage_edge(r.host);});
     RAILS.with(|v|for r in v.borrow().iter(){timer(r.host,START,100);});
@@ -1829,7 +1831,7 @@ pub(crate) fn preview_private_client(h:HWND){
     SIDEBAR.set(false);
     stress::TESTING.set(true);
     RAILS.set(vec![r]);
-    assert!(!activate_from_dock(h));
+    assert!(!activate_direct(h));
     let mut r=RAILS.take().pop().unwrap();
     assert_eq!(r.pending(),Some(id));
     let start=Instant::now();

@@ -154,14 +154,13 @@ impl Landing {
     }
 }
 
-// On a Chromium restore the first visible top-level surface may be a
-// single clear colour. Keeping the previous window *behind* that opaque
-// surface does not cover it. Reuse its existing DWM representation, only
-// for the short interval before a direct Stage restore has usable content.
-// No snapshot, CPU bitmap, input, or animation on the foreign window.
+// First paint can trail activation even for a native client. Fade the
+// outgoing DWM surface over the new one, with the real source still alive
+// underneath. No desktop readback, CPU bitmap or changes to foreign styles.
 struct ForegroundCover {
     thumb: Thumb, // unregister before destroying host
     _host: Flight,
+    source: Id,
     rect: RECT,
     alpha: u8,
     since: Instant,
@@ -171,7 +170,7 @@ struct ForegroundCover {
 impl ForegroundCover {
     fn new(screen: RECT, source: &Entry, target: Id, foreground: HWND) -> Option<Self> {
         if source.id.0 != foreground || source.id == target || ICONS_ONLY.get()
-            || !crate::flyout::motion() || !shell::composited_client(target.0)
+            || !crate::flyout::motion()
             || !target.marked() || !unsafe { IsIconic(target.0).as_bool() }
         { return None; }
         let bounds = ready(source.id, screen)?;
@@ -182,10 +181,13 @@ impl ForegroundCover {
         let rect = local(bounds,screen);
         if !thumb.show(rect,255){return None;}
         crate::overlay::show_below_dock(host.host);
-        Some(Self { thumb, _host:host, rect, alpha:255, since:frame_time(), fade:None })
+        Some(Self { thumb, _host:host, source:source.id, rect, alpha:255, since:frame_time(), fade:None })
     }
 
     fn step(&mut self, now: Instant, clean: Option<Instant>) -> bool {
+        if !self.source.valid() || self.source.marked() || unsafe { IsIconic(self.source.0).as_bool() } {
+            return false;
+        }
         // Start revealing during, not after, the existing paint interval.
         // Once started never jump back to opaque. Even a hung destination
         // cannot leave a click-through replica over the user's next action.
@@ -375,10 +377,19 @@ impl Rail {
         if self.pair.as_ref().is_some_and(|p| p.contains(id.0)) {
             return false;
         }
-        let source=self.groups.first().and_then(|g|g.first()).map(|entry|entry.id);
+        // The most recent direct target can be on screen while groups[0]
+        // still names the previous owner. A fast A -> B -> C must protect B.
+        let current = unsafe { GetForegroundWindow() };
+        #[cfg(test)]
+        let current = stress::FOREGROUND.get().unwrap_or(current);
+        let source = self.groups.iter().flatten()
+            .find(|e| e.id.0 == current && e.id.valid() && !e.id.marked())
+            .or_else(|| self.groups.first()?.first())
+            .map(|entry| entry.id);
         let rescan=follow || !known || !self.engaged;
         let restored=rescan || parked || unsafe { IsIconic(id.0).as_bool() };
         let previous = self.direct.as_mut().and_then(|d| d.cover.take());
+        let fading = self.direct.as_mut().and_then(|d| d.foreground.take());
         self.cancel_direct();
         self.follow = None;
         for t in [FOLLOW, RETURN, START, MOTION] {
@@ -414,10 +425,12 @@ impl Rail {
                 }
             }
         }
-        let foreground=if parked && !follow && old.is_none() {
-            let h=unsafe{GetForegroundWindow()};
-            self.groups.first().and_then(|g|g.iter().find(|e|e.id.0==h))
-                .and_then(|source|ForegroundCover::new(self.screen,source,id,h))
+        let foreground = if parked && !follow && old.is_none() {
+            // Keep the current opacity on a redirect before first focus.
+            // Never restart an old cover or reveal an obsolete picture.
+            fading.filter(|f| f.source.0 == current && f.source != id && f.source.valid())
+                .or_else(|| self.groups.iter().flatten().find(|e| Some(e.id) == source)
+                    .and_then(|e| ForegroundCover::new(self.screen, e, id, current)))
         } else { None };
         if parked {
             if let Some(group) = self.groups.iter().find(|g| g.iter().any(|e| e.id == id)) {
@@ -512,9 +525,9 @@ impl Rail {
     }
 }
 
-/// true only for a Stage-owned restoration. Ordinary activation and
+/// Shared by Dock and Alt+Tab. True only for a Stage-owned restoration. Ordinary activation and
 /// application-initiated minimize/restore stay with the Dock and Genie.
-pub(crate) fn activate_from_dock(h: HWND) -> bool {
+pub(crate) fn activate_direct(h: HWND) -> bool {
     RAILS.with(|rails| {
         let Ok(mut rails) = rails.try_borrow_mut() else {
             return false;

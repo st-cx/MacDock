@@ -110,26 +110,75 @@ static THIS_SCREEN: AtomicBool = AtomicBool::new(false);
 pub(crate) const WM_WINDOW_SEARCH:u32=WM_APP+49;
 pub(crate) const WM_STAGE_SWITCH:u32=WM_APP+50;
 static DOCK_HOST:AtomicIsize=AtomicIsize::new(0);
-static PICK:Mutex<Option<(isize,u32,Instant)>>=Mutex::new(None);
+// A second Alt release can point back to an already visible source while the
+// first restore has not painted. Both picks must reach the same UI thread.
+// Never send owned pointers through a window message or hold this lock across
+// an activation. At most the last validated selection is pending.
+struct StagePick {
+    key: isize,
+    pid: u32,
+    at: Instant,
+    siblings: Vec<(isize, u32)>,
+}
+static PICK: Mutex<Option<StagePick>> = Mutex::new(None);
 
-// Stage groups belong to the UI thread. Let it consume the request once,
-// even when search is disabled, and never replay an obsolete Alt release.
-fn route_stage(h:HWND)->bool{
-    let pid=shell::window_pid(h);
-    let host=DOCK_HOST.load(Ordering::Acquire);
-    let mut slot=PICK.lock().unwrap_or_else(|e|e.into_inner());
-    *slot=None;
-    if host==0 || !crate::stage::marked_for_switch(h,pid){return false;}
-    let key=h.0 as isize;
-    *slot=Some((key,pid,Instant::now()));
-    if unsafe{PostMessageW(HWND(host as *mut _),WM_STAGE_SWITCH,WPARAM(key as usize),LPARAM(pid as isize))}.is_ok(){return true;}
-    *slot=None;
+fn route_stage(front: HWND, wins: &[HWND]) -> bool {
+    let host = DOCK_HOST.load(Ordering::Acquire);
+    let mut slot = PICK.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
+    if host == 0 || !crate::stage::active_on_ui_thread() {
+        return false;
+    }
+    let pid = shell::window_pid(front);
+    if pid == 0 { return false; }
+    let key = front.0 as isize;
+    let siblings = wins.iter().skip(1)
+        .map(|&h| (h.0 as isize, shell::window_pid(h)))
+        .filter(|&(_, pid)| pid != 0).collect();
+    *slot = Some(StagePick { key, pid, at: Instant::now(), siblings });
+    if unsafe { PostMessageW(HWND(host as *mut _), WM_STAGE_SWITCH, WPARAM(key as usize), LPARAM(pid as isize)) }.is_ok() {
+        return true;
+    }
+    *slot = None;
     false
 }
-pub(crate) fn take_stage(key:isize,pid:u32)->bool{
-    let mut slot=PICK.lock().unwrap_or_else(|e|e.into_inner());
-    if !slot.is_some_and(|(k,p,_)|k==key && p==pid){return false;}
-    slot.take().is_some_and(|(_,_,at)|at.elapsed()<Duration::from_secs(1))
+
+#[cfg(test)]
+pub(crate) fn queue_test_selection(wins: &[HWND]) -> bool {
+    route_stage(wins[0], wins)
+}
+
+pub(crate) fn take_stage(key: isize, pid: u32) -> Option<Vec<HWND>> {
+    let item = {
+        let mut slot = PICK.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot.as_ref().is_some_and(|p| p.key == key && p.pid == pid) { return None; }
+        slot.take()?
+    };
+    let front = HWND(key as *mut _);
+    if item.at.elapsed() >= Duration::from_secs(1) || pid == 0 || shell::window_pid(front) != pid {
+        return None;
+    }
+    let mut wins = Vec::with_capacity(1 + item.siblings.len());
+    wins.push(front);
+    wins.extend(item.siblings.into_iter().filter_map(|(k, owner)| {
+        let h = HWND(k as *mut _);
+        (owner != 0 && shell::window_pid(h) == owner).then_some(h)
+    }));
+    Some(wins)
+}
+
+/// Preserve Hide and per-application restore semantics for windows which
+/// Stage doesn't own, including when Stage was disabled after the key-up.
+pub(crate) fn activate_selection(wins: &[HWND]) {
+    let Some(&front) = wins.first() else { return };
+    let hidden = crate::genie::take_hidden(wins);
+    if let Some(&first) = hidden.first() {
+        crate::genie::restore_async(first, hidden);
+    } else if wins.len() > 1 && wins.iter().all(|&h| unsafe { IsIconic(h).as_bool() }) {
+        crate::genie::restore_all(front, wins);
+    } else {
+        shell::activate(front);
+    }
 }
 static SEARCH_HOST:AtomicIsize=AtomicIsize::new(0);
 const SEARCH_BUTTON:usize=usize::MAX;
@@ -1091,17 +1140,8 @@ impl Switcher {
         let Some(&front) = wins.first() else { return };
         recent::request(front);
         crate::genie::supersede_restore();
-        if route_stage(front){return;}
-        let hidden = crate::genie::take_hidden(&wins);
-        if let Some(&first) = hidden.first() {
-            crate::genie::restore_async(first, hidden);
-            return;
-        }
-        // Windows minimized one by one while others stay open are left alone.
-        if wins.len() > 1 && wins.iter().all(|&h| unsafe { IsIconic(h).as_bool() }) {
-            crate::genie::restore_all(front, &wins);
-        } else {
-            shell::activate(front);
+        if !route_stage(front, &wins) {
+            activate_selection(&wins);
         }
     }
 

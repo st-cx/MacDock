@@ -1445,7 +1445,7 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             return LRESULT(1);
         }
-        if !crate::stage::TRACK_TAP.load(Ordering::Relaxed) {
+        if !crate::stage::active_on_ui_thread() {
             return CallNextHookEx(None, code, w, l);
         }
         if w.0 == WM_LBUTTONDOWN as usize {

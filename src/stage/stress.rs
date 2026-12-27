@@ -5,6 +5,7 @@ use std::time::Duration;
 thread_local! {
     pub(super) static TESTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static COUNTS: std::cell::Cell<[u32;5]> = const { std::cell::Cell::new([0;5]) };
+    pub(super) static FOREGROUND: std::cell::Cell<Option<HWND>> = const { std::cell::Cell::new(None) };
     static CLOCK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 // A slow debug raster or a second compiler must not add real time to the
@@ -197,7 +198,7 @@ fn direct_dock_switch_keeps_a_real_window_until_the_target_is_ready() {
             let visible = |id: Id| unsafe { IsWindowVisible(id.0).as_bool() && !IsIconic(id.0).as_bool() };
             let switch = |r: Rail, target: Id, owned: bool| {
                 RAILS.set(vec![r]);
-                assert_eq!(activate_from_dock(target.0), owned);
+                assert_eq!(activate_direct(target.0), owned);
                 let r = RAILS.take().pop().unwrap();
                 pump();
                 assert!(r.flight.is_none());
@@ -273,7 +274,7 @@ fn dock_click_retires_an_obsolete_sidebar_flight() {
             advance(&mut r, 20);
             assert!(original.marked() && abandoned.marked());
             RAILS.set(vec![r]);
-            assert!(activate_from_dock(desired.0));
+            assert!(activate_direct(desired.0));
             let mut r = RAILS.take().pop().unwrap();
             pump();
             assert!(
@@ -840,7 +841,7 @@ fn direct_switch_waits_for_another_thread_and_its_first_paint() {
     advance_owner(true);
     assert!(id.marked() && unsafe { IsIconic(id.0).as_bool() });
     RAILS.set(vec![r]);
-    assert!(activate_from_dock(id.0));
+    assert!(activate_direct(id.0));
     let mut r = RAILS.take().pop().unwrap();
     let sample = |r: &mut Rail, ms| {
         CLOCK.set(Some(frame_time() + Duration::from_millis(ms)));
@@ -900,7 +901,7 @@ fn ordinary_restore_holds_the_source_through_transparency_and_a_dirty_child() {
         SetLayeredWindowAttributes(b.0,COLORREF(0),0,LWA_ALPHA).unwrap();
         assert!(IsIconic(b.0).as_bool() && !b.marked());
         RAILS.set(vec![r]);
-        assert!(!activate_from_dock(b.0));
+        assert!(!activate_direct(b.0));
         r=RAILS.take().pop().unwrap();
         assert_eq!(r.pending(), Some(b));
         let _=ShowWindow(b.0,SW_SHOWNOACTIVATE);
@@ -937,7 +938,7 @@ fn ordinary_restore_holds_the_source_through_transparency_and_a_dirty_child() {
     pump();
     r.groups.retain(|g|g[0].id!=c);
     RAILS.set(vec![r]);
-    assert!(!activate_from_dock(c.0));
+    assert!(!activate_direct(c.0));
     let mut r=RAILS.take().pop().unwrap();
     assert_eq!(r.pending(), Some(c));
     r.direct_tick(c.0);
@@ -1057,7 +1058,7 @@ fn user_alternates_rail_and_dock_without_parallel_overlays() {
                 let desired = r.groups.iter().flatten()
                     .find(|e|e.id!=original && e.id!=selected && e.id.marked()).unwrap().id;
                 RAILS.set(vec![r]);
-                assert!(activate_from_dock(desired.0));
+                assert!(activate_direct(desired.0));
                 genie.yield_to_switch(desired.0);
                 r = RAILS.take().pop().unwrap();
                 assert!(r.flight.is_none() && !genie.busy());
@@ -1141,4 +1142,83 @@ pub(super) fn chrome_landings(mut r: Rail, id: Id) {
     pump();
     unsafe{DestroyWindow(client.id.0).unwrap();}
     TESTING.set(false);
+}
+
+#[test]
+#[ignore = "private Win32 desktop, no keyboard, cursor or foreground changes"]
+fn keyboard_and_dock_keep_the_last_real_source_on_rapid_redirects() {
+    crate::desktop_tests::resource_test(
+        "stage::stress::keyboard_and_dock_keep_the_last_real_source_on_rapid_redirects",
+        || {
+            let _desktop = crate::desktop_tests::Desktop::isolated();
+            let scene = Scene::new();
+            let mut r = scene.open();
+            let (a, b, c) = (scene.originals[0].id, scene.originals[1].id, scene.originals[2].id);
+            let visible = |id: Id| unsafe {
+                !id.marked() && IsWindowVisible(id.0).as_bool() && !IsIconic(id.0).as_bool()
+            };
+            crate::switcher::search_host(r.host, false);
+            ACTIVE.store(true, Ordering::Release);
+            let stale = |id: Id| crate::switcher::take_stage(id.0.0 as isize, id.1).is_none();
+            let mut fg = a;
+            let changes = [b, a, b, c, a, b, a, c, b, c, a, c];
+            let mut holds = 0;
+            for (n, &target) in changes.iter().cycle().take(48).enumerate() {
+                assert!(visible(fg));
+                FOREGROUND.set(Some(fg.0));
+                let parked = target.marked();
+                if n % 5 != 3 {
+                    // A stale release cannot consume the next request. The
+                    // reverse destination may have no parking marker at all.
+                    assert!(crate::switcher::queue_test_selection(&[fg.0]));
+                    assert!(crate::switcher::queue_test_selection(&[target.0, fg.0]));
+                    assert!(stale(fg));
+                    assert!(crate::switcher::take_stage(target.0.0 as isize, target.1 + 1).is_none());
+                    let wins = crate::switcher::take_stage(target.0.0 as isize, target.1).unwrap();
+                    assert_eq!(wins, [target.0, fg.0]);
+                    assert!(stale(target));
+                }
+                RAILS.set(vec![r]);
+                assert_eq!(activate_direct(target.0), parked);
+                r = RAILS.take().pop().unwrap();
+                assert!(r.flight.is_none() && r.pending() == Some(target));
+                assert!(r.direct.as_ref().unwrap().prior_foreground(fg.0));
+                pump();
+                assert!(visible(fg) && visible(target), "blank before focus at {n}");
+                let old = fg;
+                fg = target;
+                FOREGROUND.set(Some(fg.0));
+                for ms in [1, 8, 16, 9, 16] {
+                    CLOCK.set(Some(frame_time() + Duration::from_millis(ms)));
+                    r.direct_tick(fg.0);
+                    pump();
+                    assert!(visible(fg));
+                    if parked {
+                        assert!(visible(old), "old window retired with the first paint pending");
+                        holds += 1;
+                    }
+                }
+                if n % 3 == 2 {
+                    for _ in 0..22 {
+                        advance(&mut r, 17);
+                        r.direct_tick(fg.0);
+                        pump();
+                        assert!(visible(fg));
+                    }
+                    assert!(r.direct.is_none() && r.groups[0][0].id == fg);
+                }
+            }
+            for _ in 0..40 { advance(&mut r, 17); }
+            check_active(&r, fg);
+            assert!(holds >= 80);
+            let [hosts, _, full_size, ..] = COUNTS.get();
+            assert!(hosts > 0, "native DWM transitions were skipped");
+            assert_eq!(full_size, 0, "a direct switch performed a desktop readback");
+            println!("48 mixed redirects: {holds} overlap checks, {hosts} DWM covers, {full_size} readbacks");
+            FOREGROUND.set(None);
+            ACTIVE.store(false, Ordering::Release);
+            crate::switcher::search_host(HWND::default(), false);
+            scene.reset(r);
+        },
+    );
 }

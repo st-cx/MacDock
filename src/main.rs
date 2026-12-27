@@ -317,13 +317,13 @@ impl App {
                 if let Some(&first) = hidden.first() {
                     // Explicit Hide only remembers non-parked windows. The
                     // Genie owns their restore, Stage still protects the source.
-                    if stage::activate_from_dock(first) {
+                    if stage::activate_direct(first) {
                         self.switch_to(first);
                         return true;
                     }
                     return self.act(Act::Restore {front:first,minimized:hidden},source);
                 }
-                if stage::activate_from_dock(front) {
+                if stage::activate_direct(front) {
                     self.switch_to(front);
                     return true;
                 }
@@ -1055,10 +1055,12 @@ impl App {
             }
             Ev::Settings(ch) => return self.on_settings(ch),
             Ev::StageSwitch(key,pid) => {
-                let h=HWND(key as *mut _);
-                if switcher::take_stage(key,pid) && pid!=0 && shell::window_pid(h)==pid {
+                if let Some(wins) = switcher::take_stage(key, pid) {
+                    let h = wins[0];
                     self.switch_to(h);
-                    if !stage::activate_parked(h) { shell::activate(h); }
+                    if !stage::activate_direct(h) {
+                        switcher::activate_selection(&wins);
+                    }
                 }
             }
             Ev::OverviewPick(h,pid) => {
