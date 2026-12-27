@@ -25,9 +25,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const FMT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const BACK_BUFFERS: u32 = 2;
 const MIB: u64 = 1024 * 1024;
-// Keep two swap buffers and at most one mip chain through an immediate reversal.
-// At QHD, shed the image first. A 4K backing store is never retained at idle.
-const WARM_BYTES: u64 = 40 * MIB;
+// A QHD frame with a 125% DPI shadow needs about 30 MiB for the swap
+// buffers and 19 MiB for one mip chain. Discarding only the latter can
+// force another driver allocation before the last submission retires.
+// No new allocation is made here. Keep at most this one existing texture
+// until the 710 ms cool-down and never retain a 4K swap chain.
+const WARM_BYTES: u64 = 50 * MIB;
+const MAX_WARM_SWAP: u64 = 32 * MIB;
+const UNKNOWN_BUDGET: u64 = 40 * MIB;
 const MAX_WARM_IMAGE: u64 = 24 * MIB;
 type Mesh<'a> = (&'a Arc<Pixmap>, &'a [(f64, f64, f64)], Look);
 
@@ -54,7 +59,7 @@ enum Warm {
 fn retention(extent: (u32, u32), image_bytes: u64, budget: u64) -> Warm {
     let plane = u64::from(extent.0) * u64::from(extent.1) * 4;
     let swap = plane * u64::from(BACK_BUFFERS);
-    if swap > WARM_BYTES * 3 / 4 || swap > budget {
+    if swap > MAX_WARM_SWAP || swap > budget {
         Warm::Nothing
     } else if swap + image_bytes > budget {
         Warm::Swap
@@ -558,6 +563,12 @@ impl Renderer {
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return Err(windows::Win32::Foundation::E_INVALIDARG.into());
         }
+        if self.size != (w, h) {
+            // Retire a dead source before DXGI allocates the next backing
+            // store. A live mesh (including a reversal) owns a strong Arc.
+            // Identical extents can reuse even a dead source's allocation.
+            self.tex.retain(|t| t.source.strong_count() != 0);
+        }
         self.fit((w, h))?;
         if self.target.is_none() {
             self.target = Some(match self.create_target() {
@@ -817,13 +828,15 @@ impl Renderer {
     /// well. No DXGI query in the frame loop and no new timer.
     fn warm_budget(&self) -> u64 {
         let Some(adapter) = &self.adapter else {
-            return WARM_BYTES;
+            return UNKNOWN_BUDGET;
         };
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_ok()
-            && info.Budget > 0
-            && info.Budget.saturating_sub(info.CurrentUsage) < 2 * WARM_BYTES
+        if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_err()
+            || info.Budget == 0
         {
+            return UNKNOWN_BUDGET;
+        }
+        if info.Budget.saturating_sub(info.CurrentUsage) < 2 * WARM_BYTES {
             return 0;
         }
         WARM_BYTES
@@ -1190,9 +1203,52 @@ mod tests {
         let full = (1920, 1080);
         let qhd = (2560, 1440);
         assert_eq!(retention(full, mip_bytes(full), WARM_BYTES), Warm::Full);
-        assert_eq!(retention(qhd, mip_bytes(qhd), WARM_BYTES), Warm::Swap);
+        assert_eq!(retention(qhd, mip_bytes(qhd), WARM_BYTES), Warm::Full);
+        assert_eq!(retention(qhd, mip_bytes(qhd), UNKNOWN_BUDGET), Warm::Swap);
+        assert_eq!(retention((2650, 1490), mip_bytes(qhd), WARM_BYTES), Warm::Full);
+        assert_eq!(retention((2650, 1490), MAX_WARM_IMAGE, WARM_BYTES), Warm::Swap);
+        assert_eq!(retention((2650, 1490), 0, 24 * MIB), Warm::Nothing);
         assert_eq!(retention((3840, 2160), 0, WARM_BYTES), Warm::Nothing);
         assert_eq!(retention((200, 100), 0, 0), Warm::Nothing);
+    }
+
+    #[test]
+    #[ignore = "private desktop, changing QHD sources with exact GPU readback"]
+    fn qhd_burst_reuses_one_texture_and_releases_it_on_pressure() {
+        let _desktop = crate::desktop_tests::Desktop::isolated();
+        let mut g = probe();
+        let (w, h) = (2560, 1400);
+        let rows = [(0., w as f64, 0.), (0., w as f64, h as f64)];
+        for tone in [17, 63, 139, 238] {
+            let mut image = Pixmap::new(w, h).unwrap();
+            image.fill(tiny_skia::Color::from_rgba8(tone, 83, 29, 255));
+            let img = Arc::new(image);
+            g.set_area(0, 0, w + 90, h + 90).unwrap();
+            g.draw(&img, &rows, (0., 0.), 1.).unwrap();
+            let sampled = unsafe { pixels(&g) };
+            assert_eq!(sampled[(w as usize + 90) * 700 + 1280], [tone, 83, 29, 255]);
+            assert_eq!(sampled.last().unwrap(), &[0; 4]);
+            g.release_texture();
+            g.renderer.release_under(WARM_BYTES);
+            assert_eq!(Arc::strong_count(&img), 1);
+            assert_eq!(g.renderer.tex.len(), 1);
+        }
+        assert_eq!(g.renderer.counts.allocations, 1);
+        assert_eq!(g.renderer.counts.uploads, 4);
+        assert_eq!(g.renderer.counts.resizes, 1);
+        // A different gesture must not carry an expired image through
+        // the next large swap chain allocation.
+        g.set_area(0, 0, 2120, 1348).unwrap();
+        assert!(g.renderer.tex.is_empty());
+        let small = Arc::new(Pixmap::new(128, 128).unwrap());
+        g.draw(&small, &rows, (0., 0.), 1.).unwrap();
+        g.release_texture();
+        g.renderer.release_under(WARM_BYTES);
+        g.set_area(0, 0, 2180, 1348).unwrap();
+        assert_eq!(g.renderer.tex.len(), 1, "keep a live reversal");
+        g.renderer.release_under(0);
+        assert_eq!(g.renderer.extent, (1, 1));
+        assert!(g.renderer.tex.is_empty() && g.renderer.target.is_none());
     }
 
     #[test]
