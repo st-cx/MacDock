@@ -16,7 +16,7 @@ use tiny_skia::{Color, FillRule, FilterQuality, Mask, Paint, Pixmap, PixmapMut, 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES,
+    DWM_THUMBNAIL_PROPERTIES,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -152,7 +152,7 @@ struct Cell {
     /// the title cut to the cell's width and rasterized (for the width it was last laid out at)
     text: Option<(u32, Pixmap)>,
     /// DWM's live picture of the window, registered on our window
-    thumb: Option<isize>,
+    thumb: Option<crate::preview::Picture>,
     /// the window's size as DWM draws it, px
     src: (i32, i32),
     /// a picture to draw ourselves where DWM has none: the snapshot of a minimized window
@@ -366,11 +366,7 @@ impl Picker {
 
     fn drop_thumbs(&mut self) {
         for c in &mut self.cells {
-            if let Some(t) = c.thumb.take() {
-                unsafe {
-                    let _ = DwmUnregisterThumbnail(t);
-                }
-            }
+            c.thumb = None;
         }
         self.thumbs_at = None;
     }
@@ -422,34 +418,18 @@ impl Picker {
         // from here the thread's loop ticks once per screen refresh until finish() empties the cells
     }
 
-    /// Give cell i its picture: DWM's live one while the window is on screen, else the snapshot the genie saved
-    /// when it was minimized (DWM has only the minimized window's title-bar stub to show for it).
+    // Keep Windows' last composited frame for a minimized window. Only
+    // missing or title-bar-sized sources need a background disk decode.
     fn picture(&mut self, i: usize) {
-        let h = hwnd_of(self.cells[i].hwnd);
         let c = &mut self.cells[i];
-        if let Some(t) = c.thumb.take() {
-            unsafe {
-                let _ = DwmUnregisterThumbnail(t);
-            }
-        }
+        let h = hwnd_of(c.hwnd);
+        c.thumb = crate::preview::Picture::bind(self.hwnd, h, c.pid);
+        if let Some(t) = &c.thumb { c.src = t.size; }
         c.still = None;
         self.thumbs_at = None;
-        c.iconic=unsafe{IsIconic(h).as_bool()};
+        c.iconic = unsafe { IsIconic(h).as_bool() };
         self.stills.invalidate();
-        self.stills.prepare(c,self.s);
-        if c.iconic {return;}
-        unsafe {
-            let Ok(t) = DwmRegisterThumbnail(self.hwnd, h) else { return };
-            match DwmQueryThumbnailSourceSize(t) {
-                Ok(sz) if sz.cx > 0 && sz.cy > 0 => {
-                    c.thumb = Some(t);
-                    c.src = (sz.cx, sz.cy);
-                }
-                _ => {
-                    let _ = DwmUnregisterThumbnail(t);
-                }
-            }
-        }
+        self.stills.prepare(c, self.s);
     }
 
     /// Where DWM draws cell i's window, window px.
@@ -457,7 +437,8 @@ impl Picker {
         let (cx, cy) = self.cell_origin(i);
         let (tx, ty, tw, th) = self.lay.thumb;
         let (sw, sh) = self.cells[i].src;
-        fit_box(cx + tx, cy + ty, tw, th, sw as f32, sh as f32)
+        let label = if self.cells[i].iconic { (22. * self.s).min(th * 0.35) } else { 0. };
+        fit_box(cx + tx, cy + ty, tw, th - label, sw as f32, sh as f32)
     }
 
     /// The panel's opacity now: fading in as it opens, out as it closes.
@@ -475,7 +456,7 @@ impl Picker {
         }
         self.thumbs_at = Some(at);
         for i in 0..self.cells.len() {
-            let Some(t) = self.cells[i].thumb else { continue };
+            let Some(t) = &self.cells[i].thumb else { continue };
             let (x, y, w, h) = self.thumb_rect(i);
             let dim = if self.cells[i].closing.is_some() { 0.35 } else { 1.0 };
             let props = DWM_THUMBNAIL_PROPERTIES {
@@ -486,8 +467,10 @@ impl Picker {
                 fSourceClientAreaOnly: false.into(),
                 ..Default::default()
             };
-            unsafe {
-                let _ = DwmUpdateThumbnailProperties(t, &props);
+            if !t.update(&props) {
+                self.cells[i].thumb = None;
+                self.stills.invalidate();
+                self.drawn = false;
             }
         }
     }
@@ -560,11 +543,7 @@ impl Picker {
         while i < self.cells.len() {
             let h = hwnd_of(self.cells[i].hwnd);
             if crate::shell::window_pid(h)!=self.cells[i].pid || !unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() } {
-                if let Some(t) = self.cells.remove(i).thumb {
-                    unsafe {
-                        let _ = DwmUnregisterThumbnail(t);
-                    }
-                }
+                self.cells.remove(i);
                 continue;
             }
             if self.cells[i].closing.is_some_and(|t| t.elapsed().as_secs_f32() > CLOSING_SECS) {
@@ -787,6 +766,7 @@ impl Picker {
                 if let Some(p) = gfx::rrect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 2.0 * s) {
                     pm.fill_path(&p, &paint_rgba(0, 0, 0, 0x55), FillRule::Winding, id, None);
                 }
+                self.stills.badge(pm,c,(bx,by,tw,th),s,fade);
                 continue;
             }
             match &c.still {
@@ -1099,6 +1079,28 @@ mod tests {
         });
     }
 
+    #[test]
+    #[ignore = "private desktop with two minimized windows and one visible"]
+    fn picker_native_minimize_keeps_all_cells() {
+        crate::preview::fixtures(3,2,|hwnd,clients|{
+            let mut p=picker(3,1.);
+            p.hwnd=hwnd;
+            for (i,h) in clients.iter().enumerate(){
+                p.cells[i].hwnd=h.0 as isize;
+                p.cells[i].pid=std::process::id();
+                p.picture(i);
+            }
+            p.sync_thumbs();
+            for (i,c) in p.cells.iter().enumerate(){
+                assert_eq!(c.iconic,i<2);
+                assert!(c.thumb.is_some() && c.still.is_none());
+                assert!(p.thumb_rect(i).2>40.);
+            }
+            p.drop_thumbs();
+            assert!(p.cells.iter().all(|c|c.thumb.is_none()));
+        });
+    }
+
     pub(super) fn picker(n: usize, s: f32) -> Picker {
         picker_at(n, s, icon_at(900), 0)
     }
@@ -1216,7 +1218,7 @@ mod tests {
         pic.fill(Color::from_rgba8(0xF2, 0xF2, 0xF2, 255));
         p.cells[2].still = still_for(pic, bw as u32, bh as u32, 5.0 * s);
         p.cells[0].src = (1600, 1000);
-        p.cells[0].thumb = Some(0);
+        p.cells[0].thumb = Some(crate::preview::Picture::fixture());
         p.hover = Some(Hit::Close(1));
         p.titles();
         let mut layer = Pixmap::new(p.size.0, p.size.1).unwrap();

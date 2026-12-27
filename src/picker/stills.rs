@@ -43,7 +43,7 @@ impl Stills {
     }
     pub(super) fn update(&mut self, cells: &mut [Cell], lay: Layout, s: f32) -> bool {
         if self.pending {
-            let missing = |c: &&Cell| c.iconic && c.still.is_none() && c.pid != 0;
+            let missing = |c: &&Cell| c.iconic && c.thumb.is_none() && c.still.is_none() && c.pid != 0;
             if !cells.iter().any(|c| missing(&c)) {
                 self.pending = false;
                 return false;

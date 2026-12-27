@@ -173,7 +173,7 @@ impl DragPreview {
     }
 }
 struct Card {
-    image: Option<Thumb>, still: Option<Pixmap>, start: RECT, end: RECT,
+    image: Option<crate::preview::Picture>, still: Option<Pixmap>, start: RECT, end: RECT,
 }
 struct View {
     hwnd: HWND, screen: RECT, scale: i32, surface: gfx::Surface, wallpaper: Option<Pixmap>,
@@ -420,22 +420,14 @@ impl View {
         for (win,cell) in wins.iter().zip(cells) {
             let mut start=RECT::default();
             let mut still=None;
-            let mut image=None;
-            let mut size=(16,10);
-            unsafe {
-                if shell::window_pid(win.hwnd)==win.pid {
-                    if !IsIconic(win.hwnd).as_bool() {
-                        let _=GetWindowRect(win.hwnd,&mut start);
-                        if let Ok(id)=DwmRegisterThumbnail(self.hwnd,win.hwnd) {
-                            let thumb=Thumb(id);
-                            if let Ok(s)=DwmQueryThumbnailSourceSize(id) {
-                                if s.cx>0 && s.cy>0 { size=(s.cx,s.cy); image=Some(thumb); }
-                            }
-                        }
-                    } else {
-                        still=crate::genie::overview_picture(win.hwnd);
-                        if let Some(p)=&still {size=(p.width() as i32,p.height() as i32);}
-                    }
+            let image=crate::preview::Picture::bind(self.hwnd,win.hwnd,win.pid);
+            let mut size=image.as_ref().map_or((16,10),|t|t.size);
+            if shell::window_pid(win.hwnd)==win.pid {
+                if !unsafe{IsIconic(win.hwnd).as_bool()} {
+                    unsafe {let _=GetWindowRect(win.hwnd,&mut start);}
+                } else if image.is_none() {
+                    still=crate::genie::minimized_picture(win.hwnd,win.pid,480);
+                    if let Some(p)=&still {size=(p.width() as i32,p.height() as i32);}
                 }
             }
             let end=fit(cell,size.0,size.1);
@@ -587,7 +579,7 @@ impl View {
             }
             let dst=RECT{left:lerp(a.left,b.left),top:lerp(a.top,b.top),right:lerp(a.right,b.right),bottom:lerp(a.bottom,b.bottom)};
             let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:1|4|8,rcDestination:dst,opacity:if switching {(255.*t) as u8}else{255},fVisible:visible.into(),..Default::default()};
-            unsafe { let _=DwmUpdateThumbnailProperties(thumb.0,&props); }
+            thumb.update(&props);
         }
         if progress>=1. && self.moving {
             self.moving=false;
@@ -913,6 +905,34 @@ pub fn open(){
 thread_local! {static TEST_WINS: std::cell::RefCell<Vec<shell::AppWindow>> = const { std::cell::RefCell::new(Vec::new()) };}
 #[cfg(test)]
 mod tests{
+    #[test]
+    #[ignore = "private desktop with nine minimized windows and three visible"]
+    fn overview_native_minimize_keeps_all_twelve_cards(){
+        crate::preview::fixtures(12,9,|hwnd,clients|{
+            let windows=clients.iter().map(|&hwnd|shell::AppWindow {
+                hwnd,pid:std::process::id(),title:"Fixture".into(),exe:None,aumid:None,
+                window_aumid:None,profile_directory:None,relaunch:None
+            }).collect();
+            let mut v=View {
+                hwnd,screen:rect(0,0,1600,1000),scale:1,surface:gfx::Surface::new(1600,1000).unwrap(),
+                wallpaper:None,windows,cards:vec![],selected:0,page:0,cols:1,cap:12,
+                began:Instant::now(),moving:false,preview:false,names:Default::default(),
+                hover_space:None,edit:None,exiting:None,controls:vec![],search_down:false,
+                search_hot:false,ids:vec![],current:GUID::zeroed(),first:0,layout:vec![],
+                minis:vec![],ghost:None,drag:None,failed:false,
+            };
+            v.load();
+            assert_eq!(v.cards.len(),12);
+            for card in &v.cards {
+                assert!(card.still.is_none());
+                assert!(card.image.as_ref().is_some_and(|im|im.size.0>600 && im.size.1>350));
+            }
+            v.preview=true;
+            v.select(10);
+            v.animate();
+            assert!(v.zoom().is_some());
+        });
+    }
     #[test]
     #[ignore = "interactive DWM check, temporary windows only"]
     fn overview_live() {

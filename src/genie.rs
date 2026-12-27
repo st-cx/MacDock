@@ -1070,13 +1070,6 @@ fn grab_window(h: HWND, r: RECT, max_w: i32) -> Option<Pixmap> {
     print_picture(h,r,Picture::Animation(max_w))
 }
 
-pub fn overview_picture(h: HWND) -> Option<Pixmap> {
-    let pid=shell::window_pid(h).to_string();
-    let f=snap_files(h.0 as isize).into_iter().find(|f|
-        f.file_stem().is_some_and(|s|s.to_string_lossy().split('_').nth(1)==Some(pid.as_str())))?;
-    crate::gfx::image_file(&f.to_string_lossy(),480)
-}
-
 /// Decode or scale close to the display size. Never queue nine full-size
 /// RGBA windows on the fan thread while it waits for the slowest client.
 pub fn window_picture(h: HWND, edge: u32) -> Option<Pixmap> {

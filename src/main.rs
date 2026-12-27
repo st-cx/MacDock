@@ -43,6 +43,7 @@ mod gfx;
 mod menu;
 mod menubar;
 mod picker;
+mod preview;
 mod pins;
 mod platform;
 #[cfg(test)]
