@@ -78,7 +78,7 @@ impl Genie {
         }
     }
 
-    pub(crate) fn prime_press(&mut self, h: HWND, icon: R, pour: Pour) {
+    pub(crate) fn prime_press(&mut self, h: HWND, icon: R, pour: Pour, single: bool) {
         self.cancel_press();
         if self.paused
             || self.busy()
@@ -95,6 +95,15 @@ impl Genie {
         if !iconic && unsafe { GetForegroundWindow() } != h { return; }
         self.warm_device();
         if iconic {
+            // A down event can hide most of the PNG latency after a long
+            // idle. No work on mere hover or when the target is ambiguous.
+            if single && !under_memory_pressure() {
+                self.read_ahead = self.snaps.get(&(h.0 as isize))
+                    .and_then(|s| archive::ReadAhead::start(h, s));
+                if self.read_ahead.is_some() && unsafe { SetTimer(self.hwnd, TIMER_PRESS, 175, None) == 0 } {
+                    self.read_ahead = None;
+                }
+            }
             return;
         }
         // The same foreground, process, bounds and age have to pass again
@@ -107,8 +116,15 @@ impl Genie {
         }
     }
 
+    pub(super) fn take_pressed_detail(&mut self, h: HWND) -> Option<archive::Detail> {
+        let job = self.read_ahead.take()?;
+        unsafe { let _ = KillTimer(self.hwnd, TIMER_PRESS); }
+        job.accept(h, self.snaps.get(&(h.0 as isize))?)
+    }
+
     pub(crate) fn cancel_press(&mut self) {
-        if self.press.take().is_some() {
+        let restore = self.read_ahead.take().is_some();
+        if self.press.take().is_some() || restore {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_PRESS);
             }

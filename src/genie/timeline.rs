@@ -4,6 +4,7 @@ pub(super) struct Playhead {
     pub(super) last: f64,
     pub(super) speed: f64,
     pub(super) frame: f64,
+    recent: [f64; 2],
     pub(super) backwards: bool,
     handoff: Option<Handoff>,
 }
@@ -15,6 +16,7 @@ impl Playhead {
             last: 0.0,
             speed: 1.0,
             frame: 1.0 / 60.0,
+            recent: [0.; 2],
             backwards: false,
             handoff: None,
         }
@@ -24,9 +26,27 @@ impl Playhead {
         // Drop only the excess of a late refresh, never repay it as a second jump.
         let observed = elapsed.max(self.last);
         let interval = observed - self.last;
-        // A single stalled frame must not raise its own travel limit.
-        if (0.002..=0.035).contains(&interval) && interval <= self.frame * 2.5 {
-            self.frame += (interval - self.frame) * 0.18;
+        // The physical refresh period is a starting hint. A busy compositor
+        // can consistently deliver only every third or fourth refresh. If
+        // every one of those intervals is rejected, a 240 Hz display may
+        // turn a half-second restore into a second of slow motion.
+        // Require two late deliveries in three samples. A single hitch
+        // never raises its own limit and its lost time is never repaid.
+        if interval >= 0.002 {
+            let credible = if interval <= 0.080 {
+                interval.min(0.040)
+            } else {
+                0.
+            };
+            let prior = self.recent[0].max(self.recent[1]);
+            self.recent = [self.recent[1], credible];
+            if credible > 0. {
+                if interval <= self.frame * 2.5 {
+                    self.frame += (interval - self.frame) * 0.18;
+                } else if prior > self.frame * 2.5 {
+                    self.frame += (credible.min(prior) - self.frame) * 0.4;
+                }
+            }
         }
         let cap = (self.frame * 2.5).clamp(0.009, 0.040);
         let arrived = self.advance(observed.min(self.last + cap), end);
@@ -109,9 +129,11 @@ impl Handoff {
             return (self.to, 0., true);
         }
         let delta = self.to - self.from;
-        let pos =
-            self.from + delta * t * t * (3. - 2. * t) + self.velocity * self.duration * t * (1. - t).powi(2);
-        let speed = delta / self.duration * 6. * t * (1. - t) + self.velocity * (1. - t) * (1. - 3. * t);
+        let pos = self.from
+            + delta * t * t * (3. - 2. * t)
+            + self.velocity * self.duration * t * (1. - t).powi(2);
+        let speed =
+            delta / self.duration * 6. * t * (1. - t) + self.velocity * (1. - t) * (1. - 3. * t);
         (pos, speed, false)
     }
 }
@@ -136,7 +158,11 @@ fn cross_window_burst_has_a_bounded_handoff_in_both_directions() {
                     let now = i as f64 / hz as f64;
                     let done = h.present(now, end);
                     assert!((0.0..=end).contains(&h.time));
-                    assert!(if backwards { h.time <= old } else { h.time >= old });
+                    assert!(if backwards {
+                        h.time <= old
+                    } else {
+                        h.time >= old
+                    });
                     if done {
                         assert!(now <= 0.128 + 1. / hz as f64);
                         finished = true;
@@ -167,4 +193,59 @@ fn reverse_mid_handoff_keeps_the_visible_position_and_cancels_the_old_goal() {
         }
     }
     assert_eq!(h.time, 0.);
+}
+
+#[test]
+fn sustained_late_refreshes_do_not_stretch_a_restore() {
+    for hz in [120., 144., 165., 240., 300.] {
+        for pattern in [
+            [0.025, 0.025],
+            [0.0167, 0.0333],
+            [0.004, 0.025],
+            [0.035, 0.035],
+        ] {
+            for backwards in [true, false] {
+                let mut h = Playhead::new();
+                h.frame = 1. / hz;
+                h.backwards = backwards;
+                h.time = if backwards { 0.5 } else { 0. };
+                h.speed = if backwards { -1. } else { 1. };
+                let mut now = 0.;
+                for step in 0..180 {
+                    let dt = pattern[step % 2];
+                    now += dt;
+                    let was = h.time;
+                    let done = h.present(now, 0.5);
+                    let travel = (h.time - was).abs();
+                    assert!(travel <= dt.min(0.040) + 1e-8);
+                    if done {
+                        break;
+                    }
+                }
+                assert!(
+                    (0.4999..0.59).contains(&now),
+                    "{hz} Hz {pattern:?} took {now} s"
+                );
+                assert_eq!(h.time, if backwards { 0. } else { 0.5 });
+            }
+        }
+    }
+}
+
+#[test]
+fn a_single_late_composition_is_bounded_even_after_a_long_pause() {
+    let mut h = Playhead::new();
+    h.frame = 1. / 240.;
+    for _ in 0..4 {
+        h.present(h.last + 1. / 240., 0.5);
+    }
+    let normal = h.frame;
+    for elapsed in [0.035, 0.5, 2.] {
+        let was = h.time;
+        h.present(h.last + elapsed, 0.5);
+        assert!(h.time - was <= normal * 2.5 + 1e-8);
+        let after = h.time;
+        h.present(h.last + normal, 0.5);
+        assert!((h.time - after - normal).abs() < 1e-8);
+    }
 }

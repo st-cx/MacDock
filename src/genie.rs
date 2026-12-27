@@ -1660,6 +1660,7 @@ pub struct Genie {
     anim: Option<Anim>,
     click: Option<click::Click>,
     press: Option<click::Click>,
+    read_ahead: Option<archive::ReadAhead>,
     warm: Option<press::Prepared>,
     surface: Option<(Surface, R)>, // CPU path: pixels and where they map on screen
     gpu: Option<Gpu>,
@@ -1687,7 +1688,7 @@ impl Genie {
             preview_pace: source::PreviewPace::default(),
             cover:None, intent:RESTORE_GENERATION.load(Ordering::Acquire),
             minimizes: Default::default(), restores: Default::default(), last_overlay: Instant::now(), heap_cooled: false, heap_pass: None,
-            hwnd, snaps: HashMap::new(), capture: None, capture_id:0, capture_pid:0, capture_at:Instant::now(), pending: None, anim: None, click:None, press:None, warm:None, surface: None,
+            hwnd, snaps: HashMap::new(), capture: None, capture_id:0, capture_pid:0, capture_at:Instant::now(), pending: None, anim: None, click:None, press:None, read_ahead:None, warm:None, surface: None,
             gpu: None, gpu_area: None, gpu_tried: false, retry_gpu_at: None, original_min_animate: None, paused: false, stores: 0,
             simple_zoom:false,zoom_in_flight:false,
             secs: (0.56, 0.5), stack: HashMap::new(), stack_seq: 0,
@@ -1892,9 +1893,8 @@ impl Genie {
         if is_contour(&s.img) { return; }
         let pid = shell::window_pid(h);
         if pid==0 || s.pid!=pid{return;}
-        let r = s.rect;
         let hv = h.0 as isize;
-        let file = format!("{}\\{hv}_{pid}_{}_{}_{}_{}.png", snap_dir(), r.x as i32, r.y as i32, r.w as i32, r.h as i32);
+        let file = archive::snapshot_path(hv, pid, s.rect);
         queue_write(WriteJob { key: hv, pid, file, img: s.img.clone() });
     }
 
@@ -2562,14 +2562,17 @@ impl Genie {
         let front = *order.last().unwrap();
         let then = Then::Restore(front, order.iter().rev().copied().collect());
         let rear_limit=group::pixels(order.len().saturating_sub(1));
+        let ready = if order.len() == 1 {
+            self.take_pressed_detail(front)
+        } else { None };
         let mut jobs=Vec::new();
         let mut items = Vec::new();
         for w in order {
             let key = w.0 as isize;
             let limit=if w==front {usize::MAX}else{rear_limit};
             let mut snap=self.snaps.remove(&key).filter(|s|source::restorable(s,w));
-            if snap.as_ref().is_none_or(|s|s.cold) {
-                if let Some(record)=archive::Record::lookup(w,limit){
+            if ready.is_none() && snap.as_ref().is_none_or(|s|s.cold) {
+                if let Some(record)=archive::Record::lookup(w,limit,snap.as_ref()){
                     if snap.is_none(){snap=Some(record.preview());}
                     jobs.push(record);
                 }
@@ -2583,15 +2586,18 @@ impl Genie {
                 items.push(Item { h:front.0 as isize, pid:s.pid, img:s.img, win:s.rect, delay:0.0 });
             }
         }
-        if self.paused || items.is_empty() {
+        if self.paused || items.is_empty() || (crate::game::active() && items.iter().any(|i| i.win.crosses(icon))) {
             then.run(self.intent);
             return;
         }
+        // Overlap PNG decode with surface setup and the first tiny frame.
+        // A rejected transition drops the receiver and cancels pending reads.
+        let detail = ready.or_else(|| archive::Detail::start(jobs));
         if !self.play_set(items, icon, true, Then::Nothing, then.clone(), pour) {
             log("restore could not start after admission");
             then.run(self.intent);
         }else if let Some(a)=&mut self.anim{
-            a.detail=archive::Detail::start(jobs);
+            a.detail=detail;
         }
     }
 
@@ -2630,7 +2636,7 @@ impl Genie {
                         && windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(input.dwTime) > 8_000
                 };
                 if !idle { self.heap_cooled = false; }
-                if !self.busy() && self.press.is_none() && self.last_overlay.elapsed() > Duration::from_secs(5) {
+                if !self.busy() && self.press.is_none() && self.read_ahead.is_none() && self.last_overlay.elapsed() > Duration::from_secs(5) {
                     if self.gpu.take().is_some() {
                         self.gpu_tried = false;
                         self.gpu_area = None;

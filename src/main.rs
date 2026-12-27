@@ -251,7 +251,7 @@ impl App {
     }
 
     fn defer_scans(&self)->bool{
-        desktop_slide::active() || stage::animating() || stage::switching() || self.genie.as_ref().is_some_and(|g|g.busy())
+        desktop_slide::active() || overview::opening() || stage::animating() || stage::switching() || self.genie.as_ref().is_some_and(|g|g.busy())
             || self.dock.revealing() || self.secondary.iter().any(Dock::revealing)
     }
 
@@ -907,8 +907,8 @@ impl App {
                         g.cancel_press();
                         let dock=if primary{Some(&self.dock)}else{self.secondary.iter().find(|d|d.hwnd==source)};
                         if let Some(d)=dock{
-                            if let Some(h)=d.motion_press_target(){
-                                if let Some(icon)=d.live_target(h){g.prime_press(h,icon,d.pour());}
+                            if let Some((h, single))=d.motion_press_target(){
+                                if let Some(icon)=d.live_target(h){g.prime_press(h,icon,d.pour(),single);}
                             }
                         }
                     }
@@ -1135,7 +1135,7 @@ impl App {
             Ev::StageTap(x,y,down)=>stage::tap(POINT{x,y},down),
             Ev::Genie(ge) => {
                 if genie::maintenance(&ge) && (self.defer_scans() || switcher::active() ||
-                    overview::awake() || overview::opening() || flyout::fading()) {
+                    overview::awake() || flyout::fading()) {
                     // Both maintenance timers are periodic. Leave them armed.
                     return true;
                 }

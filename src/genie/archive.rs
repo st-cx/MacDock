@@ -3,8 +3,22 @@
 use super::*;
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        atomic::AtomicBool,
+        mpsc::{self, Receiver},
+    },
 };
+
+pub(super) fn snapshot_path(key: isize, pid: u32, rect: R) -> String {
+    format!(
+        r"{}\{key}_{pid}_{}_{}_{}_{}.png",
+        snap_dir(),
+        rect.x as i32,
+        rect.y as i32,
+        rect.w as i32,
+        rect.h as i32
+    )
+}
 
 pub(super) struct Record {
     key: isize,
@@ -15,16 +29,32 @@ pub(super) struct Record {
 }
 
 impl Record {
-    pub(super) fn lookup(h: HWND, limit: usize) -> Option<Self> {
-        let key = h.0 as isize;
-        let pid = shell::window_pid(h);
+    pub(super) fn lookup(h: HWND, limit: usize, cached: Option<&Snap>) -> Option<Self> {
+        Self::resolve(
+            h.0 as isize,
+            shell::window_pid(h),
+            limit,
+            cached,
+            snap_files,
+        )
+    }
+
+    fn resolve(
+        key: isize,
+        pid: u32,
+        limit: usize,
+        cached: Option<&Snap>,
+        files: impl FnOnce(isize) -> Vec<PathBuf>,
+    ) -> Option<Self> {
         if pid == 0 {
             return None;
         }
-        snap_files(key).into_iter().find_map(|path| {
+        let parse = |path: PathBuf| {
             let name = path.file_stem()?.to_str()?;
             let mut parts = name.split('_');
-            if parts.next()?.parse::<isize>().ok()? != key || parts.next()?.parse::<u32>().ok()? != pid {
+            if parts.next()?.parse::<isize>().ok()? != key
+                || parts.next()?.parse::<u32>().ok()? != pid
+            {
                 return None;
             }
             let mut n = || parts.next()?.parse::<i32>().ok();
@@ -53,7 +83,23 @@ impl Record {
                 rect,
                 limit: limit.min(12_000_000),
             })
-        })
+        };
+        if let Some(s) = cached {
+            if !s.cold || s.pid != pid || s.rect.blocked() {
+                return None;
+            }
+            // Only a published minimize is cooled in-place. A disk-only
+            // contour has no such guarantee (e.g. a legacy filename).
+            if s.minimized && !is_contour(&s.img) {
+                if !source::proportional(&s.img, s.rect) {
+                    return None;
+                }
+                // Reuse all filename validation, but leave even the existence
+                // check to the decoder. If removed, the preview stays usable.
+                return parse(snapshot_path(key, pid, s.rect).into());
+            }
+        }
+        files(key).into_iter().find_map(parse)
     }
 
     pub(super) fn preview(&self) -> Snap {
@@ -77,7 +123,56 @@ impl Record {
     }
 }
 
-pub(super) struct Detail(Receiver<(isize, u32, Arc<Pixmap>)>);
+/// A press on exactly one minimized window may start its existing decoder.
+/// The weak key identifies a particular saved frame even if Windows reuses
+/// an HWND in the same process. A drag or changed selection drops the job.
+pub(super) struct ReadAhead {
+    key: isize,
+    pid: u32,
+    at: Instant,
+    preview: std::sync::Weak<Pixmap>,
+    detail: Detail,
+}
+
+impl ReadAhead {
+    pub(super) fn start(h: HWND, s: &Snap) -> Option<Self> {
+        if !s.minimized || !s.cold || is_contour(&s.img) || !unsafe { IsIconic(h) }.as_bool() {
+            return None;
+        }
+        let record = Record::lookup(h, usize::MAX, Some(s))?;
+        Some(Self {
+            key: record.key,
+            pid: record.pid,
+            at: Instant::now(),
+            preview: Arc::downgrade(&s.img),
+            detail: Detail::start(vec![record])?,
+        })
+    }
+
+    pub(super) fn accept(self, h: HWND, s: &Snap) -> Option<Detail> {
+        (self.key == h.0 as isize
+            && self.pid == s.pid
+            && self.at.elapsed() <= Duration::from_millis(175)
+            && self.preview.as_ptr() == Arc::as_ptr(&s.img)
+            && s.cold
+            && s.minimized
+            && !s.rect.blocked()
+            && unsafe { IsIconic(h) }.as_bool()
+            && source::restorable(s, h))
+        .then_some(self.detail)
+    }
+}
+
+pub(super) struct Detail {
+    images: Receiver<(isize, u32, Arc<Pixmap>)>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Detail {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
 static ACTIVE: AtomicU32 = AtomicU32::new(0);
 struct Permit;
 impl Drop for Permit {
@@ -92,15 +187,22 @@ impl Detail {
             return None;
         }
         ACTIVE
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n < 2).then_some(n + 1))
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                (n < 2).then_some(n + 1)
+            })
             .ok()?;
         let permit = Permit;
         let (tx, rx) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
         std::thread::Builder::new()
             .name("restore-detail".into())
             .spawn(move || {
                 let _permit = permit;
                 for record in jobs.into_iter().rev() {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     if let Some(img) = record.read() {
                         if tx.send((record.key, record.pid, img)).is_err() {
                             break;
@@ -109,11 +211,14 @@ impl Detail {
                 }
             })
             .ok()?;
-        Some(Self(rx))
+        Some(Self {
+            images: rx,
+            cancelled,
+        })
     }
 
     pub(super) fn update(&self, items: &mut [Item]) {
-        while let Ok((key, pid, img)) = self.0.try_recv() {
+        while let Ok((key, pid, img)) = self.images.try_recv() {
             if shell::window_pid(hwnd_of(key)) != pid {
                 continue;
             }
@@ -124,6 +229,56 @@ impl Detail {
             }
         }
     }
+}
+
+#[test]
+fn published_cold_preview_skips_enumeration_and_keeps_bounds() {
+    let never = |_: isize| -> Vec<PathBuf> { panic!("unexpected directory enumeration") };
+    let mut s = Snap {
+        pid: 71,
+        cold: true,
+        minimized: true,
+        img: Arc::new(Pixmap::new(384, 216).unwrap()),
+        rect: R {
+            x: -2560.,
+            y: -75.,
+            w: 2560.,
+            h: 1440.,
+        },
+        at: Instant::now(),
+    };
+    let full = Record::resolve(36, 71, usize::MAX, Some(&s), never).unwrap();
+    assert_eq!(
+        full.path,
+        PathBuf::from(snap_dir()).join("36_71_-2560_-75_2560_1440.png")
+    );
+    assert_eq!(full.limit, 12_000_000);
+    let rear = Record::resolve(36, 71, 64_000, Some(&s), never).unwrap();
+    assert_eq!(rear.limit, 64_000);
+    assert!(Record::resolve(36, 72, usize::MAX, Some(&s), never).is_none());
+    s.rect.x = -1_000_001.;
+    assert!(Record::resolve(36, 71, usize::MAX, Some(&s), never).is_none());
+    s.rect = R {
+        x: 0.,
+        y: 0.,
+        w: 65_536.,
+        h: 36_864.,
+    };
+    assert!(Record::resolve(36, 71, usize::MAX, Some(&s), never).is_none());
+    s.rect = full.rect;
+    s.cold = false;
+    assert!(Record::resolve(36, 71, usize::MAX, Some(&s), never).is_none());
+}
+
+#[test]
+fn contour_and_restart_keep_legacy_file_discovery() {
+    let legacy = PathBuf::from("00036_71_-010_0_1920_1280.png");
+    let files = |_: isize| vec![legacy.clone()];
+    let disk = Record::resolve(36, 71, 256_000, None, files).unwrap();
+    let contour = disk.preview();
+    let found = Record::resolve(36, 71, 256_000, Some(&contour), files).unwrap();
+    assert_eq!(found.path, legacy);
+    assert_eq!(found.rect.x, -10.);
 }
 
 #[test]
@@ -153,9 +308,44 @@ fn disk_restore_is_bounded_and_checks_pid() {
     let make = |p: u32| format!(r"{}\{key}_{p}_-123_12_320_200.png", snap_dir());
     let bytes = vec![255; 320 * 200 * 4];
     assert!(crate::gfx::save_png(&make(pid + 1), 320, 200, &bytes));
-    assert!(Record::lookup(h, usize::MAX).is_none());
+    assert!(Record::lookup(h, usize::MAX, None).is_none());
+    // The exact file was externally removed after cooling. A reused HWND's
+    // other file must never override the cached pixels.
+    let cold = Snap {
+        pid,
+        cold: true,
+        minimized: true,
+        img: Arc::new(Pixmap::new(160, 100).unwrap()),
+        rect: R {
+            x: -123.,
+            y: 12.,
+            w: 320.,
+            h: 200.,
+        },
+        at: Instant::now(),
+    };
+    let missing = Record::lookup(h, usize::MAX, Some(&cold)).unwrap();
+    assert_eq!(missing.path, PathBuf::from(make(pid)));
+    let detail = Detail::start(vec![missing]).unwrap();
+    assert!(matches!(
+        detail.images.recv_timeout(Duration::from_secs(2)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    let mut items = [Item {
+        h: key,
+        pid,
+        img: cold.img.clone(),
+        win: cold.rect,
+        delay: 0.,
+    }];
+    detail.update(&mut items);
+    assert!(Arc::ptr_eq(&items[0].img, &cold.img));
+    let stop = detail.cancelled.clone();
+    drop(detail);
+    assert!(stop.load(Ordering::Acquire));
+
     assert!(crate::gfx::save_png(&make(pid), 320, 200, &bytes));
-    let record = Record::lookup(h, usize::MAX).unwrap();
+    let record = Record::lookup(h, usize::MAX, Some(&cold)).unwrap();
     let s = record.preview();
     assert_eq!(s.rect.x, -123.);
     let mut items = [Item {
@@ -172,7 +362,41 @@ fn disk_restore_is_bounded_and_checks_pid() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(items[0].img.width(), 320);
-    let stale = Record::lookup(h, usize::MAX).unwrap();
+    // A press never restores a real client. Only the matching generation
+    // can adopt the decoder. Timeouts and cancelled drags drop it.
+    assert!(ReadAhead::start(h, &cold).is_none());
+    unsafe {
+        let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+    }
+    let start_read = |s: &Snap| {
+        let t = Instant::now();
+        loop {
+            if let Some(a) = ReadAhead::start(h, s) {
+                return a;
+            }
+            assert!(t.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+    };
+    let mut expired = start_read(&cold);
+    expired.at -= Duration::from_millis(176);
+    assert!(expired.accept(h, &cold).is_none());
+    let replaced = start_read(&cold);
+    let mut cold = cold;
+    cold.img = Arc::new(cold.img.as_ref().clone());
+    assert!(replaced.accept(h, &cold).is_none());
+    let pending = start_read(&cold);
+    let flag = pending.detail.cancelled.clone();
+    drop(pending);
+    assert!(flag.load(Ordering::Acquire));
+    let saved = start_read(&cold).accept(h, &cold).unwrap();
+    let (k, owner, frame) = saved.images.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        (k, owner, frame.width(), frame.height()),
+        (key, pid, 320, 200)
+    );
+    assert!(unsafe { IsIconic(h) }.as_bool());
+    let stale = Record::lookup(h, usize::MAX, None).unwrap();
     unsafe {
         DestroyWindow(h).unwrap();
     }

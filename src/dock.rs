@@ -6,6 +6,7 @@
 mod controls;
 mod overlap;
 mod alerts;
+mod launch;
 #[path="dock_groups.rs"]
 mod groups;
 use std::collections::HashMap;
@@ -76,6 +77,7 @@ const TIMER_MUSIC: usize = 10;
 const TIMER_SIZE: usize = 11;
 const TIMER_PRESS_CACHE: usize = 12;
 const TIMER_REST: usize = 13;
+const TIMER_LAUNCH_RECHECK: usize = 14;
 /// changes behind the plate (video, a window dragged) repaint at most this often; hover and magnify stay at full rate
 const BACKDROP_FPS: f64 = 20.0;
 const ABN_POSCHANGED: usize = 1;
@@ -404,6 +406,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 ev(h,DockEv::SizeSettled);
             }
             TIMER_REFRESH => ev(h, DockEv::Refresh),
+            TIMER_LAUNCH_RECHECK => {
+                // The normal refresh may be deferred for a whole Stage
+                // transfer. Do not shorten its repeating idle interval.
+                let _ = KillTimer(h, TIMER_LAUNCH_RECHECK);
+                ev(h, DockEv::Refresh);
+            }
             TIMER_DISPLAY => ev(h, DockEv::DisplaySettled),
             TIMER_EDGE => ev(h, DockEv::Edge),
             TIMER_TOASTS => ev(h, DockEv::Toasts),
@@ -1156,6 +1164,7 @@ pub struct Dock {
     profile:Profile,
     size_wheel:i32,
     library_launch:Option<(String,Instant)>,
+    arrivals: launch::Arrivals,
     pub config_dirty: bool,
     shell: Shell,
     pub dpi: f64,
@@ -1595,7 +1604,7 @@ impl Dock {
         let backdrop=if material::capture(&cfg) {crate::backdrop::Backdrop::new(hwnd,display.primary)} else {None};
         let now = Instant::now();
         Dock {
-            hwnd, cfg, display, profile:Profile::load(display),size_wheel:0, library_launch:None, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
+            hwnd, cfg, display, profile:Profile::load(display),size_wheel:0, library_launch:None, arrivals:Default::default(), config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
             win_w: 1.0, win_h: 1.0, items: Vec::new(), pages:Default::default(), drag_page:0, icons: HashMap::new(), surface: None, drawn: Vec::new(), next_frame: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop, backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, reveal_glass: Default::default(), outlines: Default::default(), glass_layer: None, over: None, wall_strip: None,
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, resting_pointer:None, plate_left: 0.0, focus_shift: 0.0, focus_velocity: 0., sweep_from: None, tracking_time:0., label_hold:0., glint: None, glint_velocity:0., glint_power:0., corner: None,
             plate_w: 0.0, seps: Vec::new(), groups: Default::default(), running_now: HashMap::new(), clock: now, last_t: 0.0, last_paint: now, awake: false, rest_until:None, press_cache:None, badge_queue:Vec::new(), hidden: false,
@@ -2333,12 +2342,29 @@ impl Dock {
         it
     }
 
+    fn launch_pending(&self) -> bool {
+        self.library_launch.is_some() || self.items.iter().any(|it| it.launching)
+    }
+
     fn refresh(&mut self, initial: bool) {
         if initial {self.drawn.clear();}
+        let mut expansion = None;
+        let foreground = if self.launch_pending() {
+            let h = unsafe { GetForegroundWindow() };
+            // A periodic inventory or a reveal can beat the foreground
+            // notification to the UI queue. Keep the earliest observation.
+            if h != self.last_app {
+                let pid = shell::window_pid(h);
+                if pid != std::process::id() {
+                    self.arrivals.observe((h.0 as isize, pid), Instant::now());
+                }
+            }
+            h
+        } else { HWND::default() };
         let wins = self.shell.app_windows();
         if self.library_launch.as_ref().is_some_and(|j|j.1.elapsed().as_secs()>10){self.library_launch=None;}
-        if let Some((spec,_))=&self.library_launch{
-            if let Some(w)=wins.iter().find(|w|w.hwnd==unsafe{GetForegroundWindow()} &&
+        if let Some((spec,requested))=&self.library_launch{
+            if let Some(w)=wins.iter().find(|w|w.hwnd==foreground &&
                 (w.exe.as_ref().is_some_and(|e|eq_ic(e,spec)) ||
                  w.aumid.iter().chain(w.window_aumid.iter()).any(|a|eq_ic(spec,&format!(r"shell:AppsFolder\{a}"))))){
                 if !self.items.iter().any(|it|it.wins.iter().any(|o|o.hwnd==w.hwnd)) && !self.hidden && !self.fullscreen && !self.cfg.motion_reduced(){
@@ -2346,8 +2372,8 @@ impl Dock {
                         .or_else(||self.items.iter().find(|i|i.launch.as_deref()==Some(APPS_ITEM))){
                         let (x,y,a,b)=self.icon_screen(it.x,it.size);
                         let d=self.dpi;
-                        crate::overview::expand(w.hwnd,w.pid,windows::Win32::Foundation::RECT{
-                            left:(x*d) as i32,top:(y*d) as i32,right:((x+a)*d) as i32,bottom:((y+b)*d) as i32});
+                        expansion = Some((w.hwnd, w.pid, *requested, RECT {
+                            left:(x*d) as i32,top:(y*d) as i32,right:((x+a)*d) as i32,bottom:((y+b)*d) as i32}));
                     }
                 }
                 self.library_launch=None;
@@ -2559,12 +2585,12 @@ impl Dock {
             let patience = if it.wins_at_launch > 0 { 2.5 } else { 10.0 };
             if it.launching && (it.wins.len() > it.wins_at_launch || it.launch_started.elapsed().as_secs_f64() > patience) {
                 if !initial && !self.cfg.motion_reduced() && !self.hidden && !self.fullscreen && it.wins.len()>it.wins_at_launch && it.launch_started.elapsed().as_secs_f64()<=patience {
-                    if let Some(win)=it.wins.iter().find(|w|w.hwnd==unsafe{GetForegroundWindow()} && !it.ring.contains(&(w.hwnd.0 as isize))){
+                    if let Some(win)=it.wins.iter().find(|w|w.hwnd==foreground && !it.ring.contains(&(w.hwnd.0 as isize))){
                         let (x,y,w,h)=self.icon_screen(it.x,it.size);
                         let d=self.dpi;
-                        crate::overview::expand(win.hwnd,win.pid,windows::Win32::Foundation::RECT{
+                        expansion = Some((win.hwnd, win.pid, it.launch_started, RECT {
                             left:(x*d).round() as i32,top:(y*d).round() as i32,
-                            right:((x+w)*d).round() as i32,bottom:((y+h)*d).round() as i32});
+                            right:((x+w)*d).round() as i32,bottom:((y+h)*d).round() as i32}));
                     }
                 }
                 it.launching = false;
@@ -2608,8 +2634,28 @@ impl Dock {
             self.wake();
         }
         self.update_badges();
-        if self.items.iter().any(|i| i.launching) {
+        // Finish inventory, icon layout and badges before starting the
+        // animation clock. The overlay checks the live foreground and PID
+        // again, including any change while the shell query was running.
+        if let Some((h, pid, requested, from)) = expansion {
+            if self.arrivals.fresh((h.0 as isize, pid), requested, Instant::now()) {
+                crate::overview::expand(h, pid, from);
+            }
+        }
+        let launching = self.items.iter().any(|i| i.launching);
+        if launching {
             self.wake();
+        }
+        if !launching && self.library_launch.is_none() {
+            self.arrivals.clear();
+        } else if !self.hidden && !self.fullscreen {
+            // Explorer can become foreground with a blank title. If it
+            // didn't make the inventory, try once before the idle refresh.
+            if let Some(pid) = self.arrivals.take_recheck(foreground.0 as isize, Instant::now()) {
+                if !self.items.iter().any(|it| it.wins.iter().any(|w| w.hwnd == foreground && w.pid == pid)) {
+                    unsafe { SetTimer(self.hwnd, TIMER_LAUNCH_RECHECK, launch::RECHECK_MS, None); }
+                }
+            }
         }
     }
 
@@ -3197,10 +3243,10 @@ impl Dock {
     }
 
     /// Button-up still resolves the current windows before committing.
-    pub(crate) fn motion_press_target(&self) -> Option<HWND> {
+    pub(crate) fn motion_press_target(&self) -> Option<(HWND, bool)> {
         let key = self.pressed.as_deref()?;
         let it = self.items.iter().find(|it| it.key == key && !it.leaving && it.page == self.pages.index)?;
-        self.motion_target(it)
+        self.motion_target(it).map(|h| (h, it.wins.len() == 1))
     }
 
     fn motion_target(&self, it: &Item) -> Option<HWND> {
@@ -5210,7 +5256,14 @@ impl Dock {
                     }
                 }
             }
-            if (self.library_launch.is_some() || self.items.iter().any(|it|it.launching)) && shell::window_pid(h)!=std::process::id(){self.refresh(false);}
+            if self.launch_pending() && h == unsafe { GetForegroundWindow() } {
+                let pid = shell::window_pid(h);
+                if pid != 0 && pid != std::process::id() {
+                    self.arrivals.observe((h.0 as isize, pid), Instant::now());
+                    self.refresh(false);
+                    return; // refresh already updated the badges
+                }
+            }
             self.update_badges();
         }
     }
