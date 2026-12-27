@@ -518,13 +518,15 @@ fn resize(src:&Pixmap, w:u32, h:u32)->Option<Pixmap> {
 
 impl Reveal {
     pub fn remember(&mut self, now: Instant, owner: Owner, scene:&Scene) {
-        *self=Self::default();
-        if owner.0==0 || owner.1==0 {return;}
-        let src=&scene.3;
-        let (w,h)=if src.width()>src.height(){(32,6)}else{(6,32)};
-        if let Some(sample)=resize(src,w,h) {
-            self.swatch=Some(Swatch { owner,region:scene.0,wallpaper:scene.2,when:now,sample });
-        }
+        let sample = if owner.0 == 0 || owner.1 == 0 { None } else {
+            let src = self.scene(&scene.3);
+            let (w,h) = if src.width() > src.height() { (32,6) } else { (6,32) };
+            resize(src,w,h)
+        };
+        *self = Self::default();
+        self.swatch = sample.map(|sample| Swatch {
+            owner, region: scene.0, wallpaper: scene.2, when: now, sample,
+        });
     }
 
     pub fn start(&mut self, now: Instant, owner: Owner) {
@@ -571,11 +573,39 @@ impl Reveal {
         self.needs_scene() || (motion && scene.is_some_and(|s| s.3.data().len() <= MAX_FADE_BYTES))
     }
 
-    pub fn replace(&mut self, now: Instant, old: Option<Scene>, new: &mut Scene,
+    // A launch can also add an icon. Preserve the old material at the
+    // same screen coordinates while the plate grows or shrinks. Never
+    // stretch it across monitors, across edges, or through a DPI change.
+    fn align_strip(&mut self, old: &mut Scene, new: &Scene) {
+        let (a, b) = (old.0, new.0);
+        if a == b || old.2 != new.2 || new.3.data().len() > MAX_FADE_BYTES { return; }
+        let horizontal = a.top == b.top && a.bottom == b.bottom && a.left < b.right && a.right > b.left;
+        let vertical = a.left == b.left && a.right == b.right && a.top < b.bottom && a.bottom > b.top;
+        if !horizontal && !vertical { return; }
+        if [(a, &old.3), (b, &new.3)].into_iter().any(|(r, p)| {
+            r.right.checked_sub(r.left) != Some(p.width() as i32)
+                || r.bottom.checked_sub(r.top) != Some(p.height() as i32)
+        }) { return; }
+        let align = |src: &Pixmap| {
+            let mut pm = new.3.clone();
+            pm.draw_pixmap(a.left - b.left, a.top - b.top, src.as_ref(),
+                &PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() },
+                Transform::identity(), None);
+            pm
+        };
+        self.from = self.from.take().filter(|p| same_size(p, &old.3)).map(|p| align(&p));
+        self.continuity = None;
+        self.waiting = None;
+        old.3 = align(&old.3);
+        old.0 = b;
+    }
+
+    pub fn replace(&mut self, now: Instant, mut old: Option<Scene>, new: &mut Scene,
         source: Option<&crate::backdrop::Backdrop>, motion: bool)
     {
         if motion {
             self.handoff.get_or_insert_with(Handoff::default);
+            if let Some(prior) = &mut old { self.align_strip(prior, new); }
         } else {
             self.handoff = None;
             self.from = None;
@@ -804,6 +834,37 @@ mod reveal_tests {
             dark = next;
         }
         assert_eq!(state.scene(&dark.3).data()[0], 230);
+    }
+
+    #[test]
+    fn adding_or_removing_an_icon_keeps_absolute_colour_in_a_midflight_handoff() {
+        let mut state = Reveal::default();
+        let start = Instant::now();
+        let mut before = scene(12);
+        for p in before.3.data_mut().as_chunks_mut::<4>().0.iter_mut().skip(45).step_by(125) {
+            p[0] = 63;
+        }
+        let mut wide = scene(244);
+        wide.0.left -= 17;
+        wide.0.right += 17;
+        wide.3 = Pixmap::new(159, 35).unwrap();
+        wide.3.fill(tiny_skia::Color::from_rgba8(244, 244, 244, 255));
+        state.replace(start, Some(before), &mut wide, None, true);
+        assert_eq!(state.scene(&wide.3).data()[62 * 4], 63);
+        assert_eq!(state.scene(&wide.3).data()[16 * 4], 244);
+        state.advance(0.02, Some(&wide.3));
+        let displayed = state.scene(&wide.3).data()[62 * 4];
+        assert!((64..128).contains(&displayed));
+        let mut back = scene(5);
+        state.foreground(start + Duration::from_millis(20));
+        state.replace(start + Duration::from_millis(21), Some(wide), &mut back, None, true);
+        assert_eq!(state.scene(&back.3).data()[45 * 4], displayed);
+        let mut other = scene(198);
+        other.0.top -= 1440;
+        other.0.bottom -= 1440;
+        state.replace(start + Duration::from_millis(25), Some(back), &mut other, None, true);
+        assert!(!state.active());
+        assert_eq!(state.scene(&other.3).data()[45 * 4], 198);
     }
 
     #[test]
