@@ -5,6 +5,42 @@ use super::*;
 use windows::Win32::Foundation::POINT;
 
 pub(super) const CAPTURE_LIMIT: Duration = Duration::from_millis(450);
+// Background PrintWindow allocates the entire outer rectangle even for a
+// small fallback. During a burst let only the final selection request it.
+// The explicit Dock press and its full-resolution capture never wait here.
+const QUIET: Duration = Duration::from_millis(680);
+const SETTLE: Duration = Duration::from_millis(190);
+
+#[derive(Default)]
+pub(super) struct PreviewPace(Option<Instant>);
+
+impl PreviewPace {
+    pub(super) fn switched(&mut self, now: Instant) {
+        self.0 = Some(now + QUIET);
+    }
+
+    pub(super) fn deadline(&self, now: Instant) -> Instant {
+        self.0.map_or(now + SETTLE, |after| after.max(now + SETTLE))
+    }
+}
+
+#[test]
+fn fallback_waits_out_a_switch_burst_but_not_normal_window_movement() {
+    let mut pace = PreviewPace::default();
+    let start = Instant::now();
+    assert_eq!(pace.deadline(start), start + SETTLE);
+    let mut at = start;
+    for gap in [99, 325, 360, 520, 191, 470, 566, 303, 611] {
+        pace.switched(at);
+        let deadline = pace.deadline(at + Duration::from_millis(50));
+        at += Duration::from_millis(gap);
+        assert!(at < deadline);
+    }
+    pace.switched(at);
+    assert_eq!(pace.deadline(at), at + QUIET);
+    assert_eq!(pace.deadline(at + QUIET), at + QUIET + SETTLE);
+}
+
 const REAR_LIMIT: Duration = Duration::from_secs(6);
 
 pub(super) fn proportional(img: &Pixmap, rect: R) -> bool {

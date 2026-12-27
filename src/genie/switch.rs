@@ -366,12 +366,18 @@ impl Genie {
         self.finish_dissolve(None);
     }
 
+    fn retire_preview(&mut self) {
+        self.preview_pace.switched(Instant::now());
+        self.capture = None;
+        if self.pending.take().is_some() {
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_PENDING); }
+        }
+    }
+
     /// A rail press already submitted its own surface. Never stack another
     /// cover over it, revive discarded commands or keep an unused capture.
     pub(crate) fn yield_to_stage(&mut self) {
-        self.capture = None;
-        self.pending = None;
-        unsafe { let _ = KillTimer(self.hwnd, TIMER_PENDING); }
+        self.retire_preview();
         if self.cover.is_some() { self.hide_overlay(); }
         self.cancel_obsolete();
         // A visible foreground can be sampled again. Keep genuine minimize
@@ -381,6 +387,7 @@ impl Genie {
     }
 
     pub(crate) fn yield_to_switch(&mut self, target: HWND) {
+        self.retire_preview();
         self.intent = claim();
         let previous = self.cover.take();
         let retained = previous.is_some();
@@ -394,6 +401,13 @@ impl Genie {
             self.cover = area.and_then(|r| Cover::new(target, r, started));
         }
         self.cancel_obsolete();
+        // The departing, still-visible client can be sampled again. Its
+        // large snapshot is not a restore record. Keep actual minimized
+        // pixels, including an async minimize whose endpoint has not run.
+        self.snaps.retain(|&key, s| {
+            s.minimized || s.img.data().len() <= SNAP_BYTES_ON_SCREEN || key == target.0 as isize
+                || unsafe { IsIconic(hwnd_of(key)).as_bool() }
+        });
         if retained && self.cover.is_none() {
             self.hide_overlay();
         }

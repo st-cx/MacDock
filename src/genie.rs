@@ -847,7 +847,7 @@ fn virtual_screen() -> R {
 // A screen StretchBlt can keep the virtual desktop mapped for minutes.
 // For periodic reads ask just the foreground window for its pixels. One
 // outstanding print at most, with a timed fallback for stuck or black clients.
-fn periodic_image(key: isize, pid: u32, rect: RECT, limit: i32) -> Option<Pixmap> {
+fn periodic_image(key: isize, pid: u32, rect: RECT, limit: i32, current: impl Fn() -> bool) -> Option<Pixmap> {
     use std::sync::atomic::AtomicBool;
     static PRINTING: AtomicBool = AtomicBool::new(false);
     struct Permit;
@@ -855,7 +855,7 @@ fn periodic_image(key: isize, pid: u32, rect: RECT, limit: i32) -> Option<Pixmap
         fn drop(&mut self) { PRINTING.store(false, Ordering::Release); }
     }
     let h = hwnd_of(key);
-    if !source::foreground(h, pid, rect) { return None; }
+    if !current() || !source::foreground(h, pid, rect) { return None; }
     if !unsafe { IsHungAppWindow(h) }.as_bool()
         && PRINTING.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_ok() {
         let permit = Permit;
@@ -870,7 +870,9 @@ fn periodic_image(key: isize, pid: u32, rect: RECT, limit: i32) -> Option<Pixmap
             return source::foreground(h, pid, rect).then_some(image);
         }
     }
-    source::screen(h, pid, rect, limit)
+    // The foreign print may have timed out after another selection.
+    // Do not start a second, screen-based copy for a retired request.
+    current().then(|| source::screen(h, pid, rect, limit)).flatten()
 }
 
 #[derive(Clone, Copy)]
@@ -1629,6 +1631,7 @@ pub struct Genie {
     capture_pid: u32,
     capture_at: Instant,
     pending: Option<(Instant, isize, u32)>,
+    preview_pace: source::PreviewPace,
     anim: Option<Anim>,
     click: Option<click::Click>,
     press: Option<click::Click>,
@@ -1656,6 +1659,7 @@ impl Genie {
         let hwnd = create_overlay();
         OVERLAY.store(hwnd.0 as isize, Ordering::Relaxed);
         Genie {
+            preview_pace: source::PreviewPace::default(),
             cover:None, intent:RESTORE_GENERATION.load(Ordering::Acquire),
             minimizes: Default::default(), restores: Default::default(), last_overlay: Instant::now(), heap_cooled: false, heap_pass: None,
             hwnd, snaps: HashMap::new(), capture: None, capture_id:0, capture_pid:0, capture_at:Instant::now(), pending: None, anim: None, click:None, press:None, warm:None, surface: None,
@@ -1764,7 +1768,7 @@ impl Genie {
             s.pid==pid && !s.cold && (s.rect.x,s.rect.y,s.rect.w,s.rect.h)==(rect.x,rect.y,rect.w,rect.h)
                 && s.at.elapsed()<Duration::from_secs(6)) {return;}
         let slot = Arc::new(Mutex::new(None));
-        let out = slot.clone();
+        let out = Arc::downgrade(&slot);
         self.capture_id = self.capture_id.wrapping_add(1);
         let id = self.capture_id;
         self.capture_pid = pid;
@@ -1778,7 +1782,9 @@ impl Genie {
                 // Only the background fallback is bounded by area. Dock
                 // captures still use the full SNAP_W budget.
                 let limit = fallback_limit(rr.2 - rr.0, rr.3 - rr.1);
-                let img = periodic_image(key, pid, RECT { left: rr.0, top: rr.1, right: rr.2, bottom: rr.3 }, limit);
+                let img = periodic_image(key, pid, RECT { left: rr.0, top: rr.1, right: rr.2, bottom: rr.3 },
+                    limit, || out.strong_count() != 0);
+                let Some(out) = out.upgrade() else { return };
                 if let Ok(mut g) = out.lock() {
                     *g = img;
                 }
@@ -1800,7 +1806,7 @@ impl Genie {
             self.snaps.get(&h).is_some_and(|s|s.at >= self.capture_at) { return; }
         // A newer synchronous capture may already have started a pour.
         // A late background grab must never replace its restore image.
-        if self.busy() || crate::stage::animating() || crate::desktop_slide::active() || crate::switcher::active() || unsafe { IsIconic(hwnd_of(h)) }.as_bool() || unsafe { GetForegroundWindow() } != hwnd_of(h) {
+        if self.busy() || crate::stage::animating() || crate::stage::switching() || crate::desktop_slide::active() || crate::switcher::active() || unsafe { IsIconic(hwnd_of(h)) }.as_bool() || unsafe { GetForegroundWindow() } != hwnd_of(h) {
             return;
         }
         let img = slot.lock().ok().and_then(|mut g| g.take());
@@ -2574,8 +2580,10 @@ impl Genie {
         // window is useful. Keep one intent, without a list or extra workers.
         let pid=shell::window_pid(h);
         if pid==0 || pid==std::process::id(){return;}
-        self.pending=Some((Instant::now()+Duration::from_millis(190),h.0 as isize,pid));
-        unsafe {SetTimer(self.hwnd,TIMER_PENDING,190,None);}
+        let now = Instant::now();
+        let due = self.preview_pace.deadline(now);
+        self.pending = Some((due, h.0 as isize, pid));
+        unsafe { SetTimer(self.hwnd, TIMER_PENDING, (due-now).as_millis() as u32, None); }
     }
 
     pub fn handle(&mut self, e: GenieEv) {

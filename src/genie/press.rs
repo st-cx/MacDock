@@ -326,6 +326,40 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "private desktop, synthetic captures only"]
+    fn switch_retires_large_uncommitted_previews_and_preserves_reversals() {
+        let _desktop = crate::desktop_tests::Desktop::isolated();
+        let mut g = Genie::new();
+        let (source, minimized, target) = (layer(), layer(), layer());
+        let rect = R { x: 0., y: 0., w: 1920., h: 1080. };
+        let img = Arc::new(Pixmap::new(1920, 1080).unwrap());
+        let pid = std::process::id();
+        for h in [source, minimized, target] {
+            g.snaps.insert(h.0 as isize, Snap {
+                pid, cold: false, minimized: h == minimized, rect,
+                img: img.clone(), at: Instant::now(),
+            });
+        }
+        let slot = Arc::new(Mutex::new(None));
+        let reader = Arc::downgrade(&slot);
+        g.capture = Some((source.0 as isize, rect, slot));
+        g.pending = Some((Instant::now(), source.0 as isize, pid));
+        g.yield_to_switch(target);
+        assert!(reader.upgrade().is_none() && g.pending.is_none());
+        assert!(!g.snaps.contains_key(&(source.0 as isize)));
+        assert!(g.snaps.contains_key(&(target.0 as isize)));
+        assert!(g.snaps[&(minimized.0 as isize)].minimized);
+        g.yield_to_stage();
+        assert_eq!(g.snaps.len(), 1);
+        assert_eq!(Arc::strong_count(&img), 2);
+        assert!(Arc::ptr_eq(&g.snaps[&(minimized.0 as isize)].img, &img));
+        g.reset_overlay();
+        unsafe {
+            for h in [source, minimized, target, g.hwnd] { DestroyWindow(h).unwrap(); }
+        }
+    }
+
+    #[test]
     #[ignore = "private desktop, identity checks during a slow restore"]
     fn second_click_before_activation_is_remembered_once() {
         let _desktop = crate::desktop_tests::Desktop::isolated();
