@@ -19,6 +19,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod contact;
+#[cfg(target_arch = "x86_64")]
+mod scanline;
 mod group;
 mod timeline;
 mod archive;
@@ -547,7 +549,31 @@ fn raster(dst: &mut [u8], stride: usize, ox: f64, oy: f64, w: usize, h: usize, r
             // interior pixels are fully covered horizontally; only the edge pixels need the slow path
             let in_from = (l - ox + 0.5).ceil().max(0.0) as usize;
             let in_to = ((r - ox - 0.5).floor().max(0.0) as usize).min(w);
-            for x in x_from..x_to {
+            if x_to <= x_from { continue; }
+            #[cfg(target_arch = "x86_64")]
+            let middle = {
+                let mut first = in_from.clamp(x_from, x_to);
+                let mut end = in_to.clamp(first, x_to);
+                let mut drawn = 0;
+                if vc8 == 256 && tw > 1 && end - first >= 8 {
+                    // A small restore preview can be magnified. Keep the
+                    // clamped margins scalar, not the whole scanline.
+                    let mut sx = s0 + (first - x_from) as i64 * ds;
+                    if ds > 0 && sx < 0 {
+                        let skip = ((-sx - 1) / ds + 1).min((end - first) as i64);
+                        first += skip as usize;
+                        sx += skip * ds;
+                    }
+                    if ds > 0 && sx + (end - first).saturating_sub(1) as i64 * ds >= smax {
+                        end = first + ((smax - sx).max(0) as u64).div_ceil(ds as u64) as usize;
+                    }
+                    drawn = scanline::interior(&mut line[first..end], row0, row1, sx, ds, fy);
+                }
+                first..first + drawn
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let middle = x_from..x_from;
+            for x in (x_from..middle.start).chain(middle.end..x_to) {
                 let cov8 = if x >= in_from && x < in_to {
                     vc8
                 } else {
