@@ -243,7 +243,7 @@ fn replace(root: &Path, stage: &Path, launch: impl FnOnce() -> io::Result<()>) -
     Ok(())
 }
 
-pub(super) fn begin(info: &Release, bytes: &[u8], quit: impl FnOnce() -> bool) -> io::Result<()> {
+pub(super) fn begin(info: &Release, bytes: &[u8], arm: impl FnOnce(std::process::ChildStdin) -> bool) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let root = exe.parent().ok_or_else(invalid)?;
     if !exe.file_name().is_some_and(|s| s.eq_ignore_ascii_case("macdock.exe"))
@@ -275,10 +275,11 @@ pub(super) fn begin(info: &Release, bytes: &[u8], quit: impl FnOnce() -> bool) -
             .stderr(Stdio::null())
             .spawn()?;
         let handshake = (|| {
-            child.stdin.take().ok_or_else(invalid)?.write_all(bytes)?;
+            let mut input = child.stdin.take().ok_or_else(invalid)?;
+            input.write_all(bytes)?;
             let mut msg = [0u8; 8];
             child.stdout.take().ok_or_else(invalid)?.read_exact(&mut msg)?;
-            if &msg != b"MD_READY" || !quit() {
+            if &msg != b"MD_READY" || !arm(input) {
                 return Err(invalid());
             }
             Ok(())
@@ -332,6 +333,15 @@ fn parent(root: &Path, pid: u32) -> io::Result<Handle> {
     }
 }
 
+fn require_approval(input: &mut impl Read) -> io::Result<()> {
+    let mut permit = [0];
+    input.read_exact(&mut permit)?;
+    if permit != [1] {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 pub fn worker() -> io::Result<()> {
     let args: Vec<String> = std::env::args_os()
         .skip(2)
@@ -358,8 +368,9 @@ pub fn worker() -> io::Result<()> {
     ordinary(stage, true)?;
     ordinary(root, true)?;
     let parent = parent(root, pid)?;
-    let mut bytes = Vec::with_capacity(size);
-    std::io::stdin().take(size as u64 + 1).read_to_end(&mut bytes)?;
+    let mut bytes = vec![0; size];
+    let mut input = std::io::stdin().lock();
+    input.read_exact(&mut bytes)?;
     if !verified(&bytes, size, digest) {
         return Err(invalid());
     }
@@ -369,6 +380,8 @@ pub fn worker() -> io::Result<()> {
     preflight(&new, tag)?;
     std::io::stdout().write_all(b"MD_READY")?;
     std::io::stdout().flush()?;
+    require_approval(&mut input)?;
+    drop(input);
     if unsafe { WaitForSingleObject(parent.0, 25_000) } != WAIT_OBJECT_0 {
         return Err(io::ErrorKind::TimedOut.into());
     }
@@ -402,6 +415,13 @@ pub fn worker() -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
+    #[test]
+    fn preflight_or_parent_exit_alone_cannot_commit_an_update() {
+        assert!(require_approval(&mut &[][..]).is_err());
+        assert!(require_approval(&mut &[0][..]).is_err());
+        assert!(require_approval(&mut &[2, 1][..]).is_err());
+        assert!(require_approval(&mut &[1][..]).is_ok());
+    }
     struct Fixture {
         root: PathBuf,
         stage: PathBuf,

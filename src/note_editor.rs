@@ -443,6 +443,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     LRESULT(0)
 }
 
+pub(crate) fn is_open() -> bool {
+    OPEN.with(|v| v.try_borrow().map_or(true, |v| !v.is_empty()))
+}
+
 pub fn allow_exit() -> bool {
     let editors = OPEN.with(|v| v.borrow().clone());
     editors.iter().all(|e| unsafe { e.finish(false, true) })

@@ -42,6 +42,11 @@ struct Request {
     automatic: bool,
 }
 static HOST: AtomicIsize = AtomicIsize::new(0);
+static IN_USE: AtomicBool = AtomicBool::new(false);
+pub(crate) fn in_use() -> bool {
+    IN_USE.load(Ordering::Acquire)
+        || NEXT.try_lock().map_or(true, |request| request.is_some())
+}
 static STARTING: AtomicBool = AtomicBool::new(false);
 static NEXT: Mutex<Option<Request>> = Mutex::new(None);
 static GAME: Mutex<Vec<RECT>> = Mutex::new(Vec::new());
@@ -72,6 +77,7 @@ pub fn show(screen: RECT, scale: f64, automatic: bool) {
                 run();
             }
             HOST.store(0, Ordering::Release);
+            IN_USE.store(false, Ordering::Release);
             STARTING.store(false, Ordering::Release);
         })
         .is_err()
@@ -567,6 +573,7 @@ fn change(action: impl FnOnce(&mut Shelf)) {
     STATE.with(|v| {
         if let Ok(mut s) = v.try_borrow_mut() {
             action(&mut s);
+            IN_USE.store(s.visible || !s.files.is_empty() || s.drag.is_some(), Ordering::Release);
         }
     });
 }

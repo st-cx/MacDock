@@ -67,6 +67,7 @@ pub struct Config {
     pub show_recents: bool,
     /// Ask GitHub for a newer MacDock release at start and every 6 hours (nothing installs without a click).
     pub update_check: bool,
+    pub auto_install: bool,
     /// Hovering an app with two or more windows fans their snapshots out above its icon.
     pub window_fan: bool,
     /// A tap of the Windows key opens Spotlight instead of Start.
@@ -452,6 +453,7 @@ impl Default for Config {
             recent: Vec::new(),
             show_recents: true,
             update_check: false,
+            auto_install: false,
             window_fan: true,
             win_spotlight: false,
             spotlight_hotkey: true, // as it has always been; Flow Launcher and the like can ask for the key off
@@ -597,6 +599,8 @@ impl Config {
         b("ClaudeUsageOAuth", &mut c.claude_usage_oauth);
         b("ShowRecents", &mut c.show_recents);
         b("StCXUpdateCheck", &mut c.update_check); // Never inherit opt-in for a different repository.
+        b("StCXAutoInstall", &mut c.auto_install);
+        c.auto_install &= c.update_check;
         b("WindowFan", &mut c.window_fan);
         b("WinKeySpotlight", &mut c.win_spotlight);
         b("SpotlightHotkey", &mut c.spotlight_hotkey);
@@ -877,6 +881,7 @@ impl Config {
         if self.dock_overflow { m.insert("DockOverflow".into(),json!(self.dock_overflow)); }
         if self.guard_pins { m.insert("GuardPins".into(),json!(self.guard_pins)); }
         if self.taskbar_guard { m.insert("TaskbarGuard".into(),json!(self.taskbar_guard)); }
+        if self.update_check && self.auto_install { m.insert("StCXAutoInstall".into(),json!(true)); }
         if self.simple_zoom { m.insert("SimpleZoom".into(),json!(self.simple_zoom)); }
         if self.follow_motion { m.insert("FollowMotion".into(),json!(self.follow_motion)); }
         Value::Object(m)
@@ -1026,6 +1031,13 @@ mod tests {
         value["StCXUpdateCheck"]=Value::Bool(true);
         let cfg=Config::from_value(Some(value)).unwrap();
         assert!(cfg.update_check && cfg.to_value()["StCXUpdateCheck"]==true);
+        assert!(!cfg.auto_install && cfg.to_value().get("StCXAutoInstall").is_none());
+        for (check, automatic, enabled) in [(false,true,false),(true,false,false),(true,true,true)] {
+            let v=json!({"StCXUpdateCheck":check,"StCXAutoInstall":automatic,"YunineUpdateCheck":true,"AutoUpdate":true});
+            let a=Config::from_value(Some(v)).unwrap();
+            assert_eq!(a.auto_install,enabled);
+            assert_eq!(Config::from_value(Some(a.to_value())).unwrap().auto_install,enabled);
+        }
     }
     #[test]
     fn stage_is_opt_in_and_survives_clean_save(){

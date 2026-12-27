@@ -222,6 +222,28 @@ struct App {
 }
 
 impl App {
+    fn safe_to_update(&self) -> bool {
+        use windows::Win32::{
+            System::SystemInformation::GetTickCount64,
+            UI::{Input::KeyboardAndMouse::{GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO},
+                 Shell::IsUserAnAdmin},
+        };
+        if self.fullscreen || self.fs_window.is_some() || game::active()
+            || self.win.is_some() || self.fly.is_some() || self.desktop_pending
+            || self.awake() || self.defer_scans() || switcher::active()
+            || note_editor::is_open() || shelf::in_use() {
+            return false;
+        }
+        unsafe {
+            let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, ..Default::default() };
+            GetLastInputInfo(&mut last).as_bool()
+                && update::idle_long_enough(GetTickCount64() as u32, last.dwTime)
+                && GetAsyncKeyState(1) >= 0 && GetAsyncKeyState(2) >= 0
+                && !GetForegroundWindow().0.is_null() && fullscreen_window(None).is_none()
+                && !IsUserAnAdmin().as_bool()
+        }
+    }
+
     fn defer_scans(&self)->bool{
         desktop_slide::active() || stage::animating() || stage::switching() || self.genie.as_ref().is_some_and(|g|g.busy())
             || self.dock.revealing() || self.secondary.iter().any(Dock::revealing)
@@ -621,7 +643,7 @@ impl App {
                         if c.stage_manager!=stage::enabled(){self.dock.update_config(|cfg|cfg.stage_manager=stage::enabled());}
                         self.update_fullscreen();
                     }
-                    Key::UpdateCheck => update::enable(c.update_check),
+                    Key::UpdateCheck | Key::AutoInstall => update::enable(c.update_check, c.auto_install),
                     Key::WinSpotlight => winkey::set(c.win_spotlight),
                     Key::SpotlightHotkey => {
                         if old.spotlight_hotkey!=c.spotlight_hotkey && !set_spotlight_hotkey(c.spotlight_hotkey){
@@ -841,6 +863,7 @@ impl App {
                     }
                     // Explorer's ABN_FULLSCREENAPP is unreliable with its taskbar hidden: ask on every refresh
                     self.update_fullscreen();
+                    update::poll_if_idle(|| self.safe_to_update());
                     widgets::check_weather_animation();
                     // Share weather data with the first configured weather card.
                     if snow::sync(self.dock.config()) {
@@ -1476,7 +1499,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     snow::sync(app.dock.config());
 
     hang::watch(hwnd);
-    update::start(app.dock.cfg.update_check);
+    update::start(app.dock.cfg.update_check, app.dock.cfg.auto_install);
     stage::set_icons_only(app.dock.cfg.stage_icons_only);
     stage::set_pair(app.dock.cfg.stage_pair);
     stage::set_sidebar(app.dock.cfg.stage_sidebar);
@@ -1588,6 +1611,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     }
                 }
             }
+            if update::finish_if_ready(|| app.safe_to_update()) { break 'run; }
             if app.desktop_pending && !desktop_slide::active() && !stage::animating() && !stage::switching() && !app.genie.as_ref().is_some_and(|g|g.busy()) {
                 app.desktop_pending=false;
                 app.keep_over_desktop(GetForegroundWindow());

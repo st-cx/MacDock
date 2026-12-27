@@ -46,6 +46,7 @@ pub enum Key {
     ThisScreen,
     PerWindow,
     UpdateCheck,
+    AutoInstall,
     WinSpotlight,
     /// Alt+Space opens Spotlight (main.rs registers the hotkey)
     SpotlightHotkey,
@@ -319,7 +320,14 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::ThisScreen => Some(&mut c.switcher_this_screen),
         Key::PerWindow => Some(&mut c.switcher_per_window),
         Key::AltBacktick => Some(&mut c.alt_backtick),
-        Key::UpdateCheck => Some(&mut c.update_check),
+        Key::UpdateCheck => {
+            if !on {c.auto_install=false;}
+            Some(&mut c.update_check)
+        }
+        Key::AutoInstall => {
+            if on {c.update_check=true;}
+            Some(&mut c.auto_install)
+        }
         Key::WinSpotlight => Some(&mut c.win_spotlight),
         Key::SpotlightHotkey => Some(&mut c.spotlight_hotkey),
         Key::BatteryPct => Some(&mut c.battery_percent),
@@ -445,6 +453,8 @@ const ID_UPDATE_DOWNLOAD:u32=441;
 const ID_UPDATE_INSTALL:u32=442;
 const ID_UPDATE_CANCEL:u32=443;
 const ID_UPDATE_RETRY:u32=444;
+const AUTO_NOTE:&str="Only stable releases from st-cx/MacDock. After 90 seconds of inactivity MacDock can restart to update. Full-screen apps and editors postpone it.";
+const MANUAL_NOTE:&str="Only st-cx/MacDock releases. Use Check for updates to download and install a version yourself.";
 const ID_RESTART: u32 = 100;
 const ID_RESET_ALL: u32 = 103;
 const ID_OVERVIEW:u32=105;
@@ -608,7 +618,12 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             ]));
         }
         3 => {
-            v.push(("",vec![Row::Dropdown(Language), S(UpdateCheck,"Automatically check GitHub for updates")]));
+            v.push(("",vec![Row::Dropdown(Language)]));
+            v.push(("Software update",vec![
+                S(UpdateCheck,"Automatically check GitHub for updates"),
+                S(AutoInstall,"Install updates automatically"),
+                Row::Note(if c.auto_install {AUTO_NOTE} else {MANUAL_NOTE}),
+            ]));
             v.push(("Search",vec![S(WinSpotlight,"Windows key opens Spotlight"),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
             v.push(("Window search",vec![S(WindowSearch,"Search open windows by title or pinyin"),Row::Note("Use Search on the switcher or open Spotlight and type / followed by a title.")]));
         }
@@ -707,7 +722,7 @@ impl Settings {
         self.started = started;
     }
 
-    fn draw_update(&self,ui:&mut Ui,x:f32,w:f32) {
+    fn draw_update(&mut self,ui:&mut Ui,x:f32,w:f32) {
         use crate::update::{self,Phase};
         let (phase,offer)=update::view();
         let (label,accent)=match phase{
@@ -735,13 +750,14 @@ impl Settings {
             if pct>0{ui.fill(x+20.,248.,(w-87.)*pct as f32/100.,5.,2.5,(68,150,255,255));}
             ui.text_mid(x+w-56.,250.,&format!("{pct}%"),12.,550,white(245),49.);
         }
+        self.group(ui,x,288.,w,"",&[Row::Switch(Key::AutoInstall,"Install updates automatically")]);
         if let Some(a)=&offer {
-            ui.text_mid(x+4.,308.,t("Release notes"),14.,600,white(238),w-10.);
-            for (i,line) in ui.wrapped_lines(&a.notes,13.,450,w-10.).iter().take(7).enumerate(){
-                ui.text(x+4.,330.+21.*i as f32,line,13.,450,white(209),w-10.);
+            ui.text_mid(x+4.,368.,t("Release notes"),14.,600,white(238),w-10.);
+            for (i,line) in ui.wrapped_lines(&a.notes,13.,450,w-10.).iter().take(4).enumerate(){
+                ui.text(x+4.,390.+21.*i as f32,line,13.,450,white(209),w-10.);
             }
         }
-        ui.text_wrap(x+4.,492.,t("Updates are optional. Downloads are checked against the GitHub release. Installation restarts MacDock and keeps your settings."),12.5,450,white(177),w-12.);
+        ui.text_wrap(x+4.,492.,t(if self.cfg.auto_install {AUTO_NOTE} else {"Updates are optional. Downloads are checked against the GitHub release. Installation restarts MacDock and keeps your settings."}),12.5,450,white(177),w-12.);
         let right=x+w-181.;
         match phase{
             Phase::Checking|Phase::Downloading(_)=>button(ui,ID_UPDATE_CANCEL,right,565.,181.,t("Cancel"),false),
@@ -1121,6 +1137,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::PerWindow => b(c.switcher_per_window),
         Key::AltBacktick => b(c.alt_backtick),
         Key::UpdateCheck => b(c.update_check),
+        Key::AutoInstall => b(c.auto_install),
         Key::WinSpotlight => b(c.win_spotlight),
         Key::SpotlightHotkey => b(c.spotlight_hotkey),
         Key::BatteryPct => b(c.battery_percent),
@@ -1156,7 +1173,7 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 85] = [
+const ALL: [Key; 86] = [
     Key::DragWindows, Key::StagePair, Key::GuardPins, Key::DockOverflow, Key::TaskbarGuard, Key::FolderPins, Key::DragDownloads, Key::TrayFavorites, Key::PausePerScreen, Key::DropShelf, Key::WindowSearch, Key::OverlapHide, Key::SimpleZoom, Key::FollowMotion,
     Key::BarAutoHide, Key::InputState, Key::ShowTrash, Key::ConfirmClose, Key::Reflections,
     Key::PlateOpacity, Key::DockMaterial, Key::ClockFormat, Key::RestoreMs,
@@ -1169,7 +1186,7 @@ const ALL: [Key; 85] = [
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::IconSpacing, Key::DockPosition, Key::MenuBarSolid,
-    Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck, Key::MusicControls,
+    Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck, Key::AutoInstall, Key::MusicControls,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -1754,6 +1771,22 @@ mod tests {
     }
 
     #[test]
+    fn automatic_install_is_explicit_and_manual_checks_remain_available() {
+        let mut c=Config::default();
+        assert!(apply(&mut c, Key::UpdateCheck,1.));
+        assert!(c.update_check && !c.auto_install);
+        assert!(apply(&mut c,Key::AutoInstall,1.));
+        assert!(c.update_check && c.auto_install);
+        assert!(apply(&mut c,Key::UpdateCheck,0.));
+        assert!(!c.update_check && !c.auto_install);
+        assert!(apply(&mut c,Key::AutoInstall,1.));
+        assert!(c.update_check && c.auto_install);
+        assert!(apply(&mut c,Key::AutoInstall,0.));
+        assert!(c.update_check && !c.auto_install);
+        assert_ne!(id_of(Key::UpdateCheck),id_of(Key::AutoInstall));
+    }
+
+    #[test]
     fn switches_toggle_and_sliders_clamp() {
         let mut c = Config::default();
         assert!(apply(&mut c, Key::SecondaryDocks, 0.0));
@@ -1857,7 +1890,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [9,9,5,4,2,4,6,1,4,10,7].into_iter().enumerate(){
+        for (page,count) in [9,9,5,5,2,4,6,1,4,10,7].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1875,7 +1908,8 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),61);
+        assert_eq!(seen.len(),62);
+        assert!(seen.contains(&Key::UpdateCheck) && seen.contains(&Key::AutoInstall));
         assert!(seen.contains(&Key::DragDownloads) && seen.contains(&Key::FolderPins));
         assert!(seen.contains(&Key::MusicControls) && seen.contains(&Key::QuickActions));
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
