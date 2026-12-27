@@ -991,7 +991,14 @@ fn picture_from(h: HWND, r: RECT, kind: Picture, paint: impl FnOnce(HDC) -> bool
         let (dw,dh) = picture_size(outer,r,kind)?;
         let (ow,oh) = (outer.right-outer.left, outer.bottom-outer.top);
         let (x,y,w,height) = (r.left-outer.left,r.top-outer.top,r.right-r.left,r.bottom-r.top);
-        let _permit=if let Picture::Rear(_,until)=kind{Some(group::claim(ow,oh,until)?)}else{None};
+        // A fan timeout does not stop a foreign PrintWindow. Keep its
+        // reservation until the actual DIB is gone, even after cancellation.
+        let _permit=match kind {
+            Picture::Rear(_,until)=>group::claim(ow,oh,until)?,
+            Picture::Preview(_) | Picture::Background(_)=>group::preview(ow,oh)?,
+            #[cfg(test)]
+            Picture::Animation(_)=>group::preview(ow,oh)?,
+        };
         let mut src = Surface::new(ow as u32,oh as u32)?;
         if !paint(src.dc()) { return None; }
         if w == dw && height == dh {
@@ -1708,7 +1715,7 @@ impl Genie {
 
     /// Capture a smaller fallback only after foreground motion has settled.
     fn capture(&mut self, h: HWND) {
-        if self.busy() || crate::stage::animating() || crate::switcher::active()
+        if self.busy() || crate::stage::animating() || crate::stage::switching() || crate::switcher::active()
             || crate::desktop_slide::active() || crate::is_desktop(h) {return;}
         unsafe {
             if self.paused || h.0.is_null() || self.capture.is_some() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
@@ -2604,7 +2611,7 @@ impl Genie {
                 let h=hwnd_of(key);
                 if self.paused || unsafe{GetForegroundWindow()}!=h || shell::window_pid(h)!=pid {return;}
                 if crate::desktop_slide::active() && crate::desktop_slide::participant(h){return;}
-                if self.busy() || self.press.is_some() || self.capture.is_some() || crate::stage::animating() ||
+                if self.busy() || self.press.is_some() || self.capture.is_some() || crate::stage::animating() || crate::stage::switching() ||
                     crate::desktop_slide::active() || crate::switcher::active() || Instant::now()<due {
                     self.pending=Some((due,key,pid));
                     unsafe{SetTimer(self.hwnd,TIMER_PENDING,190,None);}

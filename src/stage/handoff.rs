@@ -19,7 +19,7 @@ const EXPIRY: Duration = Duration::from_millis(64);
 pub(super) struct Handoff {
     start: Instant,
     bounds: RECT,
-    pixels: Receiver<Vec<u8>>,
+    pixels: Receiver<gfx::CapturedDib>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -52,7 +52,9 @@ impl Handoff {
             // The rapid-click fixture advances its own clock. Give that
             // fixture deterministic pixels without racing a real thread.
             stress::count(2);
-            tx.try_send(vec![255; w as usize * h as usize * 4]).ok()?;
+            let mut sf = gfx::Surface::new(w as u32, h as u32)?;
+            sf.bytes().fill(255);
+            tx.try_send(sf.into_capture()?).ok()?;
             return Some(Self {
                 start,
                 bounds,
@@ -85,7 +87,7 @@ fn read_once(
     bounds: RECT,
     start: Instant,
     cancelled: Arc<AtomicBool>,
-    tx: mpsc::SyncSender<Vec<u8>>,
+    tx: mpsc::SyncSender<gfx::CapturedDib>,
 ) -> Option<()> {
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -124,7 +126,7 @@ fn read_once(
                 return;
             }
             let (w, h) = (width(bounds), height(bounds));
-            let Some(mut sf) = gfx::Surface::new(w as u32, h as u32) else {
+            let Some(sf) = gfx::Surface::new(w as u32, h as u32) else {
                 return;
             };
             if stale() {
@@ -152,14 +154,18 @@ fn read_once(
                 ReleaseDC(HWND::default(), dc);
                 result.is_ok()
             };
-            if !copied || !GdiFlush().as_bool() || stale() || !id.marked()
+            if !copied || stale() || !id.marked()
                 || !IsIconic(id.0).as_bool() || !IsWindowVisible(HWND(owner as *mut _)).as_bool()
             {
                 return;
             }
             // No HDC crosses threads. The receiving window uses constant alpha,
             // so the unused alpha bytes need no per-pixel conversion.
-            let _ = tx.try_send(sf.bytes().to_vec());
+            // Transfer ownership of the only full-size bitmap. Previously a
+            // second 14 MiB Vec was allocated and copied at every QHD landing.
+            if let Some(image) = sf.into_capture() {
+                if !stale() { let _ = tx.try_send(image); }
+            }
         })
         .ok()?;
     Some(())
@@ -178,12 +184,13 @@ fn abandoned_or_slow_captures_cannot_block_or_reach_a_new_flight() {
     assert!(read.poll(HWND::default()).is_pending());
     read.start = frame_time() - WAIT;
     assert!(matches!(read.poll(HWND::default()), Poll::Ready(None)));
-    tx.try_send(vec![1]).unwrap();
+    let image = || gfx::Surface::new(1,1).unwrap().into_capture().unwrap();
+    assert!(tx.try_send(image()).is_ok());
     read.start = frame_time() - EXPIRY - Duration::from_millis(1);
     assert!(matches!(read.poll(HWND::default()), Poll::Ready(None)));
     drop(read);
     assert!(cancelled.load(Ordering::Acquire));
-    assert!(tx.try_send(vec![2]).is_err());
+    assert!(tx.try_send(image()).is_err());
 }
 
 // A live DWM thumbnail also mirrors blank frames from a restoring app.
@@ -214,11 +221,12 @@ impl Still {
         self.1.set(Some(alpha));
         true
     }
-    unsafe fn present(host: HWND, bounds: RECT, data: Vec<u8>) -> Option<Self> {
+    unsafe fn present(host: HWND, bounds: RECT, frame: gfx::CapturedDib) -> Option<Self> {
         let (x, y, w, h) = (bounds.left, bounds.top, width(bounds), height(bounds));
-        if w <= 0 || h <= 0 || w as i64 * h as i64 > 4_194_304 || data.len() != w as usize * h as usize * 4 {
+        if w <= 0 || h <= 0 || w as i64 * h as i64 > 4_194_304 {
             return None;
         }
+        let data = frame.pixels(w as u32, h as u32)?;
         // Use a redirected, uniform-alpha window throughout. Its class has
         // no background brush or STATIC control to erase the stored image.
         // UpdateLayeredWindow with a null source cannot change ULW_ALPHA.
@@ -294,4 +302,15 @@ impl Still {
         }
         Some(layer)
     }
+}
+
+#[test]
+fn detached_bitmap_survives_worker_exit_with_exact_pixels() {
+    let result = std::thread::spawn(|| {
+        let mut sf = gfx::Surface::new(193, 97).unwrap();
+        for (i, byte) in sf.bytes().iter_mut().enumerate(){ *byte = (i*211) as u8; }
+        sf.into_capture().unwrap()
+    }).join().unwrap();
+    assert!(result.pixels(97,193).is_none());
+    assert!(result.pixels(193,97).unwrap().iter().enumerate().all(|(i,b)|*b==(i*211) as u8));
 }

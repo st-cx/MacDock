@@ -61,13 +61,14 @@ const LINGER_SECS: f32 = 0.28; // off the fan this long and it closes
 static HWND_FAN: AtomicIsize = AtomicIsize::new(0);
 static OPEN: AtomicBool = AtomicBool::new(false);
 static KEY: Mutex<String> = Mutex::new(String::new());
-static PENDING: Mutex<Option<Request>> = Mutex::new(None);
+static PENDING: Mutex<Option<(usize, Request)>> = Mutex::new(None);
+static REVISION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn post(msg: u32) {
+fn post(msg: u32, revision: usize) {
     let h = HWND_FAN.load(Ordering::Relaxed);
     if h != 0 {
         unsafe {
-            let _ = PostMessageW(HWND(h as *mut _), msg, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(HWND(h as *mut _), msg, WPARAM(revision), LPARAM(0));
         }
     }
 }
@@ -78,15 +79,20 @@ pub fn show(r: Request) {
         return;
     }
     *KEY.lock().unwrap() = r.key.clone();
-    *PENDING.lock().unwrap() = Some(r);
-    OPEN.store(true, Ordering::Relaxed);
-    post(WM_FAN_SHOW);
+    let mut pending = PENDING.lock().unwrap();
+    let revision = REVISION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    *pending = Some((revision,r));
+    OPEN.store(true, Ordering::Release);
+    post(WM_FAN_SHOW, revision);
 }
 
 /// Fold the fan away, if one is up.
 pub fn hide() {
-    if OPEN.load(Ordering::Relaxed) {
-        post(WM_FAN_HIDE);
+    if OPEN.load(Ordering::Acquire) {
+        let mut pending = PENDING.lock().unwrap();
+        let revision = REVISION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        *pending = None;
+        post(WM_FAN_HIDE, revision);
     }
 }
 
@@ -198,14 +204,21 @@ fn corners(p: &Pose, w: f32, h: f32) -> [Point; 4] {
 
 // A hung PrintWindow call can outlive a hover. Bound workers across requests,
 // process the front windows first and let late cards use the app icon.
-fn pictures(wins: &[(isize, String)], scale: f32) -> Vec<Option<Pixmap>> {
+fn pictures(wins: &[(isize, String)], scale: f32, revision: usize) -> Vec<Option<Pixmap>> {
     let edge = (2. * CARD_W * scale).round().clamp(320., 1536.) as u32;
-    collect_pictures(wins, std::time::Duration::from_millis(170), move |h| {
-        crate::genie::window_picture(HWND(h as *mut _),edge)
-    })
+    collect_current(wins, std::time::Duration::from_millis(170),
+        move || REVISION.load(Ordering::Acquire) == revision,
+        move |h| crate::genie::window_picture(HWND(h as *mut _),edge))
 }
 
+#[cfg(test)]
 fn collect_pictures<F>(wins: &[(isize, String)], budget: std::time::Duration, capture: F) -> Vec<Option<Pixmap>>
+where F: Fn(isize) -> Option<Pixmap> + Send + Sync + 'static {
+    collect_current(wins,budget,||true,capture)
+}
+
+fn collect_current<F>(wins: &[(isize, String)], budget: std::time::Duration,
+    current: impl Fn() -> bool + Copy + Send + 'static, capture: F) -> Vec<Option<Pixmap>>
 where F: Fn(isize) -> Option<Pixmap> + Send + Sync + 'static {
     use std::sync::{mpsc, Arc, atomic::AtomicUsize};
     static WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -226,7 +239,7 @@ where F: Fn(isize) -> Option<Pixmap> + Send + Sync + 'static {
         let (ids,next,tx,capture) = (ids.clone(),next.clone(),tx.clone(),capture.clone());
         let _ = std::thread::Builder::new().name("preview-card".into()).spawn(move || {
             let _permit = permit;
-            while Instant::now() < deadline {
+            while current() && Instant::now() < deadline {
                 let Ok(index) = next.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| n.checked_sub(1)) else { break };
                 let i = index-1;
                 if tx.send((i, capture(ids[i]))).is_err() {break;}
@@ -234,12 +247,25 @@ where F: Fn(isize) -> Option<Pixmap> + Send + Sync + 'static {
         });
     }
     drop(tx);
-    while let Ok((i,pic))=rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        slots[i]=pic;
+    while current() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero(){break;}
+        match rx.recv_timeout(left.min(std::time::Duration::from_millis(8))) {
+            Ok((i,pic)) => slots[i]=pic,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
     slots
 }
 
+#[test]
+fn obsolete_preview_never_starts_another_print() {
+    let wins: Vec<_>=(1..=MAX_CARDS).map(|i|(i as isize,String::new())).collect();
+    let pics=collect_current(&wins,std::time::Duration::from_secs(1),||false,|_|panic!("stale worker"));
+    assert_eq!(pics.len(),wins.len());
+    assert!(pics.iter().all(Option::is_none));
+}
 #[test]
 fn fan_limits_peak_concurrency_keeps_order_and_times_out() {
     use std::sync::{Arc,atomic::AtomicUsize};
@@ -419,7 +445,7 @@ impl Fan {
         (0..self.cards.len()).rev().find(|&i| self.contains(i, &self.rest_pose(i), x, y, 0.0))
     }
 
-    fn start(&mut self, r: Request) {
+    fn start(&mut self, r: Request, revision: usize) {
         let s = r.scale.max(0.5);
         self.s = s;
         self.motion = r.motion;
@@ -428,7 +454,8 @@ impl Fan {
         self.anchor = r.anchor;
         // back window on the left, the front one on the right and on top
         let wins: Vec<(isize, String)> = r.wins.into_iter().take(MAX_CARDS).rev().collect();
-        let pics=pictures(&wins,s);
+        let pics=pictures(&wins,s,revision);
+        if REVISION.load(Ordering::Acquire) != revision {self.finish();return;}
         let ang = angles(wins.len());
         self.cards = wins.iter().zip(pics).zip(ang).filter_map(|(((h, title), pic), angle)| {
             let img = make_card(pic, r.icon.as_ref(), title, s)?;
@@ -659,14 +686,17 @@ impl Fan {
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_FAN_SHOW => {
-            let r = PENDING.lock().unwrap().take();
-            if let Some(r) = r {
-                with(|f| f.start(r));
+            let r = {
+                let mut pending = PENDING.lock().unwrap();
+                pending.take_if(|(revision,_)|*revision == wp.0)
+            };
+            if let Some((revision,r)) = r {
+                with(|f| f.start(r,revision));
             }
             return LRESULT(0);
         }
         WM_FAN_HIDE => {
-            with(|f| f.close());
+            if REVISION.load(Ordering::Acquire) == wp.0 {with(|f| f.close());}
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),

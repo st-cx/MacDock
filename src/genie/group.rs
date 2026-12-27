@@ -1,4 +1,5 @@
-//! Budget the windows *behind* the active one, leaving its full-resolution path untouched.
+//! Budget large GDI print surfaces across fan, background and rear windows.
+//! The deliberate foreground click keeps its independent, full-size capture.
 //! HALFTONE shrinks before the worker hands off its pixels. DIBs held by slow clients
 //! count towards one process-wide ceiling, even after a group has timed out.
 use std::{
@@ -57,12 +58,23 @@ impl Drop for Claim<'_> {
     }
 }
 pub(super) fn claim(w: i32, h: i32, until: Instant) -> Option<Claim<'static>> {
-    static POOL: Pool = Pool::new();
-    let bytes = usize::try_from(w)
+    POOL.claim(source_bytes(w,h)?,until)
+}
+
+static POOL: Pool = Pool::new();
+fn source_bytes(w: i32, h: i32) -> Option<usize> {
+    usize::try_from(w)
         .ok()?
         .checked_mul(usize::try_from(h).ok()?)?
-        .checked_mul(4)?;
-    POOL.claim(bytes, until)
+        .checked_mul(4)
+}
+
+// Call only on a capture worker. One preview spanning two 4K monitors
+// can still be made, but must hold the entire budget while printing.
+pub(super) fn preview(w:i32,h:i32) -> Option<Claim<'static>> {
+    let bytes=source_bytes(w,h)?;
+    if bytes > 18_000_000 * 4 { return None; }
+    POOL.claim(bytes.min(SOURCE_BYTES),Instant::now()+std::time::Duration::from_millis(8))
 }
 
 #[cfg(test)]
@@ -85,6 +97,17 @@ mod tests {
         assert!(pool.claim(SOURCE_BYTES, Instant::now()).is_none());
         assert!(pool.claim(SOURCE_BYTES, end).is_some());
         assert_eq!(*pool.used.lock().unwrap(), 0);
+    }
+    #[test]
+    fn multi_monitor_preview_is_exclusive_and_returns_its_budget() {
+        assert!(preview(-1, 200).is_none() && preview(9000,9000).is_none());
+        let hold = preview(7680,2160).unwrap();
+        assert!(preview(2560,1440).is_none());
+        assert!(claim(512,512,Instant::now()+Duration::from_millis(2)).is_none());
+        drop(hold);
+        let _a = claim(2560,1440,Instant::now()+Duration::from_secs(1)).unwrap();
+        let _b = preview(2560,1440).unwrap();
+        assert!(preview(2560,1440).is_none());
     }
     #[test]
     fn captures_fit_landscape_portrait_and_tiny_groups() {

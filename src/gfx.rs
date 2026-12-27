@@ -57,7 +57,38 @@ fn reveal_settles_without_overshoot() {
     assert!(1. - reveal(0.99) < 0.00001);
 }
 
+/// Sole ownership of an unselected, flushed DIB. Never transfer its DC
+/// or expose a mutable view to a second thread.
+pub(crate) struct CapturedDib {
+    bitmap: HBITMAP,
+    pixels: *const u8,
+    size: (u32, u32),
+}
+// SAFETY: The producer relinquishes exclusive access and releases its DC
+// before sending. Only the receiving thread may read the DIB or delete it.
+unsafe impl Send for CapturedDib {}
+
+impl CapturedDib {
+    pub(crate) fn pixels(&self, w: u32, h: u32) -> Option<&[u8]> {
+        if (w,h) != self.size { return None; }
+        // The original Surface checked the allocation size, and the bitmap
+        // owns this storage for the entire lifetime of this borrow.
+        Some(unsafe {std::slice::from_raw_parts(self.pixels, (w * h * 4) as usize)})
+    }
+}
+impl Drop for CapturedDib {
+    fn drop(&mut self) {unsafe {let _ = DeleteObject(self.bitmap);}}
+}
+
 impl Surface {
+    pub(crate) fn into_capture(self) -> Option<CapturedDib> {
+        unsafe {
+            if !GdiFlush().as_bool() || SelectObject(self.dc,self.old).is_invalid() {return None;}
+            if !DeleteDC(self.dc).as_bool() {return None;}
+            let sf = std::mem::ManuallyDrop::new(self);
+            Some(CapturedDib {bitmap:sf.bmp, pixels:sf.bits, size:(sf.w,sf.h)})
+        }
+    }
     pub fn new(w: u32, h: u32) -> Option<Surface> {
         if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? > i32::MAX as u32 { return None; }
         unsafe {
