@@ -126,7 +126,7 @@ impl Summary {
 static SUMMARY: Mutex<Option<Arc<Summary>>> = Mutex::new(None);
 static GEN: AtomicU64 = AtomicU64::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
-static STARTED: OnceLock<()> = OnceLock::new();
+static WORKER: Mutex<Option<std::thread::Thread>> = Mutex::new(None);
 // The user's choice is independent of temporary fullscreen power saving.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -134,6 +134,7 @@ pub fn disable() {
     ENABLED.store(false, Ordering::Release);
     *SUMMARY.lock().unwrap() = None;
     GEN.fetch_add(1, Ordering::Relaxed);
+    wake();
 }
 
 pub fn summary() -> Option<Arc<Summary>> {
@@ -147,48 +148,69 @@ pub fn generation() -> u64 {
 
 /// Stop reading while a game is fullscreen.
 pub fn set_paused(on: bool) {
-    PAUSED.store(on, Ordering::Relaxed);
+    if PAUSED.swap(on, Ordering::AcqRel) != on { wake(); }
 }
 
-/// Start the worker once. `claude_limit` = tokens per 5 h block, for an estimated Claude percentage;
-/// `claude_oauth` = ask Anthropic for the real limits (claude_oauth.rs).
-/// `notify` is called after each publish that changed something.
+fn runnable() -> bool {
+    ENABLED.load(Ordering::Acquire) && !PAUSED.load(Ordering::Acquire)
+}
+
+fn wake() {
+    if let Some(worker) = WORKER.lock().unwrap().as_ref() {
+        worker.unpark();
+    }
+}
+
+/// Start the worker once. Re-enabling wakes it immediately. A temporary
+/// fullscreen pause preserves incremental offsets, switching the feature
+/// off releases the event history and stops the periodic battery poll.
 pub fn start(claude_limit: Option<u64>, claude_oauth: bool, notify: impl Fn() + Send + 'static) {
     ENABLED.store(true, Ordering::Release);
-    if STARTED.set(()).is_err() {
+    let mut worker = WORKER.lock().unwrap();
+    if let Some(existing) = worker.as_ref() {
+        existing.unpark();
         return;
     }
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("ai-usage".into())
         .spawn(move || {
-            let mut st = State::new(claude_limit);
-            st.oauth = claude_oauth;
+            let mut state = None;
             let mut last_key = None;
             loop {
-                if ENABLED.load(Ordering::Acquire) && !PAUSED.load(Ordering::Relaxed) {
-                    let s = st.pass();
-                    let key = s.key();
-                    {
-                        let mut current = SUMMARY.lock().unwrap();
-                        // An in-flight read might finish after the user switched it off.
-                        if !ENABLED.load(Ordering::Acquire) {
-                            last_key = None;
-                            continue;
-                        }
-                        if current.is_none() { last_key = None; }
-                        *current = Some(Arc::new(s));
-                    }
-                    if Some(key) != last_key {
-                        last_key = Some(key);
-                        GEN.fetch_add(1, Ordering::Relaxed);
-                        notify();
-                    }
+                if !ENABLED.load(Ordering::Acquire) {
+                    state = None;
+                    last_key = None;
+                    std::thread::park();
+                    continue;
                 }
-                // on battery read less often
-                std::thread::sleep(Duration::from_secs(if on_battery() { 30 } else { 10 }));
+                if PAUSED.load(Ordering::Acquire) {
+                    std::thread::park();
+                    continue;
+                }
+                let st = state.get_or_insert_with(|| {
+                    let mut st = State::new(claude_limit);
+                    st.oauth = claude_oauth;
+                    st
+                });
+                let Some(s) = st.pass_while(runnable) else { continue };
+                let key = s.key();
+                {
+                    let mut current = SUMMARY.lock().unwrap();
+                    if !runnable() { continue; }
+                    if current.is_none() { last_key = None; }
+                    *current = Some(Arc::new(s));
+                }
+                if Some(key) != last_key {
+                    last_key = Some(key);
+                    GEN.fetch_add(1, Ordering::Relaxed);
+                    notify();
+                }
+                std::thread::park_timeout(Duration::from_secs(if on_battery() { 30 } else { 10 }));
             }
-        })
-        .ok();
+        });
+    if let Ok(join) = handle {
+        *worker = Some(join.thread().clone());
+    }
 }
 
 fn on_battery() -> bool {
@@ -292,6 +314,16 @@ impl SessState {
     }
 }
 
+// Stop at a buffer boundary on pause. The line reader reports only
+// newline-terminated offsets so the next pass can retry an incomplete line.
+struct WhileActive<R>(R, fn() -> bool);
+impl<R: Read> Read for WhileActive<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !(self.1)() { return Ok(0); }
+        self.0.read(buf)
+    }
+}
+
 struct State {
     home: PathBuf,
     ag: antigravity::Reader,
@@ -349,7 +381,8 @@ impl State {
         }
     }
 
-    fn pass(&mut self) -> Summary {
+    fn pass_while(&mut self, active: fn() -> bool) -> Option<Summary> {
+        if !active() { return None; }
         let now = now();
         let since = SystemTime::now() - Duration::from_secs(KEEP_SECS as u64);
         let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| self.home.join(".claude")).join("projects");
@@ -368,9 +401,10 @@ impl State {
             let mut live: HashSet<PathBuf> = HashSet::new();
             for (dir, claude) in [(&claude_dir, true), (&codex_dir, false)] {
                 let mut files = Vec::new();
-                walk(dir, since, &mut files);
+                walk(dir, since, &mut files, active);
                 for (f, t) in files {
-                    self.read(&f, claude);
+                    if !active() { self.since_walk = WALK_EVERY; return None; }
+                    self.read(&f, claude, active);
                     if t >= recent {
                         self.hot.push((f.clone(), claude));
                     }
@@ -380,17 +414,22 @@ impl State {
             // logs that went quiet before the kept window hold nothing that is still counted: forget them, or a
             // dock that runs for weeks keeps one entry per session ever written (if one is written to again, it is
             // read from the start, and its old lines fall outside the window)
+            if !active() { self.since_walk = WALK_EVERY; return None; }
             let index = codex_dir.with_file_name("session_index.jsonl");
             self.tails.retain(|p, _| live.contains(p) || *p == index);
             self.codex_seen.retain(|p, _| live.contains(p));
             self.codex_ids.retain(|p, _| live.contains(p));
         } else {
-            for (f, claude) in std::mem::take(&mut self.hot) {
-                self.read(&f, claude);
-                self.hot.push((f, claude));
+            let hot = std::mem::take(&mut self.hot);
+            for (f, claude) in &hot {
+                if !active() { break; }
+                self.read(f, *claude, active);
             }
+            self.hot = hot;
         }
-        self.read_codex_titles(&codex_dir.with_file_name("session_index.jsonl"));
+        if !active() { return None; }
+        self.read_codex_titles(&codex_dir.with_file_name("session_index.jsonl"), active);
+        if !active() { return None; }
 
         let cut = now - KEEP_SECS;
         self.claude.retain(|e| e.0 >= cut);
@@ -427,8 +466,10 @@ impl State {
                 total: st.total.iter().map(|e| e.1).sum(),
             });
         }
+        if !active() { return None; }
         self.ag.update(&self.home,&mut s,off);
         s.sessions.sort_by(|a, b| b.last.cmp(&a.last));
+        if !active() { return None; }
         if self.oauth && now >= self.oauth_next {
             match crate::claude_oauth::fetch(&self.home, now) {
                 Ok(ws) => {
@@ -463,10 +504,10 @@ impl State {
             p.plan = self.codex_plan.clone();
             s.codex = Some(p);
         }
-        s
+        Some(s)
     }
 
-    fn read(&mut self, path: &Path, claude: bool) {
+    fn read(&mut self, path: &Path, claude: bool, active: fn() -> bool) {
         let Ok(mut f) = std::fs::File::open(path) else { return };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         let tail = self.tails.entry(path.to_path_buf()).or_default();
@@ -478,7 +519,7 @@ impl State {
         }
         let start = tail.offset;
         let source = if claude { lines::Source::Claude } else { lines::Source::Codex };
-        let done = lines::visit((&mut f).take(len - start), source, |s| {
+        let done = lines::visit(WhileActive((&mut f).take(len - start), active), source, |s| {
             if claude {
                 self.claude_line(s);
             } else {
@@ -617,7 +658,7 @@ impl State {
 
 impl State {
     /// ~/.codex/session_index.jsonl: {"id", "thread_name", "updated_at"} per line, appended on rename.
-    fn read_codex_titles(&mut self, path: &Path) {
+    fn read_codex_titles(&mut self, path: &Path, active: fn() -> bool) {
         let Ok(mut f) = std::fs::File::open(path) else { return };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         let tail = self.tails.entry(path.to_path_buf()).or_default();
@@ -628,7 +669,7 @@ impl State {
             return;
         }
         let titles = &mut self.codex_titles;
-        tail.offset += lines::visit((&mut f).take(len - tail.offset), lines::Source::Titles, |line| {
+        tail.offset += lines::visit(WhileActive((&mut f).take(len - tail.offset), active), lines::Source::Titles, |line| {
             if let Ok(v) = serde_json::from_str::<Value>(line) {
                 if let (Some(id), Some(t)) = (v["id"].as_str(), v["thread_name"].as_str()) {
                     titles.insert(id.to_string(), t.to_string());
@@ -660,16 +701,18 @@ pub fn model_name(m: &str) -> String {
 const WALK_EVERY: u32 = 6;
 
 /// *.jsonl under `dir` modified since `since`, with their modified time.
-fn walk(dir: &Path, since: SystemTime, out: &mut Vec<(PathBuf, SystemTime)>) {
+fn walk(dir: &Path, since: SystemTime, out: &mut Vec<(PathBuf, SystemTime)>, active: fn() -> bool) {
+    if !active() { return; }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
+        if !active() { break; }
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() {
             // Claude Code keeps no logs in these (memory notes, saved tool output), and every project folder
             // has a memory/: skipping them halves the walk
             let n = e.file_name();
             if n != "memory" && n != "tool-results" {
-                walk(&e.path(), since, out);
+                walk(&e.path(), since, out, active);
             }
             continue;
         }
@@ -832,6 +875,70 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_usage_read_commits_only_complete_lines() {
+        use std::cell::Cell;
+        thread_local! { static READS: Cell<u32> = const { Cell::new(0) }; }
+        let first = r#"{"timestamp":"1970-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":7},"last_token_usage":{"input_tokens":7}}}}"#.to_owned() + "\n";
+        let second = first.replace(":7}", ":9}").replace("01Z", "02Z");
+        let body = "x".repeat(256*1024);
+        let filler = format!(r#"{{"timestamp":"12","type":"event_msg","payload":{{"type":"user_message","text":"{body}"}}}}"#);
+        let data = format!("{first}{filler}\n{second}");
+        let mut st = State::new(None);
+        let path = Path::new("synthetic");
+        let mut scan = |offset: usize, enabled: fn() -> bool| {
+            let reader = WhileActive(&data.as_bytes()[offset..], enabled);
+            lines::visit(reader, lines::Source::Codex, |s| st.codex_line(s, path)) as usize
+        };
+        let offset = scan(0, || {
+            let calls = READS.get();
+            READS.set(calls + 1);
+            calls < 2
+        });
+        assert_eq!(offset, first.len());
+        assert_eq!(scan(offset, || false), 0);
+        assert_eq!(scan(offset, || true) + offset, data.len());
+        assert_eq!(st.codex, vec![(1,7),(2,9)]);
+        assert!(st.pass_while(|| false).is_none());
+    }
+
+    #[test]
+    #[ignore = "isolated child with an empty synthetic home, no OAuth"]
+    fn activity_worker_wakes_after_pause_and_reenable() {
+        const CHILD: &str = "MACDOCK_USAGE_FIXTURE_HOME";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(format!("MacDock-usage-{}-{}", std::process::id(), now()));
+            std::fs::create_dir(&root).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "ai_usage::tests::activity_worker_wakes_after_pause_and_reenable", "--nocapture"])
+                .env(CHILD,&root).env("USERPROFILE",&root).env("CODEX_HOME",&root)
+                .env("CLAUDE_CONFIG_DIR",&root).output().unwrap();
+            std::fs::remove_dir(&root).unwrap();
+            assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("worker resumed"),
+                "{:?}", result);
+            return;
+        }
+        let home = std::env::var_os(CHILD).unwrap();
+        for key in ["USERPROFILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+            assert_eq!(std::env::var_os(key).unwrap(), home);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        set_paused(true);
+        start(None, false, move || { let _ = tx.send(()); });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(summary().is_none());
+        set_paused(false);
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(summary().is_some());
+        disable();
+        assert!(summary().is_none());
+        start(None, false, || {});
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(summary().is_some());
+        disable();
+        println!("worker resumed");
+    }
+
+    #[test]
     fn codex_deltas() {
         let r = |ts, used| RlSample { ts, slot: 0, label: "", used, window_min: 300, resets_at: 100_000 };
         let rl = [r(1000, 10.0), r(2000, 14.0), r(2700, 15.0), r(2900, 17.0)];
@@ -847,19 +954,19 @@ mod tests {
     fn ai_real() {
         let t = std::time::Instant::now();
         let mut st = State::new(None);
-        let s = st.pass();
+        let s = st.pass_while(|| true);
         println!("first pass {:?}", t.elapsed());
         for _ in 0..4 {
             std::thread::sleep(std::time::Duration::from_secs(2));
             let t = std::time::Instant::now();
-            let _ = st.pass();
+            let _ = st.pass_while(|| true);
             println!("next pass {:?}", t.elapsed());
         }
         let since = SystemTime::now() - Duration::from_secs(KEEP_SECS as u64);
         for d in [st.home.join(".claude").join("projects"), st.home.join(".codex").join("sessions")] {
             let t = std::time::Instant::now();
             let mut v = Vec::new();
-            walk(&d, since, &mut v);
+            walk(&d, since, &mut v, || true);
             println!("walk {} {:?} ({} files)", d.display(), t.elapsed(), v.len());
         }
         let _ = s;
