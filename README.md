@@ -1,14 +1,14 @@
-# MacDock for Windows · v50.4.2
+# MacDock for Windows · v50.4.3
 
 **English** | [简体中文](./README.zh-CN.md)
 
 Keep favorite apps, running windows, and music controls together in a **glass Dock for Windows**. Drag icons to rearrange them. Click an icon to minimize or restore its window. You can leave the Dock visible on the desktop and keep it out of the way in full-screen games.
 
-**[Download the Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Windows-x64.zip.sha256) · [Reorder apps · 6s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [Genie animation · 7s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
+**[Download the Windows x64 ZIP](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Windows-x64.zip.sha256) · [Reorder apps · 6s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [Genie animation · 7s](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
 
 ![MacDock showing hover magnification, music controls on the left and shortcuts on the right, rendered with demo apps](docs/preview/dock.png)
 
-[Quick start](docs/quick-start.en.txt) · [中文指南](docs/quick-start.zh-CN.txt) · [Changes (Chinese)](docs/changes.zh-CN.md) · [Release notes](docs/release-v50.4.2.md) · [Tests and known limits (Chinese)](docs/QA.zh-CN.md)
+[Quick start](docs/quick-start.en.txt) · [中文指南](docs/quick-start.zh-CN.txt) · [Changes (Chinese)](docs/changes.zh-CN.md) · [Release notes](docs/release-v50.4.3.md) · [Tests and known limits (Chinese)](docs/QA.zh-CN.md)
 
 ## First launch
 
@@ -58,7 +58,7 @@ Multiple entries from the same main process of either app share one menu. Other 
 | Reduce animation or clutter | Choose simple zoom or follow Windows under **Motion**. Optional overlap hiding supersedes desktop auto-hide. |
 | Protect pins | **Drag and drop** offers paging, Shift to unpin, and a context menu action to undo removal. |
 
-[Measurements and upstream comparison in Chinese](docs/performance-v50.4.2.zh-CN.md)
+[Rapid switching and memory tests](docs/performance-v50.4.3.zh-CN.md) · [Comparison with upstream v49.8](docs/performance-v50.4.2.zh-CN.md)
 
 <details>
 <summary>Drag and drop settings</summary>
@@ -73,7 +73,7 @@ Multiple entries from the same main process of either app share one menu. Other 
 
 The animation follows the center of the icon as it moves, bounces, or grows, accounting for display scaling and Dock position. Only the area near the icon softens and fades. Clicking again restores detail along the same path, even mid-animation. MacDock checks the previous window placement and saved state before restoring apps such as Chrome to avoid duplicate requests. [Inspect a single frame](docs/preview/genie.png). The seven-second demo above shows the renderer at normal and quarter speed.
 
-**Use the keyboard.** Tap Alt+Tab and release both keys to switch between your last two apps. After you move from Chrome to ChatGPT, the next panel starts with ChatGPT first and Chrome already selected in second place. Release Alt to return to Chrome.
+**Use the keyboard.** Tap Alt+Tab and release both keys to switch between your last two apps. After you move from Chrome to ChatGPT, the next panel starts with ChatGPT first and Chrome already selected in second place. Release Alt to return to Chrome. With Stage Manager enabled, Alt+Tab and Dock selections keep the previous window visible while the next one opens. Click a card on the left for the full unfolding animation.
 
 Keep Alt down for about 68 ms after pressing Tab to see the panel. The order stays fixed until you release Alt. Press Esc to stay in the original app.
 
@@ -108,9 +108,9 @@ Enable Stage Manager under **Settings → Desktop**. Pause at the middle of the 
 - **Set a group aside or bring it back.** Click an empty patch of wallpaper, away from icons and widgets. Click again to restore the group.
 - **Combine or separate groups.** Shift-click another group or drag its thumbnail out to the right to combine it with the current group. Right-click a multi-window thumbnail to separate a window.
 
-[Download the offline guide (Chinese)](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Guide-zh-CN.html). Open it in your browser and choose **练习台前调度** to practice grouping, hiding, and restoring sample windows without moving your own.
+[Download the offline guide (Chinese)](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Guide-zh-CN.html). Open it in your browser and choose **练习台前调度** to practice grouping, hiding, and restoring sample windows without moving your own.
 
-[![Download the interactive guide. The white dot marks an empty spot on the desktop.](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Guide-zh-CN.html)
+[![Download the interactive guide. The white dot marks an empty spot on the desktop.](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Guide-zh-CN.html)
 
 ### Recover from live preview problems
 

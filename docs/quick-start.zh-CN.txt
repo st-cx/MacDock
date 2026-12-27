@@ -1,4 +1,4 @@
-MacDock v50.4.2  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.4.3  ·  Windows x64  ·  st-cx/MacDock
 
 第一次运行
 
@@ -46,7 +46,7 @@ MacDock v50.4.2  ·  Windows x64  ·  st-cx/MacDock
 
 切换窗口
 
-快按 Alt+Tab 回到上一个应用。再快按一次即可切回。台前调度收起窗口时，最近使用顺序不会被打乱。想看面板时按下 Tab 后继续按住 Alt，Shift+Tab 反向切换。松开 Alt 确认，Esc 取消。移动鼠标时立即选中目标，选框与图标会平滑过渡。快速反向时从当前位置折返。
+快按 Alt+Tab 回到上一个应用。再快按一次即可切回。台前调度收起窗口时，最近使用顺序不会被打乱。Alt+Tab 和点按程序坞都会等目标窗口准备好再收起原窗口。想看卡片展开动画时，从左侧选择窗口。想看面板时按下 Tab 后继续按住 Alt，Shift+Tab 反向切换。松开 Alt 确认，Esc 取消。移动鼠标时立即选中目标，选框与图标会平滑过渡。快速反向时从当前位置折返。
 面板出现后，点 ×、中键、Delete、W 或 F4 请求关闭一个窗口。应用仍可弹出保存提示。分组时只关闭组内排在最前的窗口，按 Q 可确认关闭整组。
 「窗口切换」可改为每个窗口单独显示，或关闭「Mac 风格的 Alt+Tab」交还 Windows。其他全局切换器、管理员窗口、远程会话和系统安全桌面可能影响快捷键。
 命令 macdock.exe --switcher-status 显示本次运行的汇总计数。quick_switches 是快切次数，visible 是面板显示次数。system_switch_events 表示 Windows 上报的切换事件，也可能包含主动使用的系统快捷键。诊断不记录输入文字、按键明细或窗口标题。

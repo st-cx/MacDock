@@ -1,10 +1,18 @@
-# MacDock v50.4.2 改进汇总
+# MacDock v50.4.3 改进汇总
 
-基于 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 继续开发，沿用 Rust、Win32、tiny-skia 和 Direct3D 11。下面列出 v50.0.0 到 v50.4.2 的累计改动。系统原有的任务栏固定项、其他版本的个人配置和上游发布渠道彼此独立。
+基于 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 继续开发，沿用 Rust、Win32、tiny-skia 和 Direct3D 11。下面列出 v50.0.0 到 v50.4.3 的累计改动。系统原有的任务栏固定项、其他版本的个人配置和上游发布渠道彼此独立。
 
-[最新便携版与校验文件](https://github.com/st-cx/MacDock/releases/tag/v50.4.2) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4) · [中文离线操作指南](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Guide-zh-CN.html) · [反馈与验证范围](QA.zh-CN.md)
+[最新便携版与校验文件](https://github.com/st-cx/MacDock/releases/tag/v50.4.3) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4) · [中文离线操作指南](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Guide-zh-CN.html) · [反馈与验证范围](QA.zh-CN.md)
 
 ![程序坞与正在运行的应用，使用样例窗口和合成背景](preview/dock.png)
+
+## v50.4.3 连续切换和收放大窗口
+
+- 台前调度开启时，Alt+Tab 和程序坞使用同一套切换流程。等待目标窗口响应和绘制时保留上一扇真实窗口，减少先露桌面再显示目标的情况。
+- 即使原窗口尚未收起，也能快速改选回去。左右交替点时沿用上一帧显示的位置，淡入过程中按 Shift 合组采用当时主要可见的窗口。连续改选第三个窗口时，按实际前台窗口确定交接对象。选框动画、滑动放大和左侧卡片的展开动画保留。
+- 左侧动画结束时，等待临时画面提交到桌面合成器后再隐藏动态缩略图。窗口无响应或显示器没有提供计数时有超时保护。
+- 连点时合并后台预览，释放已失效的大图。2K 窗口可短暂复用一块纹理。点按收纳的分辨率、渐变虚化和真实窗口的还原记录保持不变。
+- [版本说明](release-v50.4.3.md) · [连续切换与内存实测](performance-v50.4.3.zh-CN.md)
 
 ## v50.4.2 窗口协作与连续操作
 
@@ -17,7 +25,7 @@
 - 点击收起前按需准备显卡和画面，关闭或切屏时丢弃过时结果。缩小闲置纹理和截图缓存，快照解码与窗口预览采用有界的后台任务。
 - 在「设置 → 通用」手动检查，或单独选择自动检查及空闲时自动安装。只检查 st-cx/MacDock 稳定版，新配置默认关闭自动更新。开启自动安装后至少等待 90 秒没有输入。安装前校验文件清单、摘要和新版自检结果，并再次检查是否空闲。
 - 「外观」增加图标间距滑块。修复固定程序和子对话框的通知匹配，闪烁不计为未读数。中文日历显示最近的节日与倒计时。
-- [本版用法](release-v50.4.2.md) · [实测、参考实现与上游取舍](performance-v50.4.2.zh-CN.md)
+- [v50.4.2 用法](release-v50.4.2.md) · [实测、参考实现与上游取舍](performance-v50.4.2.zh-CN.md)
 
 ## v50.3.0 后台应用排序
 
@@ -93,3 +101,6 @@
 - [v50.0.2](https://github.com/st-cx/MacDock/releases/tag/v50.0.2)　渐变虚化、图标落点和玻璃模糊性能。
 - [v50.1.0](https://github.com/st-cx/MacDock/releases/tag/v50.1.0)　菜单栏、输入法、时钟、材质、提醒和多窗口资源控制。
 - [v50.2.0](https://github.com/st-cx/MacDock/releases/tag/v50.2.0)　混合排序、音乐开关、搜索输入、后台图标和启动台绘制。
+- [v50.3.0](https://github.com/st-cx/MacDock/releases/tag/v50.3.0)　顶部后台应用排序和台前调度操作练习。
+- [v50.4.2](https://github.com/st-cx/MacDock/releases/tag/v50.4.2)　Alt+Tab 快速往返、动效、内存和自动更新。
+- [v50.4.3](https://github.com/st-cx/MacDock/releases/tag/v50.4.3)　交替点击左侧卡片和程序坞时的画面衔接、大窗口缓存。

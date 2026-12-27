@@ -1,4 +1,4 @@
-MacDock v50.4.2  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.4.3  ·  Windows x64  ·  st-cx/MacDock
 
 Start here
 
@@ -46,7 +46,7 @@ More options
 
 Switch windows
 
-Tap Alt+Tab to go back to the previous app. Tap again to switch back. Stage Manager can park a window without pushing it to the end of the list. To see the panel, hold Alt after pressing Tab. Shift+Tab reverses direction. Release Alt to activate or press Esc to dismiss.
+Tap Alt+Tab to go back to the previous app. Tap again to switch back. Stage Manager keeps your recent order. Alt+Tab and the Dock keep the previous window visible while the next one opens. Choose a card on the left to see its full expansion. To see the panel, hold Alt after pressing Tab. Shift+Tab reverses direction. Release Alt to activate or press Esc to dismiss.
 With the panel visible, click × or use the middle button, Delete, W or F4 to request a normal window close. The app can ask you to save. The front window of a group is targeted. Q asks before closing a group.
 Window switching offers one entry per window, current monitor filtering and the option to return Alt+Tab to Windows. Other keyboard tools, elevated apps, remote sessions or secure desktops can affect global shortcuts.
 Run macdock.exe --switcher-status to query the current session's local counters. A Windows switch event is only a hint, as some native shortcuts also produce one. No text, titles or individual key events are stored by this diagnostic.

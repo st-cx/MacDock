@@ -1,14 +1,14 @@
-# MacDock for Windows · v50.4.2
+# MacDock for Windows · v50.4.3
 
 **简体中文** | [English](./README.md)
 
 把常用应用、正在运行的窗口和音乐控制放进一个 **Windows 玻璃程序坞**。拖动图标就能重新排序，点按图标可以收起或恢复窗口。即使桌面上一直显示程序坞，玩全屏游戏时也能让它保持隐藏。
 
-**[下载 Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Windows-x64.zip.sha256) · [6 秒拖动演示](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
+**[下载 Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Windows-x64.zip.sha256) · [6 秒拖动演示](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
 
 ![MacDock 图标悬停放大、左侧音乐控制与右侧快捷按钮，使用真实渲染器和示例应用](docs/preview/dock.png)
 
-[快速上手](docs/quick-start.zh-CN.txt) · [English guide](docs/quick-start.en.txt) · [改进汇总](docs/changes.zh-CN.md) · [发布说明](docs/release-v50.4.2.md) · [验证记录与已知限制](docs/QA.zh-CN.md)
+[快速上手](docs/quick-start.zh-CN.txt) · [English guide](docs/quick-start.en.txt) · [改进汇总](docs/changes.zh-CN.md) · [发布说明](docs/release-v50.4.3.md) · [验证记录与已知限制](docs/QA.zh-CN.md)
 
 ## 第一次运行
 
@@ -58,7 +58,7 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 | 轻量模式 | 「动效」可选简洁缩放、跟随 Windows 或减弱动态效果。「程序坞」可单独启用遮挡隐藏，开启后优先于非全屏自动隐藏。 |
 | 避免误拖 | 「拖放」可以开启图标分页和按住 Shift 才能拖出取消固定。误删后可在右键菜单撤销。 |
 
-[本版验证与上游对比](docs/performance-v50.4.2.zh-CN.md) · [离线图解与练习](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Guide-zh-CN.html)
+[连续切换与内存测试](docs/performance-v50.4.3.zh-CN.md) · [与上游 v49.8 对比](docs/performance-v50.4.2.zh-CN.md) · [离线图解与练习](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Guide-zh-CN.html)
 
 <details>
 <summary>查看拖放、窗口切换和后台应用的设置截图</summary>
@@ -77,7 +77,7 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 
 动画会跟随图标中心，适应屏幕缩放、停靠方向、弹跳和悬停放大。窗口只在接近图标的区域渐渐虚化、变淡。点按还原或中途反向点击，清晰度随动画恢复。还原 Chrome 等窗口时，程序会核对系统保存的状态和先前位置，避免重复发送还原请求。[放大查看示例帧](docs/preview/genie.png)。上方 7 秒演示使用真实渲染器，包含原速和四分之一速回放。
 
-**用键盘切换。** 轻按 Alt+Tab，再松开两个键，就能在最近用过的两个应用之间来回切换。比如从 Chrome 切到 ChatGPT 后，下一次打开面板时，ChatGPT 排第一，Chrome 排第二且已选中。只需松开 Alt 就回到 Chrome。
+**用键盘切换。** 轻按 Alt+Tab，再松开两个键，就能在最近用过的两个应用之间来回切换。比如从 Chrome 切到 ChatGPT 后，下一次打开面板时，ChatGPT 排第一，Chrome 排第二且已选中。只需松开 Alt 就回到 Chrome。启用台前调度时，快捷切换和程序坞会等目标窗口准备好再收起上一扇。点左侧卡片仍可看到完整的展开动画。
 
 按下 Tab 后继续按住 Alt 约 68 毫秒可打开面板。按住期间顺序固定。想留在原应用，直接按 Esc。
 
@@ -112,9 +112,9 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 - **收起或恢复整组。** 单击一块露出的空白壁纸，再点一次即可恢复。请避开图标和小组件。
 - **合并或拆分。** 按住 Shift 点击另一组，或将缩略图向右拖出侧栏，即可合并。右键多窗口组的缩略图可拆出一个窗口。
 
-[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Guide-zh-CN.html)，在浏览器打开后选择「练习台前调度」。你可以在示例桌面上练习分组、收起和恢复，不影响自己的窗口。
+[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Guide-zh-CN.html)，在浏览器打开后选择「练习台前调度」。你可以在示例桌面上练习分组、收起和恢复，不影响自己的窗口。
 
-[![点击下载交互练习，右侧白点标出可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.4.2/MacDock-V50.4.2-Guide-zh-CN.html)
+[![点击下载交互练习，右侧白点标出可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.4.3/MacDock-V50.4.3-Guide-zh-CN.html)
 
 ### 实时预览异常时如何恢复
 
