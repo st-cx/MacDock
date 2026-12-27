@@ -141,3 +141,91 @@ fn first_frames_on_private_desktop() {
         }
     });
 }
+
+// Use a fresh owner on each click. Replaying a single Arc would miss driver
+// uploads and duplicated full-resolution decode buffers during a real burst.
+#[test]
+#[ignore = "private desktop, synthetic QHD snapshots, no keyboard, mouse or screen capture"]
+fn rapid_qhd_sources() {
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    let mut g = Genie::new();
+    let mut start_ms = Vec::new();
+    let mut present_ms = Vec::new();
+    let mut submitted = 0;
+    let mut gpu_starts = 0;
+    for turn in 0..24 {
+        let (w, h) = if turn % 4 < 2 {
+            (2560, 1400)
+        } else {
+            (2028, 1256)
+        };
+        let mut tile = Pixmap::new(w, h).unwrap();
+        tile.fill(tiny_skia::Color::from_rgba8(17, turn * 10, 25, 255));
+        let tile = Arc::new(tile);
+        let then = Instant::now();
+        gpu_starts += usize::from(g.burst_play(&tile, turn % 2 == 0));
+        start_ms.push(then.elapsed().as_secs_f64() * 1000.);
+        for _ in 0..9 {
+            let start = Instant::now();
+            g.burst_advance(Duration::from_millis(12));
+            present_ms.push(start.elapsed().as_secs_f64() * 1000.);
+            unsafe {
+                windows::Win32::Graphics::Dwm::DwmFlush().unwrap();
+            }
+            submitted += 1;
+        }
+        g.yield_to_stage();
+        assert!(!g.busy());
+        assert_eq!(Arc::strong_count(&tile), 1);
+    }
+    g.burst_close();
+    start_ms.sort_by(f64::total_cmp);
+    present_ms.sort_by(f64::total_cmp);
+    println!("QHD sources GPU={gpu_starts} ticks={submitted} setup_p50={:.3} setup_p95={:.3} draw_p95={:.3}",
+        start_ms[start_ms.len()/2], start_ms[start_ms.len()*95/100], present_ms[present_ms.len()*95/100]);
+}
+
+#[test]
+#[ignore = "synthetic opaque QHD image, writes only a test fixture in a temporary directory"]
+fn snapshot_io_peak() {
+    let (w, h) = (2560u32, 1400u32);
+    let dir = std::env::temp_dir().join(format!("macdock-codec-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("synthetic.png");
+    let file = path.to_string_lossy();
+    let pattern = |n: usize| [n as u8, (n / 53) as u8, (n / w as usize) as u8, 255];
+    {
+        let mut tile = Pixmap::new(w, h).unwrap();
+        for (i, p) in tile
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *p = pattern(i);
+        }
+        assert!(crate::gfx::save_png(&file, w, h, tile.data()));
+    }
+    let mut durations = vec![];
+    for _ in 0..10 {
+        let start = Instant::now();
+        let tile = crate::gfx::bounded_image_file(&file, 4096, 12_000_000).unwrap();
+        durations.push(start.elapsed().as_secs_f64() * 1e3);
+        assert_eq!((tile.width(), tile.height()), (w, h));
+        assert!(tile
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .all(|(n, p)| *p == pattern(n)));
+    }
+    durations.sort_by(f64::total_cmp);
+    println!(
+        "QHD PNG decode ms P50={:.3} max={:.3}",
+        durations[5], durations[9]
+    );
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+}
