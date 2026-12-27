@@ -309,7 +309,7 @@ impl View {
                 let name=String::from_utf16_lossy(s);
                 let id=self.ids[*i];
                 if !name.trim().is_empty(){
-                    self.failed=!Spaces::read().is_some_and(|api|api.rename(id,name.trim()));
+                    self.failed = !Spaces::read().is_some_and(|api|api.rename(id,name.trim()));
                     if !self.failed {self.names.insert(id,name.trim().to_owned());}
                 }
                 self.edit=None;
@@ -629,11 +629,12 @@ impl View {
             WM_RBUTTONUP if self.drag.is_none() && self.edit.is_none()=>{
                 let (x,y)=(lp as i16 as i32,(lp>>16) as i16 as i32);
                 if self.preview {self.preview=false;}
-                else if let Some(i)=self.cards.iter().position(|c|inside(c.end,x,y)){
+                else {
+                    let i=self.cards.iter().position(|c|inside(c.end,x,y))?;
                     self.selected=self.page*self.cap+i;
                     self.preview=true;
                     self.hover_space=None;
-                }else{return None;}
+                }
                 self.moving=false;
                 self.draw();
             }
@@ -741,7 +742,7 @@ impl View {
                     if lp & (1<<30)==0 {
                         self.hover_space=None;
                         self.moving=false;
-                        self.preview=!self.preview;
+                        self.preview = !self.preview;
                         self.draw();
                     }
                     return None;

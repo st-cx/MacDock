@@ -73,6 +73,62 @@ impl Picture {
 }
 
 #[cfg(test)]
+pub(crate) fn fixtures(n: usize, minimized: usize, test: impl FnOnce(HWND, &[HWND])) {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    crate::gfx::load_fonts();
+    unsafe {
+        let inst = GetModuleHandleW(None).unwrap();
+        let host = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("Private preview"),
+            WS_POPUP,
+            0,
+            0,
+            1600,
+            1000,
+            None,
+            None,
+            inst,
+            None,
+        )
+        .unwrap();
+        let sources: Vec<_> = (0..n)
+            .map(|i| {
+                let h = CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("Fixture"),
+                    WS_OVERLAPPEDWINDOW,
+                    20,
+                    20,
+                    640 + i as i32,
+                    400,
+                    None,
+                    None,
+                    inst,
+                    None,
+                )
+                .unwrap();
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                if i < minimized {
+                    let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+                }
+                h
+            })
+            .collect();
+        test(host, &sources);
+        for (i, source) in sources.into_iter().enumerate() {
+            assert_eq!(IsIconic(source).as_bool(), i < minimized);
+            DestroyWindow(source).unwrap();
+        }
+        DestroyWindow(host).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use windows::core::w;
@@ -151,61 +207,5 @@ mod tests {
             assert!(Picture::bind(host, src, pid).is_none());
             DestroyWindow(host).unwrap();
         }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn fixtures(n: usize, minimized: usize, test: impl FnOnce(HWND, &[HWND])) {
-    use windows::core::w;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    let _desktop = crate::desktop_tests::Desktop::isolated();
-    crate::gfx::load_fonts();
-    unsafe {
-        let inst = GetModuleHandleW(None).unwrap();
-        let host = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            w!("STATIC"),
-            w!("Private preview"),
-            WS_POPUP,
-            0,
-            0,
-            1600,
-            1000,
-            None,
-            None,
-            inst,
-            None,
-        )
-        .unwrap();
-        let sources: Vec<_> = (0..n)
-            .map(|i| {
-                let h = CreateWindowExW(
-                    WS_EX_NOACTIVATE,
-                    w!("STATIC"),
-                    w!("Fixture"),
-                    WS_OVERLAPPEDWINDOW,
-                    20,
-                    20,
-                    640 + i as i32,
-                    400,
-                    None,
-                    None,
-                    inst,
-                    None,
-                )
-                .unwrap();
-                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-                if i < minimized {
-                    let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
-                }
-                h
-            })
-            .collect();
-        test(host, &sources);
-        for (i, source) in sources.into_iter().enumerate() {
-            assert_eq!(IsIconic(source).as_bool(), i < minimized);
-            DestroyWindow(source).unwrap();
-        }
-        DestroyWindow(host).unwrap();
     }
 }

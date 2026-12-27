@@ -311,9 +311,11 @@ fn build_glass(under: Option<&Pixmap>, size: (u32, u32), s: f32, panel: (f32, f3
     let (g, gx, gy) = gfx::panel_glass(under,x,y,pw,ph,r,12.*s)?;
     // the shadow shows only around the panel: clear what is under the glass before putting it down
     if let Some(p) = gfx::rrect(x, y, pw, ph, r) {
-        let mut clear = Paint::default();
-        clear.anti_alias = true;
-        clear.blend_mode = tiny_skia::BlendMode::Clear;
+        let clear = Paint {
+            anti_alias: true,
+            blend_mode: tiny_skia::BlendMode::Clear,
+            ..Paint::default()
+        };
         pm.fill_path(&p, &clear, FillRule::Winding, Transform::identity(), None);
     }
     pm.draw_pixmap(gx, gy, g.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
@@ -1015,7 +1017,7 @@ mod tests {
         assert!(lay.thumb.3 < THUMB_H * s);
         // far too many: the first row stops at half size and pages::plan paginates it
         let (n, _, _, lay) = layout(40, s, icon_at(900), MON, 0);
-        assert!(n < 40 && n >= 10, "n {n}");
+        assert!((10..40).contains(&n), "n {n}");
         assert!(lay.cell_w >= (CELL_W * s * MIN_SHRINK).floor());
     }
 

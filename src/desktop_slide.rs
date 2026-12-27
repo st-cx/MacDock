@@ -369,12 +369,12 @@ pub fn toggle(){
             // No system operation has been sent. A second press cancels it.
             Phase::Waiting(..) | Phase::Prime(..)=>{forget_trip();return;}
             Phase::Moving | Phase::Endpoint(_)=>{
-                f.outward=!f.outward;
+                f.outward = !f.outward;
                 f.phase=Phase::Moving;
                 f.last=Instant::now();
             }
             // Do not submit multiple Win+D commands while restoring.
-            Phase::Shield(_) | Phase::Restoring(_)=>f.again=!f.again,
+            Phase::Shield(_) | Phase::Restoring(_)=>f.again = !f.again,
         }
         FLIGHT.set(old);
         return;
