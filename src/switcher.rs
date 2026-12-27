@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicIsize, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tiny_skia::{Color, FillRule, Paint, Pixmap, PixmapMut, PixmapPaint, Transform};
@@ -406,7 +406,7 @@ struct Switcher {
     size: (u32, u32),
     cell: f32, // device px
     glass: Option<Pixmap>,
-    glass_job: Option<mpsc::Receiver<Option<Pixmap>>>, // held Alt+Tab only
+    glass_job: Option<GlassJob>, // held Alt+Tab only
     surface: Option<Surface>,
     labels: std::collections::VecDeque<(usize, u32, Option<Pixmap>)>,
     frame: Option<redraw::Frame>,
@@ -514,36 +514,39 @@ fn ease_out(t: f32) -> f32 {
 /// Shadow + frosted dark glass for a panel at `pos`, `size` (`panel` inside it): what is on screen there
 /// now, blurred hard, or plain dark glass without `capture` (or when the capture fails). Runs on its own
 /// thread once the chord outlasts the quick-tap interval.
-fn build_glass(pos:(i32,i32),size:(u32,u32),s:f32,panel:(f32,f32,f32,f32),capture:bool)->Option<Pixmap>{
-    render_glass(pos,size,s,panel,capture,||true)
-}
 fn render_glass(pos: (i32, i32), size: (u32, u32), s: f32, panel: (f32, f32, f32, f32), capture: bool, live: impl Fn()->bool) -> Option<Pixmap> {
     if !live(){return None;}
     let (w, h) = size;
-    let under = match capture.then(|| gfx::capture_screen(pos.0, pos.1, w, h)).flatten() {
+    let mut pm = match capture.then(|| gfx::capture_screen(pos.0, pos.1, w, h)).flatten() {
         Some(mut p) => {
             if !live(){return None;}
             gfx::blur(&mut p, 30.0 * s);
             p
         }
         None => {
+            if !live(){return None;}
             let mut p = Pixmap::new(w, h)?;
             p.fill(Color::from_rgba8(0x30, 0x30, 0x30, 0xFF));
             p
         }
     };
     if !live(){return None;}
-    let mut pm = Pixmap::new(w, h)?;
     let (x, y, pw, ph) = panel;
     let r = RADIUS * s;
+    let (g,gx,gy)=gfx::panel_glass(&pm,x,y,pw,ph,r,12.*s)?;
+    if !live(){return None;}
+    // The lens has sampled everything it needs. Reuse the source for the
+    // finished panel, including the transparent margin around the shadow.
+    pm.data_mut().fill(0);
     if let Some(path) = gfx::rrect(x, y + 6.0 * s, pw, ph, r) {
         if let Some((sh, ox, oy)) = gfx::shadow(&path, 18.0 * s, (0, 0, 0, 0x60)) {
+            if !live(){return None;}
             pm.draw_pixmap(ox as i32, oy as i32, sh.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
     }
     if !live(){return None;}
-    let (g,gx,gy)=gfx::panel_glass(&under,x,y,pw,ph,r,12.*s)?;
     pm.draw_pixmap(gx,gy,g.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
+    drop(g);
     gfx::panel_sheen(&mut pm.as_mut(),x,y,pw,ph,r);
     gfx::dock_edge(&mut pm.as_mut(),Transform::identity(),(x,y,pw,ph),r,1.);
     Some(pm)
@@ -603,6 +606,91 @@ impl<'a> GlassPermit<'a>{
     }
 }
 impl Drop for GlassPermit<'_>{fn drop(&mut self){self.0.store(false,Ordering::Release)}}
+
+// A timeout can retire a job while Alt is still held. The session alone
+// cannot tell a slow capture that the fallback already owns this panel.
+struct GlassJob {
+    cancelled: Arc<AtomicBool>,
+    result: mpsc::Receiver<Option<Pixmap>>,
+}
+
+impl GlassJob {
+    fn spawn(render: impl FnOnce(&AtomicBool) -> Option<Pixmap> + Send + 'static) -> Option<Self> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker = Arc::clone(&cancelled);
+        let (tx, result) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("switcher-glass".into()).spawn(move || {
+            let image = render(&worker);
+            if !worker.load(Ordering::Acquire) {
+                let _ = tx.try_send(image);
+            }
+        }).ok()?;
+        Some(Self { cancelled, result })
+    }
+
+    fn finish(self, wait: Duration) -> Option<Pixmap> {
+        self.result.recv_timeout(wait).ok().flatten()
+    }
+}
+
+impl Drop for GlassJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn glass_timeout_and_drop_stop_late_work_without_waiting() {
+    // Simulate a blocked compositor call. Dropping the receiver must cancel
+    // work even though the worker and UI still see the same Alt+Tab session.
+    let limit = Duration::from_secs(5);
+    for timeout in [true, false] {
+        let (started, ready) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let job = GlassJob::spawn(move |cancelled| {
+            started.send(()).unwrap();
+            blocked.recv_timeout(limit).unwrap();
+            let live = || !cancelled.load(Ordering::Acquire);
+            let image = render_glass((0,0), (256,160), 1., (40.,40.,176.,80.), false, live);
+            finished.send((live(), image.is_some())).unwrap();
+            image
+        }).unwrap();
+        ready.recv_timeout(limit).unwrap();
+        if timeout {
+            assert!(job.finish(Duration::ZERO).is_none());
+        } else {
+            drop(job);
+        }
+        resume.send(()).unwrap();
+        assert_eq!(result.recv_timeout(limit).unwrap(), (false, false));
+    }
+}
+
+#[test]
+fn glass_reusing_pixels_matches_separate_output() {
+    // A fixed synthetic backdrop exercises the same lens and shadow without
+    // ever obtaining a DC or capturing a desktop.
+    let (w,h) = (497, 243);
+    let (x,y,pw,ph) = (50., 50., 397., 143.);
+    let s = 1.25;
+    let r = RADIUS*s;
+    let mut under = Pixmap::new(w,h).unwrap();
+    under.fill(Color::from_rgba8(48,48,48,255));
+    let mut reference = Pixmap::new(w,h).unwrap();
+    let path = gfx::rrect(x, y + 6.*s, pw, ph, r).unwrap();
+    let (shadow, ox, oy) = gfx::shadow(&path, 18.*s, (0,0,0,96)).unwrap();
+    let (g,gx,gy) = gfx::panel_glass(&under,x,y,pw,ph,r,12.*s).unwrap();
+    reference.draw_pixmap(ox as i32, oy as i32, shadow.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    reference.draw_pixmap(gx,gy,g.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
+    gfx::panel_sheen(&mut reference.as_mut(),x,y,pw,ph,r);
+    gfx::dock_edge(&mut reference.as_mut(),Transform::identity(),(x,y,pw,ph),r,1.);
+    let job = GlassJob::spawn(move |cancelled| {
+        render_glass((0,0), (w,h), s, (x,y,pw,ph), false, || !cancelled.load(Ordering::Acquire))
+    }).unwrap();
+    let actual = job.finish(Duration::from_secs(5)).unwrap();
+    assert!(actual.data() == reference.data());
+}
 
 #[test]
 fn rapid_releases_skip_preparation_and_glass_has_one_owner(){
@@ -976,37 +1064,33 @@ impl Switcher {
     // the old receiver was dropped in end().
     fn prepare_panel(&mut self) {
         let tag = self.session;
-        if !prepare_allowed(tag,SESSION.load(Ordering::Acquire),self.shown,self.apps.len()){return;}
+        if self.glass_job.is_some() || !prepare_allowed(tag,SESSION.load(Ordering::Acquire),self.shown,self.apps.len()){return;}
         self.want_icons();
         let Some(permit)=GlassPermit::take(&GLASS_BUSY) else{return;};
         let (pos, size, s, panel) = (self.pos, self.size, self.s, self.panel());
-        let (tx,rx)=mpsc::sync_channel(1);
-        if std::thread::Builder::new().name("switcher-glass".into()).spawn(move||{
+        self.glass_job = GlassJob::spawn(move |cancelled| {
             let _permit=permit;
-            let live=||SESSION.load(Ordering::Acquire)==tag;
-            if !live(){return;}
+            let live=||!cancelled.load(Ordering::Acquire) && SESSION.load(Ordering::Acquire)==tag;
+            if !live(){return None;}
             GLASS_JOBS.fetch_add(1,Ordering::Relaxed);
-            let glass=render_glass(pos,size,s,panel,true,live);
-            if live(){let _=tx.send(glass);}
-        }).is_ok(){
-            self.glass_job=Some(rx);
-        }
+            render_glass(pos,size,s,panel,true,live)
+        });
     }
 
     fn show(&mut self, fade: bool) {
         if self.shown || self.apps.is_empty() {
             return;
         }
+        let tag = self.session;
+        let live = || tag != 0 && SESSION.load(Ordering::Acquire) == tag;
+        if !live() { self.glass_job = None; return; }
         if self.glass.as_ref().is_none_or(|g| (g.width(), g.height()) != self.size) {
-            self.glass = match self.glass_job.take() {
-                Some(rx) => rx.recv_timeout(GLASS_WAIT).ok().flatten(),
-                None => None,
-            };
+            self.glass = self.glass_job.take().and_then(|job| job.finish(GLASS_WAIT));
         }
         if self.glass.as_ref().is_none_or(|g| (g.width(), g.height()) != self.size) {
-            self.glass = build_glass(self.pos, self.size, self.s, self.panel(), false);
+            self.glass = render_glass(self.pos, self.size, self.s, self.panel(), false, live);
         }
-        if self.session!=0 && self.session!=SESSION.load(Ordering::Acquire){return;}
+        if !live(){self.glass=None;return;}
         self.want_icons();
         VISIBLE_PANELS.fetch_add(1,Ordering::Relaxed);
         self.shown = true;
@@ -1845,7 +1929,7 @@ mod tests {
             ic.pm = if ic.name=="Memo" {gfx::monogram(&ic.name,px)} else {shell::icon(&ic.src, px).map(|p| crate::tile::native(p, px))};
             ic.px = px;
         }
-        sw.glass = build_glass(sw.pos, sw.size, sw.s, sw.panel(), false);
+        sw.glass = render_glass(sw.pos, sw.size, sw.s, sw.panel(), false, || true);
         for i in 0..sw.apps.len() {
             let (x,y,_) = sw.close_circle(i);
             assert_eq!(sw.close_at(x, y), Some(i));

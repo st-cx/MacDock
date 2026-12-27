@@ -4,7 +4,7 @@ use windows::core::GUID;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetCapture,ReleaseCapture};
 use tiny_skia::{Color, FillRule, Paint, Pixmap, PixmapPaint, Transform};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND,POINT,RECT,LPARAM,WPARAM,LRESULT};
+use windows::Win32::Foundation::{COLORREF,HWND,POINT,RECT,LPARAM,WPARAM,LRESULT};
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,17 +35,60 @@ fn opening_rect(a:RECT,b:RECT,progress:f32)->RECT{
     let mix=|s:i32,e:i32| (s as f32+(e-s) as f32*k).round() as i32;
     rect(mix(a.left,b.left),mix(a.top,b.top),mix(width(a),width(b)),mix(height(a),height(b)))
 }
+fn opening_bounds(from: RECT, target: RECT) -> Option<RECT> {
+    if from.right <= from.left || from.bottom <= from.top
+        || target.right.checked_sub(target.left)? < 120
+        || target.bottom.checked_sub(target.top)? < 80
+    {
+        return None;
+    }
+    let bounds = RECT {
+        left: from.left.min(target.left),
+        top: from.top.min(target.top),
+        right: from.right.max(target.right),
+        bottom: from.bottom.max(target.bottom),
+    };
+    let w = bounds.right.checked_sub(bounds.left)?;
+    let h = bounds.bottom.checked_sub(bounds.top)?;
+    (w > 0 && h > 0 && i64::from(w) * i64::from(h) <= 10_000_000).then_some(bounds)
+}
 impl Opening{
+    fn bind(source: HWND, pid: u32, from: RECT, target: RECT) -> Option<Self> {
+        let bounds = opening_bounds(from, target)?;
+        let local = |r: RECT| rect(r.left - bounds.left, r.top - bounds.top, width(r), height(r));
+        // Only the DWM thumbnail paints here. As on a Stage flight, there is
+        // no desktop-sized transparent DIB to allocate, clear and upload.
+        unsafe {
+            let overlay = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
+                crate::overlay::surface_class()?, w!("Dock expansion"), WS_POPUP,
+                bounds.left, bounds.top, width(bounds), height(bounds),
+                None, None, GetModuleHandleW(None).ok()?, None,
+            ).ok()?;
+            let mut opening = Self {
+                overlay, source, pid, from: local(from), to: local(target),
+                started: Instant::now(), thumb: None,
+            };
+            SetLayeredWindowAttributes(overlay, COLORREF(0), 255, LWA_ALPHA).ok()?;
+            opening.thumb = Some(Thumb(DwmRegisterThumbnail(overlay, source).ok()?));
+            opening.started = Instant::now();
+            Some(opening)
+        }
+    }
     fn step(&self)->bool{
         let p=self.started.elapsed().as_secs_f32()/0.285;
-        let Some(t)=&self.thumb else{return false};
         unsafe{
             if p>=1. || shell::window_pid(self.source)!=self.pid || IsIconic(self.source).as_bool()
                 || !IsWindowVisible(self.source).as_bool() || GetForegroundWindow()!=self.source{return false;}
-            let opacity=(245.*(0.5+p*4.).min(1.)*((1.-p)*5.).min(1.)) as u8;
-            let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:13,rcDestination:opening_rect(self.from,self.to,p),opacity,fVisible:true.into(),..Default::default()};
-            DwmUpdateThumbnailProperties(t.0,&props).is_ok()
         }
+        self.draw(p)
+    }
+    fn draw(&self,p:f32)->bool{
+        let Some(t)=&self.thumb else{return false};
+        let opacity=(245.*(0.5+p*4.).min(1.)*((1.-p)*5.).min(1.)) as u8;
+        let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:13,rcDestination:opening_rect(self.from,self.to,p),opacity,fVisible:true.into(),..Default::default()};
+        unsafe { DwmUpdateThumbnailProperties(t.0,&props).is_ok() }
     }
 }
 pub fn opening()->bool{OPENING.with(|v|v.try_borrow().is_ok_and(|v|v.is_some()))}
@@ -61,25 +104,56 @@ pub fn expand(source:HWND,pid:u32,from:RECT){
     if with(|_|()).is_some() || !crate::flyout::motion() || pid==0 || shell::window_pid(source)!=pid{return;}
     unsafe{
         let mut target=RECT::default();
-        if GetForegroundWindow()!=source || IsIconic(source).as_bool() || GetWindowRect(source,&mut target).is_err()
-            || width(target)<120 || height(target)<80 || width(from)<1 || height(from)<1{return;}
-        let (x,y)=(from.left.min(target.left),from.top.min(target.top));
-        let (w,h)=(from.right.max(target.right)-x,from.bottom.max(target.bottom)-y);
-        if w<=0 || h<=0 || w as i64*h as i64>10_000_000{return;}
-        let local=|r:RECT|rect(r.left-x,r.top-y,width(r),height(r));
-        let Ok(overlay)=CreateWindowExW(WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT|WS_EX_TOPMOST,
-            w!("STATIC"),w!("Dock expansion"),WS_POPUP,x,y,w,h,HWND::default(),HMENU::default(),GetModuleHandleW(None).unwrap_or_default(),None) else{return};
-        let mut o=Opening{overlay,source,pid,from:local(from),to:local(target),started:Instant::now(),thumb:None};
-        let Ok(id)=DwmRegisterThumbnail(overlay,source) else{return};
-        o.thumb=Some(Thumb(id));
-        let Some(mut sf)=gfx::Surface::new(w as u32,h as u32) else{return};
-        sf.bytes().fill(0);sf.present(overlay,x,y);drop(sf);
-        o.started=Instant::now();
+        if GetForegroundWindow()!=source || IsIconic(source).as_bool() || GetWindowRect(source,&mut target).is_err(){return;}
+        let Some(o)=Opening::bind(source,pid,from,target) else{return};
         if !o.step(){return;}
-        let _=ShowWindow(overlay,SW_SHOWNOACTIVATE);
+        crate::overlay::show_below_dock(o.overlay);
         OPENING.with(|v|{v.replace(Some(o));});
     }
 }
+#[test]
+fn expansion_bounds_accept_negative_monitors_and_reject_oversize() {
+    let icon = rect(-100, 2020, 80, 80);
+    let screen = rect(-3840, 0, 3840, 2160);
+    assert_eq!(opening_bounds(icon, screen), Some(screen));
+    assert_eq!(opening_bounds(icon, rect(-320, 0, 640, 800)), Some(rect(-320, 0, 640, 2100)));
+    assert!(opening_bounds(icon, rect(0, 0, 6000, 4000)).is_none());
+    assert!(opening_bounds(icon, rect(0, 0, 119, 80)).is_none());
+    assert!(opening_bounds(RECT::default(), screen).is_none());
+    assert!(opening_bounds(rect(i32::MIN, 0, 10, 10), rect(0, 0, 1280, 720)).is_none());
+}
+
+#[test]
+#[ignore = "private desktop, synthetic source and DWM thumbnails"]
+fn expansion_thumbnail_host_is_unredirected_and_released() {
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    unsafe {
+        let source = crate::overlay::tests::layer();
+        let _ = ShowWindow(source, SW_SHOWNOACTIVATE);
+        let mut original = RECT::default();
+        GetWindowRect(source, &mut original).unwrap();
+        for (w,h) in [(2560,1440), (3840,2160), (1920,1080)].into_iter().cycle().take(12) {
+            let o = Opening::bind(source, std::process::id(), rect(w/2, h-64, 48, 48), rect(0,0,w,h)).unwrap();
+            let host = o.overlay;
+            let flags = WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+            assert_eq!(GetWindowLongPtrW(host, GWL_EXSTYLE) as u32 & flags.0, flags.0);
+            let mut alpha = 0;
+            GetLayeredWindowAttributes(host, None, Some(&mut alpha), None).unwrap();
+            assert_eq!(alpha, 255);
+            assert!(o.draw(0.));
+            crate::overlay::show_below_dock(host);
+            assert!(IsWindowVisible(host).as_bool());
+            for progress in [0.1, 0.5, 0.95] { assert!(o.draw(progress)); }
+            drop(o);
+            assert!(!IsWindow(host).as_bool());
+            let mut bounds = RECT::default();
+            GetWindowRect(source, &mut bounds).unwrap();
+            assert_eq!(bounds, original);
+        }
+        DestroyWindow(source).unwrap();
+    }
+}
+
 #[test]
 fn expansion_geometry(){
     let a=rect(500,900,34,34);let b=rect(-500,40,1200,700);
