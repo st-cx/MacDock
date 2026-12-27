@@ -390,14 +390,21 @@ impl Shell {
 
     /// Top-level windows that would get a taskbar button, in z-order (front first).
     pub fn app_windows(&mut self) -> Vec<AppWindow> {
-        self.collect_windows(true,false)
+        self.collect_windows(true, false, None)
     }
 
     pub fn overview_windows(all_spaces:bool) -> Vec<AppWindow> {
-        Self::default().collect_windows(false,all_spaces)
+        Self::default().collect_windows(false, all_spaces, None)
     }
 
-    fn collect_windows(&mut self, identity: bool, all_spaces:bool) -> Vec<AppWindow> {
+    /// Destructive menu actions need a fresh identity, including a browser
+    /// profile assigned just after launch. Avoid querying unrelated apps.
+    pub fn windows_for_quit(pid: u32) -> Vec<AppWindow> {
+        if pid == 0 { return Vec::new(); }
+        Self::default().collect_windows(true, false, Some(pid))
+    }
+
+    fn collect_windows(&mut self, identity: bool, all_spaces: bool, only: Option<u32>) -> Vec<AppWindow> {
         let now = std::time::Instant::now();
         let mut all: Vec<HWND> = Vec::new();
         unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> windows::Win32::Foundation::BOOL {
@@ -421,6 +428,8 @@ impl Shell {
                 if !app_win && (ex & WS_EX_TOOLWINDOW.0 != 0 || owned) {
                     continue;
                 }
+                let pid = window_pid(h);
+                if pid == 0 || pid == me || only.is_some_and(|target| pid != target) { continue; }
                 let mut cloaked = 0u32;
                 if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok() && cloaked != 0 && !(all_spaces && cloaked==2) {
                     continue;
@@ -434,11 +443,6 @@ impl Shell {
                 let n = GetClassNameW(h, &mut cls) as usize;
                 let class = String::from_utf16_lossy(&cls[..n]);
                 if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow") {
-                    continue;
-                }
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(h, Some(&mut pid));
-                if pid == me {
                     continue;
                 }
                 if !identity {

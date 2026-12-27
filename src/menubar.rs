@@ -1573,7 +1573,7 @@ impl MenuBar {
             Do::Launch(t) => shell::launch(t),
             Do::QuitApp => {
                 if self.target_ok() {
-                    let wins = quit_group(&self.shell.app_windows(), self.target, self.target_pid);
+                    let wins = quit_group(&Shell::windows_for_quit(self.target_pid), self.target, self.target_pid);
                     crate::close::Request::App(self.display_app_name().into(), wins)
                         .send(self.hwnd, crate::close::Via::Window);
                 }
@@ -2021,6 +2021,7 @@ fn native_close(id: u32, raw: &str, app: &str) -> bool {
         "close tab" | "close current tab" | "close all tabs" | "close editor" | "close document" |
         "退出" | "退出程序" | "退出应用" | "退出应用程序" | "退出軟體" | "退出软件" | "結束" | "結束程式" |
         "結束應用程式" | "关闭" | "关闭窗口" | "关闭当前窗口" | "关闭所有窗口" | "关闭全部窗口" |
+        "关闭所有" | "关闭全部" | "关闭程序" | "关闭应用" | "关闭所有标签页" | "全部关闭" | "關閉所有" |
         "關閉" | "關閉視窗" | "關閉所有視窗" | "关闭标签页" | "关闭当前标签页" | "關閉分頁" |
         "終了" | "閉じる" | "ウィンドウを閉じる" | "keluar" | "tutup" | "tutup jendela") {
         return true;
@@ -2031,7 +2032,7 @@ fn native_close(id: u32, raw: &str, app: &str) -> bool {
         return true;
     }
     matches!(keys.replace(' ', "").to_ascii_lowercase().as_str(),
-        "alt+f4" | "ctrl+w" | "ctrl+shift+w" | "ctrl+f4" | "ctrl+q" | "alt+x")
+        "alt+f4" | "ctrl+w" | "ctrl+shift+w" | "ctrl+f4" | "ctrl+q")
 }
 
 /// A host process may contain several unrelated windows (e.g. packaged
@@ -2040,11 +2041,13 @@ fn quit_group(wins: &[shell::AppWindow], h: HWND, pid: u32) -> Vec<crate::close:
     let Some(active) = wins.iter().find(|w| w.hwnd == h && w.pid == pid && pid != 0) else {
         return Vec::new();
     };
-    wins.iter().filter(|w| w.hwnd == h && w.pid == pid || (
-        w.pid == pid && (active.aumid.is_some() || active.exe.is_some()) &&
-        w.aumid == active.aumid && w.exe == active.exe &&
+    let shared_host = active.exe.as_deref().and_then(|path| path.rsplit(['/', '\\']).next())
+        .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"));
+    let identifiable = active.aumid.is_some() || (!shared_host && active.exe.is_some());
+    wins.iter().filter(|w| w.pid == pid && (w.hwnd == h || (
+        identifiable && w.aumid == active.aumid && w.exe == active.exe &&
         w.profile_directory == active.profile_directory
-    )).map(Into::into).collect()
+    ))).map(Into::into).collect()
 }
 
 fn menu_title(text: &str, name: &str) -> bool {
@@ -2082,6 +2085,8 @@ fn menu_quit_does_not_expand_to_other_profiles_or_shared_hosts() {
     assert!(quit_group(&wins[1..], a.hwnd, 4).is_empty());
     let mut unknown = [a, b];
     for w in &mut unknown { w.aumid = None; w.exe = None; }
+    assert_eq!(quit_group(&unknown, unknown[0].hwnd, 4).len(), 1);
+    for w in &mut unknown { w.exe = Some("ApplicationFrameHost.exe".into()); }
     assert_eq!(quit_group(&unknown, unknown[0].hwnd, 4).len(), 1);
 }
 

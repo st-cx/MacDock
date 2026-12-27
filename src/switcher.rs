@@ -645,12 +645,17 @@ impl Switcher {
     }
 
     fn group(&mut self, wins: &[AppWindow]) {
-        let mut apps: Vec<App> = Vec::new();
+        let mut apps: Vec<App> = Vec::with_capacity(wins.len());
+        let mut profiled = Vec::new();
         for w in wins {
             let key = app_key(w);
-            // per app (the default): a second window of an app joins the entry the first one made
+            // Respect the explicit profile used by Dock grouping. Reuse one
+            // app icon, but never let Q include another profile's windows.
+            let separate = if self.per_window { Some(format!("win:{}", w.hwnd.0 as isize)) }
+                else { w.profile_directory.as_ref().map(|profile| format!("{key}#profile:{}", profile.to_lowercase())) };
             if !self.per_window {
-                if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
+                let group = separate.as_deref().unwrap_or(&key);
+                if let Some(a) = apps.iter_mut().find(|a| a.key == group) {
                     a.wins.push(w.hwnd);
                     a.pids.push(w.pid);
                     continue;
@@ -671,14 +676,21 @@ impl Switcher {
                 };
                 Icon { name, src, exe: w.exe.clone(), pm: None, px: 0, asked: 0 }
             });
-            if self.per_window {
-                // One entry per window in focus order, sharing the app icon.
-                // A window with no title is named after its app.
-                let title = w.title.trim();
-                let name = if title.is_empty() { ic.name.clone() } else { title.to_string() };
-                apps.push(App { pids: vec![w.pid], key: format!("win:{}", w.hwnd.0 as isize), name, icon: key, wins: vec![w.hwnd] });
-            } else {
-                apps.push(App { pids: vec![w.pid], key: key.clone(), name: ic.name.clone(), icon: key, wins: vec![w.hwnd] });
+            let name = if self.per_window && !w.title.trim().is_empty() {
+                w.title.trim().to_string()
+            } else { ic.name.clone() };
+            if !self.per_window {
+                if let Some(profile) = &w.profile_directory {
+                    profiled.push((apps.len(), profile.as_str()));
+                }
+            }
+            apps.push(App { pids: vec![w.pid], key: separate.unwrap_or_else(|| key.clone()), name, icon: key, wins: vec![w.hwnd] });
+        }
+        // Show the profile only to disambiguate two concurrent entries.
+        for (index, profile) in profiled {
+            if apps.iter().enumerate().any(|(i, a)| i != index && a.icon == apps[index].icon) {
+                apps[index].name.push_str(" · ");
+                apps[index].name.push_str(profile);
             }
         }
         if self.icons.len() > ICON_CACHE {
@@ -1658,6 +1670,27 @@ mod tests {
             labels: Default::default(), frame: None, pointer: None, shown_at: None, slide: None, vdm: None, mon: target_monitor(), this_screen: true,
             per_window: false, vis: 0, first: 0, search:false, pressed: None,
         }
+    }
+
+    #[test]
+    fn grouped_quit_separates_explicit_profiles_but_reuses_icons() {
+        let make = |id: usize, profile: &str| AppWindow {
+            hwnd: HWND(id as *mut _), pid: 11, exe: Some("fixture.exe".into()), aumid: None,
+            title: "Test".into(), profile_directory: Some(profile.into()), relaunch: None, window_aumid: None,
+        };
+        let wins = [make(1, "Profile 1"), make(2, "Profile 2"), make(3, "Profile 1")];
+        let mut s = demo();
+        s.group(&wins[..1]);
+        assert!(!s.apps[0].name.contains("Profile 1"));
+        s.group(&wins);
+        assert_eq!(s.apps.len(), 2);
+        assert_eq!(s.apps[0].wins, [wins[0].hwnd, wins[2].hwnd]);
+        assert_eq!(s.apps[1].wins, [wins[1].hwnd]);
+        assert_eq!(s.apps[0].icon, s.apps[1].icon);
+        assert_ne!(s.apps[0].name, s.apps[1].name);
+        s.per_window = true;
+        s.group(&wins);
+        assert_eq!(s.apps.len(), 3);
     }
 
     #[test]
