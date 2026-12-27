@@ -129,6 +129,8 @@ pub fn shortcut_identity(parsing: &str) -> (Option<String>, Option<String>) {
 }
 
 pub fn window_identity(h: HWND) -> (Option<String>, Option<String>) {
+    #[cfg(test)]
+    IDENTITY_QUERIES.set(IDENTITY_QUERIES.get() + 1);
     unsafe {
         let Ok(ps) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(h) else { return (None, None) };
         (read_string(&ps, &PKEY_AppUserModel_ID), read_string(&ps, &PKEY_AppUserModel_RelaunchCommand))
@@ -1012,5 +1014,37 @@ mod launch_fallback {
         let t = std::time::Instant::now();
         super::launch(p.to_str().unwrap());
         assert!(t.elapsed().as_secs() < 2, "launch took {:?}", t.elapsed());
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static IDENTITY_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+#[ignore = "private desktop, synthetic windows and virtual scan times"]
+fn identity_scan_benchmark() {
+    use std::time::{Instant, Duration};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        let wins: Vec<_> = (0..20).map(|_| CreateWindowExW(WS_EX_TOOLWINDOW, windows::core::w!("STATIC"),
+            windows::core::w!("fixture"), WS_POPUP, 0,0,64,64,None,None,None,None).unwrap()).collect();
+        let mut shell = Shell::default();
+        let start = Instant::now();
+        IDENTITY_QUERIES.set(0);
+        for tick in 0..100 {
+            let now = start + Duration::from_millis(tick*10);
+            for &h in &wins {
+                assert_eq!(shell.identity(h, now), (None,None));
+            }
+        }
+        let elapsed = start.elapsed().as_micros();
+        let count = IDENTITY_QUERIES.get();
+        println!("identity_scan lookups={count} elapsed_us={elapsed}");
+        for h in wins { DestroyWindow(h).unwrap(); }
+        CoUninitialize();
     }
 }

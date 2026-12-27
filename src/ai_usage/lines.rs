@@ -173,6 +173,40 @@ mod tests {
     use crate::ai_usage::State;
     use std::path::Path;
 
+
+    #[test]
+    #[ignore = "synthetic CPU benchmark, no files or user data"]
+    fn usage_scan_benchmark() {
+        use std::io::Write;
+        let mut data = Vec::with_capacity(25 * 1024 * 1024);
+        let small = "a".repeat(16 * 1024);
+        let big = "b".repeat(256 * 1024);
+        let ts = "1970-01-01T00:00:10Z";
+        writeln!(data, r#"{{"timestamp":"{ts}","type":"session_meta","payload":{{"id":"fixture","cwd":"test"}}}}"#).unwrap();
+        writeln!(data, r#"{{"timestamp":"{ts}","type":"turn_context","payload":{{"model":"test-model"}}}}"#).unwrap();
+        for n in 1..=64 {
+            for _ in 0..8 {
+                writeln!(data, r#"{{"timestamp":"{ts}","type":"response_item","payload":{{"type":"message","body":"{small}"}}}}"#).unwrap();
+            }
+            writeln!(data, r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"user_message","message":"{big}"}}}}"#).unwrap();
+            writeln!(data, r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":{n}}},"last_token_usage":{{"input_tokens":10,"cached_input_tokens":4,"output_tokens":1}}}},"rate_limits":{{"primary":{{"used_percent":41.5}}}}}}}}"#).unwrap();
+        }
+        let start = std::time::Instant::now();
+        let mut state = State::new(None);
+        let mut projected = 0;
+        let n = visit(data.as_slice(), |s| {
+            projected += 1;
+            state.codex_line(s, Path::new("fixture"));
+        });
+        let elapsed = start.elapsed().as_micros();
+        assert_eq!(n, data.len() as u64);
+        assert_eq!(state.codex, vec![(10, 7); 64]);
+        assert_eq!(state.rl.len(), 64);
+        assert_eq!(state.rl[63].used, 41.5);
+        assert_eq!(state.sessions["x:fixture"].model.as_deref(), Some("test-model"));
+        println!("usage_scan bytes={n} projected={projected} elapsed_us={elapsed}");
+    }
+
     #[test]
     fn preserves_counters_after_large_ignored_bodies() {
         let body = "a".repeat(PREFIX * 17);
