@@ -1,23 +1,24 @@
 //! What is really behind the dock. Each app window under the plate is captured live with Windows.Graphics.Capture,
-//! one capture per window. A window capture never contains the dock, so there is no feedback loop and nothing is
-//! hidden from screenshots. Frames land on a thread-pool thread, which only copies them into a GPU texture of our own
-//! and pokes the dock. The strip under the plate is read back when the dock asks, and also when a window moves (a
-//! moved window sends no new frame).
+//! one capture per contributing window. At most one frame of a two-buffer
+//! WGC pool is leased between updates. The worker copies just the plate's
+//! intersection into reusable staging memory, even when a static window moves.
 //!
 //! All of that runs on a worker thread with a D3D device of its own; the UI thread only sends it the plate's region
 //! and takes finished strips, it never waits on it. Twice the capture API blocked for good (3 and 4 Dec 2026:
 //! Close(), then a capture start waiting on the device lock a stuck Close() held), and each time it froze the dock.
 //! A worker stuck that long is logged to hang.log and replaced; the dock shows the plain wallpaper glass meanwhile.
 
+mod coverage;
+
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, Weak};
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use windows::core::{IInspectable, Interface};
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -55,50 +56,121 @@ impl<T> Sendable<T> {
     }
 }
 
-#[derive(Default)]
-struct Latest {
-    tex: Option<ID3D11Texture2D>,
-    w: u32,
-    h: u32,
+// A checked-out WGC frame is immutable until Close. Keep exactly one
+// of the pool's two frames, leaving the other available for the next
+// update. A still window may move without producing a new frame.
+struct Lease(Direct3D11CaptureFrame);
+impl Drop for Lease {
+    fn drop(&mut self) { let _=self.0.Close(); }
+}
+impl Lease {
+    fn texture(&self) -> Option<ID3D11Texture2D> {
+        unsafe { self.0.Surface().ok()?.cast::<IDirect3DDxgiInterfaceAccess>().ok()?.GetInterface().ok() }
+    }
+}
+struct Latest<T=Lease> {
+    frame: Option<T>,
+    size: (i32,i32),
     fresh: bool,
+    #[cfg(test)] arrivals: u64,
+}
+impl<T> Latest<T> {
+    fn new(size:(i32,i32))->Self{
+        Self { frame:None, size, fresh:false, #[cfg(test)] arrivals:0 }
+    }
+    fn replace(&mut self,frame:T)->Option<T>{
+        self.fresh=true;
+        #[cfg(test)] { self.arrivals+=1; }
+        self.frame.replace(frame)
+    }
+    fn resize(&mut self,size:(i32,i32))->Option<T>{
+        self.size=size;
+        self.fresh=false;
+        self.frame.take()
+    }
 }
 
-/// Session, pool and FrameArrived token of a capture being stopped.
+// Do not replace more sessions than the closer can retire. The queue is
+// logically bounded by active + retired <= MAX_WINDOWS + 2. An admission
+// failure arms a single retry when capacity returns, never a spin loop.
+#[derive(Default)]
+struct Retiring {
+    count: AtomicUsize,
+    blocked: AtomicBool,
+    since: AtomicU64,
+}
+impl Retiring {
+    fn admit(&self,active:usize)->bool {
+        let room=|| {
+            let n=self.count.load(Ordering::SeqCst);
+            n < 3 && n + active < MAX_WINDOWS + 2
+        };
+        if room() {return true;}
+        self.blocked.store(true,Ordering::SeqCst);
+        // Cover completion between the first load and arming the wakeup.
+        // If capacity returned already, no worker retry is outstanding.
+        let ready=room();
+        if ready { self.blocked.store(false,Ordering::SeqCst); }
+        ready
+    }
+    fn done(&self)->bool {
+        self.count.fetch_sub(1,Ordering::SeqCst);
+        self.blocked.swap(false,Ordering::SeqCst)
+    }
+    fn stuck(&self,now:u64)->bool {
+        let t=self.since.load(Ordering::Acquire);
+        t!=0 && now.saturating_sub(t)>=STUCK_MS && self.blocked.load(Ordering::Acquire)
+    }
+}
+
 type Teardown = Sendable<(GraphicsCaptureSession, Direct3D11CaptureFramePool, i64)>;
-
-type Strip = (RECT, Arc<Pixmap>); // screen rect and pixels of the part of a window under the dock
-
+type Strip = (RECT, Arc<Pixmap>);
+#[derive(Clone)]
+struct Closer {
+    tx: Sender<Teardown>,
+    state: Arc<Shared>,
+}
 struct Cap {
     live: Option<Teardown>,
-    latest: Arc<Sendable<Mutex<Latest>>>,
-    rect: RECT, // the window on screen when its crop was read
+    latest: Arc<Mutex<Latest>>,
+    rect: RECT,
+    pid: u32,
     crop: Option<Strip>,
-    closer: Sender<Teardown>,
+    closer: Closer,
 }
 
-/// Close() waits on a lock inside GraphicsCapture.dll that a frame callback in flight can hold for good (hang.log,
-/// 3 Dec 2026). Each worker stops its captures on a closer thread of its own, so a stuck Close() holds up neither
-/// the worker's next job nor, once that worker is replaced, the next worker's.
-fn spawn_closer(shared: Arc<Shared>) -> Sender<Teardown> {
-    let (tx, rx) = channel::<Teardown>();
-    let _ = std::thread::Builder::new().name("capture-close".into()).spawn(move || {
+fn spawn_closer(shared: Arc<Shared>,notify:isize) -> Closer {
+    let (tx,rx)=channel::<Teardown>();
+    let closer=Closer {tx,state:shared.clone()};
+    let _=std::thread::Builder::new().name("capture-close".into()).spawn(move || {
         shared.closer.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
         crate::hang::register("capture-close");
         let _com = crate::fly_wifi::mta();
         for t in rx {
-            let (session, pool, token) = &t.0;
-            let _ = pool.RemoveFrameArrived(windows::Foundation::EventRegistrationToken { Value: *token });
-            let _ = session.Close();
-            let _ = pool.Close();
+            shared.retiring.since.store(now_ms(),Ordering::Release);
+            let (session,pool,token)=&t.0;
+            let _=pool.RemoveFrameArrived(windows::Foundation::EventRegistrationToken { Value:*token });
+            let _=session.Close();
+            let _=pool.Close();
+            drop(t);
+            shared.retiring.since.store(0,Ordering::Release);
+            if shared.retiring.done() && notify!=0 {
+                unsafe {let _=PostMessageW(HWND(notify as *mut _),WM_BACKDROP,WPARAM(0),LPARAM(0));}
+            }
         }
     });
-    tx
+    closer
 }
 
 impl Drop for Cap {
     fn drop(&mut self) {
-        if let Some(t) = self.live.take() {
-            let _ = self.closer.send(t);
+        if let Some(t)=self.live.take() {
+            // Callbacks use a Weak reference; retired sessions cannot
+            // pin the last frame, copy pixels or post additional events.
+            self.closer.state.retiring.count.fetch_add(1,Ordering::SeqCst);
+            if self.closer.tx.send(t).is_err() {
+                self.closer.state.retiring.done();
+            }
         }
     }
 }
@@ -137,6 +209,7 @@ struct Shared {
     busy_since: AtomicU64, // ms (now_ms) when the running job began, 0 = idle
     worker: AtomicU32,     // thread ids, for hang.log
     closer: AtomicU32,
+    retiring: Retiring,
     // Tag in-flight work across a clear/reopen. A late frame from the
     // previous reveal must never replace the current wallpaper or window.
     out: Mutex<Option<(u64, Vec<Strip>)>>,
@@ -310,8 +383,9 @@ impl Publication {
 
 /// The worker's side: the captures and the device they live on.
 struct Captures {
+    #[cfg(test)]
+    fixture:Option<isize>,
     panel: bool,
-    last_rebind: u64,
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
     rt: IDirect3DDevice,
@@ -321,7 +395,7 @@ struct Captures {
     pending: Arc<AtomicBool>,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     region: RECT,
-    closer: Sender<Teardown>,
+    closer: Closer,
 }
 
 fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Arc<Shared>) -> Option<Sender<Job>> {
@@ -334,7 +408,7 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
             let _com = crate::fly_wifi::mta();
             // A clear desktop needs neither a capture session nor a graphics device.
             let mut active: Option<(SharedDevice,Captures)> = None;
-            let closer = spawn_closer(shared.clone());
+            let closer = spawn_closer(shared.clone(),notify);
             let mut next_frame=Publication::default();
             let mut epoch=0;
             let mut empty_since = std::time::Instant::now();
@@ -365,6 +439,20 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                                 continue;
                             };
                             Job::Update(c.region,epoch)
+                        }
+                    }
+                } else if shared.retiring.blocked.load(Ordering::Acquire) {
+                    // A stuck closer may leave no capture to post frame
+                    // notifications. Give the UI's existing watchdog an
+                    // independent wakeup, without joining it from here.
+                    match rx.recv_timeout(std::time::Duration::from_millis(STUCK_MS)) {
+                        Ok(j)=>j,
+                        Err(RecvTimeoutError::Disconnected)=>break,
+                        Err(RecvTimeoutError::Timeout)=>{
+                            if shared.retiring.stuck(now_ms()) && notify!=0 {
+                                unsafe { let _=PostMessageW(HWND(notify as *mut _),WM_BACKDROP,WPARAM(0),LPARAM(0)); }
+                            }
+                            continue;
                         }
                     }
                 } else if active.as_ref().is_some_and(|(_,c)| c.caps.is_empty()) {
@@ -417,7 +505,8 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                     };
                     let (dev,ctx,rt) = device.get().clone();
                     active = Some((device,Captures {
-                        panel,last_rebind:0,dev,ctx,rt,caps:HashMap::new(),order:Vec::new(),notify,
+                        #[cfg(test)] fixture:None,
+                        panel,dev,ctx,rt,caps:HashMap::new(),order:Vec::new(),notify,
                         pending:pending.clone(),staging:None,region:RECT::default(),closer:closer.clone(),
                     }));
                     empty_since=std::time::Instant::now();
@@ -457,7 +546,7 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                 } else if next_frame.has_pixels {
                     // Never reapply the startup wait to a playing video
                     // merely because a lower-priority source cannot capture.
-                    c.order.first().and_then(|h| c.caps.get(h)).is_none_or(|cap| cap.crop.is_some())
+                    c.order.first().is_none_or(|h| c.caps.get(h).is_some_and(|cap| cap.crop.is_some()))
                 } else {
                     c.order.iter().all(|h| c.caps.get(h).is_some_and(|cap| cap.crop.is_some()))
                 };
@@ -524,7 +613,7 @@ fn intersect(a: &RECT, b: &RECT) -> Option<RECT> {
 /// Visible, uncloaked app windows overlapping `region`, top to bottom, down to the first opaque one covering it all.
 fn windows_under(region: &RECT) -> Vec<(isize, RECT)> {
     struct S {
-        region: RECT,
+        coverage: coverage::Coverage,
         me: u32,
         out: Vec<(isize, RECT)>,
     }
@@ -561,14 +650,12 @@ fn windows_under(region: &RECT) -> Vec<(isize, RECT)> {
             return true.into();
         }
         let Some(r) = rect_of(h) else { return true.into() };
-        if intersect(&r, &s.region).is_none() {
-            return true.into();
+        if s.coverage.admit(r,ex & WS_EX_LAYERED.0 == 0) {
+            s.out.push((h.0 as isize,r));
         }
-        s.out.push((h.0 as isize, r));
-        let covers = r.left <= s.region.left && r.top <= s.region.top && r.right >= s.region.right && r.bottom >= s.region.bottom;
-        (!(covers && ex & WS_EX_LAYERED.0 == 0) && s.out.len() < MAX_WINDOWS).into()
+        (!s.coverage.complete() && s.out.len()<MAX_WINDOWS).into()
     }
-    let mut s = S { region: *region, me: unsafe { GetCurrentProcessId() }, out: Vec::new() };
+    let mut s = S { coverage:coverage::Coverage::new(*region), me:unsafe {GetCurrentProcessId()}, out:Vec::new() };
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut s as *mut S as isize));
     }
@@ -577,75 +664,85 @@ fn windows_under(region: &RECT) -> Vec<(isize, RECT)> {
 
 impl Captures {
     fn clear(&mut self) {
+        self.closer.state.retiring.blocked.store(false,Ordering::SeqCst);
         self.caps.clear();
+        self.staging=None;
         self.order.clear();
         self.region = RECT::default();
     }
 
     fn start(&self, h: isize, bounds:RECT) -> Option<Cap> {
+        #[track_caller]
+        fn init<T>(v:windows::core::Result<T>)->Option<T> {
+            #[cfg(test)]
+            if let Err(e)=&v {eprintln!("WGC unavailable at {}: {:?}",std::panic::Location::caller(),e.code());}
+            v.ok()
+        }
         unsafe {
-            let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ok()?;
-            let item: GraphicsCaptureItem = interop.CreateForWindow(HWND(h as *mut _)).ok()?;
-            let size = item.Size().ok()?;
+            if NO_BORDERLESS.load(Ordering::Relaxed)
+                || !self.closer.state.retiring.admit(self.caps.len()) {return None;}
+            let pid=crate::shell::window_pid(HWND(h as *mut _));
+            if pid==0 {return None;}
+            let interop = init(windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>())?;
+            let item: GraphicsCaptureItem = init(interop.CreateForWindow(HWND(h as *mut _)))?;
+            #[cfg(test)]
+            let own_fixture = self.fixture == Some(h) && pid == GetCurrentProcessId();
+            #[cfg(not(test))]
+            let own_fixture = false;
+            let mut size = init(item.Size())?;
+            if size.Width<=0 || size.Height<=0 {
+                // A non-input desktop may return 0x0. Only the opt-in
+                // fixture knows its own painted client size independently.
+                if !own_fixture {return None;}
+                if !IsWindowVisible(HWND(h as *mut _)).as_bool()
+                    || IsIconic(HWND(h as *mut _)).as_bool() { return None; }
+                let (w,h)=(bounds.right.checked_sub(bounds.left)?,bounds.bottom.checked_sub(bounds.top)?);
+                if !(1..=16384).contains(&w) || !(1..=16384).contains(&h)
+                    || w.checked_mul(h)?>36_000_000 { return None; }
+                #[cfg(test)] eprintln!("Private WGC initial size {}x{}; using physical bounds {}x{}",size.Width,size.Height,w,h);
+                size.Width=w;
+                size.Height=h;
+            }
             let fmt = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-            // Panels have fixed screen bounds. Copy only the intersecting rectangle
-            // into our texture. Dock sources keep their full frame for motion.
-            let clip = if self.panel { Some(intersect(&bounds,&self.region)?) } else { None };
-            let count = 2; // keep a buffer available while the callback consumes a frame
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&self.rt, fmt, count, size).ok()?;
-            let latest = Arc::new(Sendable(Mutex::new(Latest::default())));
-            let (l2, dev, ctx, rt) = (latest.clone(), Sendable(self.dev.clone()), Sendable(self.ctx.clone()), Sendable(self.rt.clone()));
-            let (pending, notify) = (self.pending.clone(), self.notify);
+            let count=2;
+            let pool=init(Direct3D11CaptureFramePool::CreateFreeThreaded(&self.rt,fmt,count,size))?;
+            let latest=Arc::new(Mutex::new(Latest::new((size.Width,size.Height))));
+            let (l2,rt)=(Arc::downgrade(&latest),Sendable(self.rt.clone()));
+            let (pending,notify)=(self.pending.clone(),self.notify);
             let first=AtomicBool::new(!self.panel);
-            let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
-                let Some(pool) = pool.as_ref() else { return Ok(()) };
-                let frame = pool.TryGetNextFrame()?;
-                let size = frame.ContentSize()?;
-                let src: ID3D11Texture2D = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                src.GetDesc(&mut desc);
-                let (w, h) = ((size.Width.max(1) as u32).min(desc.Width), (size.Height.max(1) as u32).min(desc.Height));
-                {
-                    let (x,y,w,h) = if let Some(r)=clip {
-                        let x=(r.left-bounds.left) as u32;
-                        let y=(r.top-bounds.top) as u32;
-                        (x,y,w.saturating_sub(x).min((r.right-r.left) as u32),h.saturating_sub(y).min((r.bottom-r.top) as u32))
-                    } else {(0,0,w,h)};
-                    if w>0 && h>0 {
-                        let mut l = l2.get().lock().unwrap();
-                        if l.tex.is_none() || (l.w, l.h) != (w, h) {
-                            let d = D3D11_TEXTURE2D_DESC {
-                                Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, ..Default::default()
-                            };
-                            let mut t = None;
-                            dev.get().CreateTexture2D(&d, None, Some(&mut t))?;
-                            (l.tex, l.w, l.h) = (t, w, h);
-                        }
-                        if let Some(t) = &l.tex {
-                            let bx = D3D11_BOX { left: x, top: y, front: 0, right: x+w, bottom: y+h, back: 1 };
-                            ctx.get().CopySubresourceRegion(t, 0, 0, 0, 0, &src, 0, Some(&bx));
-                        }
-                        l.fresh = true;
-                    }
+            let handler=TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool,_| {
+                let (Some(pool),Some(slot))=(pool.as_ref(),l2.upgrade()) else{return Ok(())};
+                let frame=Lease(pool.TryGetNextFrame()?);
+                let size=frame.0.ContentSize()?;
+                let dims=(size.Width,size.Height);
+                if dims.0<=0 || dims.1<=0 {return Ok(());}
+                let Ok(mut latest)=slot.lock() else{return Ok(())};
+                if latest.size!=dims {
+                    // Recreate requires all frames returned first. The worker
+                    // only holds this mutex through CopySubresourceRegion,
+                    // never while waiting on Map or on another capture.
+                    let old=latest.resize(dims);
+                    drop(latest);
+                    drop(old);
+                    drop(frame);
+                    pool.Recreate(rt.get(),DirectXPixelFormat::B8G8R8A8UIntNormalized,count,size)?;
+                    return Ok(());
                 }
-                drop(frame);
-                if size.Width as u32 != desc.Width || size.Height as u32 != desc.Height {
-                    pool.Recreate(rt.get(), DirectXPixelFormat::B8G8R8A8UIntNormalized, count, size)?;
-                }
+                let old=latest.replace(frame);
+                drop(latest);
+                drop(old);
                 let urgent=first.swap(false,Ordering::Relaxed);
-                if !pending.swap(true, Ordering::AcqRel) || urgent {
-                    let _ = PostMessageW(HWND(notify as *mut _), WM_BACKDROP, WPARAM(if urgent {3}else{0}), LPARAM(0));
+                if notify!=0 && (!pending.swap(true,Ordering::AcqRel) || urgent) {
+                    let _=PostMessageW(HWND(notify as *mut _),WM_BACKDROP,WPARAM(if urgent {3}else{0}),LPARAM(0));
                 }
                 Ok(())
             });
             // Windows 10 has no borderless capture (IsBorderRequired is Windows 11 / 20348+): every captured window
             // would get a yellow frame. Skip live capture there; the dock keeps its wallpaper glass.
-            if NO_BORDERLESS.load(Ordering::Relaxed) {
-                return None;
-            }
-            let session = pool.CreateCaptureSession(&item).ok()?;
-            if session.SetIsBorderRequired(false).is_err() {
+            let session = init(pool.CreateCaptureSession(&item))?;
+            // Only a private synthetic HWND can use the default system
+            // border in tests. Production always requires borderless capture.
+            if !own_fixture && init(session.SetIsBorderRequired(false)).is_none() {
                 NO_BORDERLESS.store(true, Ordering::Relaxed);
                 return None;
             }
@@ -653,20 +750,32 @@ impl Captures {
             // Pace the source too, before WGC copies any full-window textures.
             // Older systems still use the Dock's consumer-side frame governor.
             let _=session.SetMinUpdateInterval(windows::Foundation::TimeSpan{Duration:if self.panel {800_000} else {500_000}});
-            let token = pool.FrameArrived(&handler).ok()?.Value;
+            let token = init(pool.FrameArrived(&handler))?.Value;
             // from here on a Cap exists, so every way out stops the capture on the closer thread
-            let cap = Cap { live: Some(Sendable((session, pool, token))), latest, rect: bounds, crop: None, closer: self.closer.clone() };
-            cap.live.as_ref()?.0 .0.StartCapture().ok()?;
+            let cap = Cap { live: Some(Sendable((session, pool, token))), latest, pid, rect: bounds, crop: None, closer: self.closer.clone() };
+            init(cap.live.as_ref()?.0 .0.StartCapture())?;
             Some(cap)
         }
     }
 
     /// Copy `r` (texture pixels) of `tex` to the CPU.
-    fn read(&mut self, tex: &ID3D11Texture2D, r: RECT) -> Option<Pixmap> {
-        let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
-        let mut pm = Pixmap::new(w, h)?;
+    fn copy_strip(&mut self, tex:&ID3D11Texture2D,r:RECT)->Option<()> {
+        let (w,h)=((r.right-r.left) as u32,(r.bottom-r.top) as u32);
         unsafe {
-            if self.staging.as_ref().map(|s| (s.1, s.2)) != Some((w, h)) {
+            if self.staging.as_ref().is_none_or(|s| s.1<w || s.2<h) {
+                // One scratch area handles different widths in a tiled layout.
+                let (mut w,mut h)=(w.next_multiple_of(64),h.next_multiple_of(8));
+                if let Some((_,old_w,old_h))=&self.staging {
+                    // For differently shaped overlapping windows grow to the
+                    // union of dimensions, but never carry the long axis of
+                    // an old monitor orientation into the new one.
+                    let (a,b)=(w.max(*old_w),h.max(*old_h));
+                    let rw=self.region.right.abs_diff(self.region.left);
+                    let rh=self.region.bottom.abs_diff(self.region.top);
+                    if a<=rw.saturating_add(63) && b<=rh.saturating_add(7) {
+                        (w,h)=(a,b);
+                    }
+                }
                 let d = D3D11_TEXTURE2D_DESC {
                     Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING,
@@ -679,14 +788,30 @@ impl Captures {
             let st = &self.staging.as_ref()?.0;
             let bx = D3D11_BOX { left: r.left as u32, top: r.top as u32, front: 0, right: r.right as u32, bottom: r.bottom as u32, back: 1 };
             self.ctx.CopySubresourceRegion(st, 0, 0, 0, 0, tex, 0, Some(&bx));
+        }
+        Some(())
+    }
+
+    fn read(&self,r:RECT)->Option<Pixmap>{
+        let (w,h)=((r.right-r.left) as u32,(r.bottom-r.top) as u32);
+        let (st,width,height)=self.staging.as_ref()?;
+        if w>*width || h>*height {return None;}
+        let mut pm=Pixmap::new(w,h)?;
+        unsafe {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
-            let src = std::slice::from_raw_parts(m.pData as *const u8, m.RowPitch as usize * h as usize);
             let row = w as usize * 4;
+            if m.pData.is_null() || (m.RowPitch as usize)<row {
+                self.ctx.Unmap(st,0);
+                return None;
+            }
             let dst = pm.data_mut();
             let (mut any_alpha, mut any_colour) = (false, false);
             for y in 0..h as usize {
-                let s = &src[y * m.RowPitch as usize..][..row];
+                // The scratch texture can be wider than the copied strip.
+                // Never expose row padding or data from an older source.
+                let start=m.pData.cast::<u8>().add(y*m.RowPitch as usize);
+                let s=std::slice::from_raw_parts(start,row);
                 dst[y * row..][..row].copy_from_slice(s);
                 any_alpha |= s.chunks_exact(4).any(|p| p[3] != 0);
                 any_colour |= s.iter().any(|&b| b != 0);
@@ -718,17 +843,15 @@ impl Captures {
     }
 
     fn update_list(&mut self,region:RECT,list:Vec<(isize,RECT)>)->bool {
-        let region_moved = region != self.region;
-        if self.panel && (region_moved || list.iter().any(|(h,r)|self.caps.get(h).is_some_and(|cap|cap.rect!=*r))) {
-            // Don't churn capture sessions during a continuous drag.
-            let now=now_ms();
-            if self.last_rebind!=0 && now.saturating_sub(self.last_rebind)<155 {return false;}
-            self.last_rebind=now;
-        }
-        self.region = region;
-        let before = self.caps.len();
-        let panel=self.panel;
-        self.caps.retain(|h, cap| list.iter().any(|(w,r)| w==h && (!panel || (!region_moved && cap.rect==*r))));
+        let region_moved=region!=self.region;
+        self.region=region;
+        let before=self.caps.len();
+        // A new catalog supersedes the old, possibly blocked request.
+        self.closer.state.retiring.blocked.store(false,Ordering::SeqCst);
+        self.caps.retain(|h,cap|list.iter().any(|(w,_)|w==h)
+            && cap.pid==crate::shell::window_pid(HWND(*h as *mut _)));
+        // A transiently saturated closer will send one new frame wakeup
+        // after a slot frees. Do not flash the desktop in the meantime.
         let mut changed = self.caps.len() != before;
         for (h, bounds) in &list {
             if !self.caps.contains_key(h) {
@@ -742,26 +865,20 @@ impl Captures {
         self.order = order;
         for (h, rect) in &list {
             let Some(cap) = self.caps.get(h) else { continue };
-            let latest = cap.latest.clone();
-            let mut l = latest.get().lock().unwrap();
-            let Some(tex) = l.tex.clone() else { continue };
-            if !(l.fresh || region_moved || cap.rect != *rect || cap.crop.is_none()) {
-                continue;
-            }
-            l.fresh = false;
-            let (tw, th) = (l.w as i32, l.h as i32);
+            let latest=cap.latest.clone();
+            let Ok(mut l)=latest.lock() else{continue;};
+            if !(l.fresh || region_moved || cap.rect!=*rect || cap.crop.is_none()) {continue;}
+            let Some(tex)=l.frame.as_ref().and_then(Lease::texture) else{continue;};
+            let mut desc=D3D11_TEXTURE2D_DESC::default();
+            unsafe {tex.GetDesc(&mut desc);}
+            let dims=(desc.Width.min(l.size.0 as u32),desc.Height.min(l.size.1 as u32));
+            let Some((screen,source))=coverage::crop(*rect,region,dims) else{continue;};
+            if self.copy_strip(&tex,source).is_none(){continue;}
+            drop(tex);
+            l.fresh=false;
             drop(l);
-            let cr = if panel { intersect(rect,&region).unwrap_or_default() } else { *rect };
-            // the frame covers the window's visible frame bounds
-            let crop = intersect(&cr, &region).and_then(|vis| {
-                let t = RECT {
-                    left: (vis.left - cr.left).clamp(0, tw), top: (vis.top - cr.top).clamp(0, th),
-                    right: (vis.right - cr.left).clamp(0, tw), bottom: (vis.bottom - cr.top).clamp(0, th),
-                };
-                (t.right > t.left && t.bottom > t.top).then_some(())?;
-                let pm = self.read(&tex, t)?;
-                Some((RECT { left: cr.left + t.left, top: cr.top + t.top, right: cr.left + t.right, bottom: cr.top + t.bottom }, Arc::new(pm)))
-            });
+            let Some(pm)=self.read(source) else{continue;};
+            let crop=Some((screen,Arc::new(pm)));
             let cap = self.caps.get_mut(h).unwrap();
             let same = match (&cap.crop, &crop) {
                 (Some((ra, a)), Some((rb, b))) => ra == rb && a.data() == b.data(),
@@ -769,8 +886,8 @@ impl Captures {
                 _ => false,
             };
             changed |= !same;
-            // Start()/retain() compare the complete window bounds. The cropped
-            // screen rectangle belongs exclusively to cap.crop.
+            // Store the complete bounds so a later move resamples the
+            // immutable source even if the window never repaints.
             cap.rect = *rect;
             cap.crop = crop;
         }
@@ -1000,7 +1117,9 @@ impl Backdrop {
     /// A job running for STUCK_MS: leave that worker (and its device) behind and start a fresh one.
     fn check_stuck(&mut self) -> bool {
         let since = self.shared.busy_since.load(Ordering::Relaxed);
-        if self.jobs.is_none() || since == 0 || now_ms().saturating_sub(since) < STUCK_MS {
+        let now=now_ms();
+        if self.jobs.is_none() || (!self.shared.retiring.stuck(now)
+            && (since==0 || now.saturating_sub(since)<STUCK_MS)) {
             return false;
         }
         let threads = [
@@ -1059,9 +1178,9 @@ fn capture_switch_live() {
     assert_eq!(list.len(),2,"need two visible application windows");
     let device=capture_device().unwrap();
     let (dev,ctx,rt)=device.get().clone();
-    let mut c=Captures{panel:true,last_rebind:0,dev,ctx,rt,caps:HashMap::new(),order:Vec::new(),notify:0,
+    let mut c=Captures{fixture:None,panel:true,dev,ctx,rt,caps:HashMap::new(),order:Vec::new(),notify:0,
         pending:Arc::new(AtomicBool::new(false)),staging:None,region:RECT::default(),
-        closer:spawn_closer(Arc::new(Shared::default()))};
+        closer:spawn_closer(Arc::new(Shared::default()),0)};
     for i in 0..5 {
         let (h,r)=list[i%2];
         let roi=RECT{left:r.left+48,top:r.top+80,right:r.left+400,bottom:r.top+if c.panel {304}else{142}};
@@ -1296,3 +1415,6 @@ mod reveal_tests {
         assert!(b.take() && !b.has_pixels());
     }
 }
+
+#[cfg(test)]
+mod tests;
