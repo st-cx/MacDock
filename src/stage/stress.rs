@@ -1085,3 +1085,60 @@ fn user_alternates_rail_and_dock_without_parallel_overlays() {
         genie.burst_close();
     });
 }
+
+pub(super) fn chrome_landings(mut r: Rail, id: Id) {
+    TESTING.set(true);
+    crate::flyout::set_motion(true);
+    let chrome=r.groups[0][0].clone();
+    assert!(shell::composited_client(id.0));
+    let client = unsafe {
+        let w=CreateWindowExW(WINDOW_EX_STYLE::default(),w!("STATIC"),w!("Stage source"),
+            WS_OVERLAPPEDWINDOW,100,90,910,610,None,None,GetModuleHandleW(None).unwrap(),None).unwrap();
+        let _=ShowWindow(w,SW_SHOWNOACTIVATE);
+        let mut e=Entry{id:Id(w,std::process::id()),bounds:RECT::default(),app:"Fixture".into(),title:"Synthetic source".into(),layout:None};
+        e.remember();
+        e
+    };
+    for j in 0..3 {
+        r.groups=vec![vec![client.clone()],vec![chrome.clone()]];
+        r.apply(false);
+        let then=Instant::now();
+        loop {
+            pump();
+            if unsafe {IsIconic(id.0).as_bool() && !IsIconic(client.id.0).as_bool()} {break;}
+            assert!(then.elapsed()<Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(id.marked());
+        if j==0 { dock_switch::probe_foreground_cover(r.screen,&client,id); }
+        r.unfold();r.reveal.v=1.;r.paint();
+        let i=r.rows.ids.iter().position(|&v|v==Some(id)).unwrap();
+        let start=Instant::now();
+        r.choose(id,false,i);
+        assert_eq!(r.pending(),Some(id));
+        let mut restored=None;
+        let mut landed=None;
+        let mut held=false;
+        while r.flight.is_some() {
+            assert!(start.elapsed()<Duration::from_secs(2));
+            pump();
+            r.motion_tick();
+            if let Some(f)=&r.flight {
+                held |= f.still.is_some() && f.restoring.is_some();
+                if !unsafe{IsIconic(id.0).as_bool()} {restored.get_or_insert(start.elapsed());}
+                if f.landed.is_some(){landed.get_or_insert(start.elapsed());}
+            }
+            std::thread::sleep(Duration::from_millis(7));
+        }
+        let wait=landed.unwrap().saturating_sub(restored.unwrap());
+        assert!(held && wait>=Duration::from_millis(90),"browser landing {wait:?}");
+        assert!(client.id.marked() && !id.marked() && !unsafe{IsIconic(id.0).as_bool()});
+        println!("Chrome rail pass {j} to fade {}ms after restore, total {}ms",wait.as_millis(),start.elapsed().as_millis());
+        r.collapse();
+    }
+    r.groups.clear();
+    client.restore();
+    pump();
+    unsafe{DestroyWindow(client.id.0).unwrap();}
+    TESTING.set(false);
+}

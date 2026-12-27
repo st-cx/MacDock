@@ -154,6 +154,57 @@ impl Landing {
     }
 }
 
+// On a Chromium restore the first visible top-level surface may be a
+// single clear colour. Keeping the previous window *behind* that opaque
+// surface does not cover it. Reuse its existing DWM representation, only
+// for the short interval before a direct Stage restore has usable content.
+// No snapshot, CPU bitmap, input, or animation on the foreign window.
+struct ForegroundCover {
+    thumb: Thumb, // unregister before destroying host
+    _host: Flight,
+    rect: RECT,
+    alpha: u8,
+    since: Instant,
+    fade: Option<Instant>,
+}
+
+impl ForegroundCover {
+    fn new(screen: RECT, source: &Entry, target: Id, foreground: HWND) -> Option<Self> {
+        if source.id.0 != foreground || source.id == target || ICONS_ONLY.get()
+            || !crate::flyout::motion() || !shell::composited_client(target.0)
+            || !target.marked() || !unsafe { IsIconic(target.0).as_bool() }
+        { return None; }
+        let bounds = ready(source.id, screen)?;
+        if crate::game::protected(bounds) || dirty_client(source.id.0, bounds)
+            || crate::fullscreen_rect(source.id.0).is_some() {return None;}
+        let host = Flight::host(screen)?;
+        let thumb = Thumb::new(host.host,source)?;
+        let rect = local(bounds,screen);
+        if !thumb.show(rect,255){return None;}
+        crate::overlay::show_below_dock(host.host);
+        Some(Self { thumb, _host:host, rect, alpha:255, since:frame_time(), fade:None })
+    }
+
+    fn step(&mut self, now: Instant, clean: Option<Instant>) -> bool {
+        // Start revealing during, not after, the existing paint interval.
+        // Once started never jump back to opaque. Even a hung destination
+        // cannot leave a click-through replica over the user's next action.
+        if self.fade.is_none() {
+            let at = clean.map(|t| t+Duration::from_millis(66))
+                .unwrap_or(self.since+Duration::from_millis(215))
+                .min(self.since+Duration::from_millis(215));
+            if now<at {return true;}
+            self.fade=Some(at);
+        }
+        let t=(now.saturating_duration_since(self.fade.unwrap()).as_secs_f32()/0.049).min(1.);
+        let alpha=(255.*(1.-t*t*(3.-2.*t))).round() as u8;
+        if alpha==0 {return false;}
+        if alpha!=self.alpha && !self.thumb.show(self.rect,alpha){return false;}
+        self.alpha=alpha;
+        true
+    }
+}
+
 pub(super) struct Direct {
     pub(super) target: Id,
     owned: bool,
@@ -168,9 +219,18 @@ pub(super) struct Direct {
     // Freeze the *existing* interrupted flight. Never allocate a new
     // screenshot, make a second flight or run its old completion action.
     cover: Option<Flight>,
+    foreground: Option<ForegroundCover>,
 }
 
 impl Direct {
+    pub(super) fn fading(&self) -> bool {
+        self.foreground.as_ref().is_some_and(|f|f.fade.is_some())
+    }
+    pub(super) fn fade_frame(&mut self) {
+        if self.foreground.as_mut().is_some_and(|f| !f.step(frame_time(),self.paint.clean)) {
+            self.foreground=None;
+        }
+    }
     /// During a restore Explorer can report the old foreground again before
     /// the actual target receives activation. A later user selection still
     /// wins as soon as the target has taken over.
@@ -325,6 +385,12 @@ impl Rail {
             cancel(self.host, t);
         }
         let mut old = self.flight.take().or(previous);
+        if let Some(f)=old.as_mut() {
+            // Retain only the submitted picture of the interrupted flight.
+            // Never accept an in-flight, full-screen readback for it.
+            f.handoff=None;
+            f.restoring=None;
+        }
         self.spare = None;
         self.release_idle_surfaces();
         if self.pair.is_some() {
@@ -348,6 +414,11 @@ impl Rail {
                 }
             }
         }
+        let foreground=if parked && !follow && old.is_none() {
+            let h=unsafe{GetForegroundWindow()};
+            self.groups.first().and_then(|g|g.iter().find(|e|e.id.0==h))
+                .and_then(|source|ForegroundCover::new(self.screen,source,id,h))
+        } else { None };
         if parked {
             if let Some(group) = self.groups.iter().find(|g| g.iter().any(|e| e.id == id)) {
                 for entry in group.iter().rev() {
@@ -373,6 +444,7 @@ impl Rail {
             ack: None,
             paint: PaintGate::default(),
             cover: old.take(),
+            foreground,
         });
         self.direct_tick(unsafe { GetForegroundWindow() });
         parked
@@ -433,6 +505,7 @@ impl Rail {
             s.ack = None;
             s.paint = PaintGate::default();
         }
+        s.fade_frame();
         if unsafe { SetTimer(self.host, DIRECT, 13, None) } != 0 {
             self.direct = Some(s);
         }
@@ -513,4 +586,21 @@ mod tests {
         }
         assert!(gate.sample(t + Duration::from_millis(765), b, false, None, false));
     }
+}
+
+#[cfg(test)]
+pub(super) fn probe_foreground_cover(screen: RECT, source: &Entry, target: Id) {
+    assert!(ForegroundCover::new(screen,source,target,target.0).is_none());
+    let mut cover=ForegroundCover::new(screen,source,target,source.id.0).expect("live DWM cover");
+    let start=cover.since;
+    assert!(cover.step(start+Duration::from_millis(65),Some(start)));
+    assert_eq!(cover.alpha,255);
+    assert!(cover.step(start+Duration::from_millis(82),Some(start)));
+    let mid=cover.alpha;
+    assert!((1..255).contains(&mid));
+    assert!(cover.step(start+Duration::from_millis(96),None));
+    assert!(cover.alpha < mid,"a late dirty tick must never flash the cover back on");
+    assert!(!cover.step(start+Duration::from_millis(116),None));
+    let mut late=ForegroundCover::new(screen,source,target,source.id.0).unwrap();
+    assert!(!late.step(late.since+Duration::from_millis(290),None));
 }

@@ -1596,7 +1596,7 @@ impl Rail {
 }
 pub(crate) fn animating() -> bool {
     RAILS.with(|rails| rails.try_borrow().is_ok_and(|list|
-        list.iter().any(|r| !r.blocked && (r.flight.is_some() || (r.open && r.reveal_pending)))
+        list.iter().any(|r| !r.blocked && (r.flight.is_some() || (r.open && r.reveal_pending) || r.direct.as_ref().is_some_and(|d|d.fading())))
     ))
 }
 
@@ -1604,6 +1604,7 @@ pub(crate) fn frame() {
     RAILS.with(|rails| {
         let Ok(mut list) = rails.try_borrow_mut() else { return };
         for rail in list.iter_mut().filter(|r| !r.blocked) {
+            if let Some(d)=rail.direct.as_mut().filter(|d|d.fading()) { d.fade_frame(); }
             if rail.flight.is_some() {
                 rail.motion_tick();
                 if rail.flight.is_none() { cancel(rail.host, MOTION); }
@@ -1843,6 +1844,7 @@ pub(crate) fn preview_private_client(h:HWND){
     stress::TESTING.set(false);
     assert!(r.direct.is_none() && r.groups.first().is_some_and(|g|g[0].id==id));
     println!("Fresh Chrome entered Stage after {} ms without a second restore",start.elapsed().as_millis());
+    stress::chrome_landings(r,id);
 }
 
 #[cfg(test)]
