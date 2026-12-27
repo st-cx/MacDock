@@ -150,12 +150,46 @@ pub(super) enum Source {
     Titles,
 }
 
+// A known irrelevant line can be many MiB. Consume it directly from the
+// reader, without copying it through the 64 KiB prefix or an additional sink.
+// skip_until() alone cannot distinguish a final newline from EOF.
+fn skip_complete(r: &mut impl BufRead) -> Option<u64> {
+    let mut skipped = 0;
+    loop {
+        let buf = r.fill_buf().ok()?;
+        if buf.is_empty() {
+            return None;
+        }
+        if buf.contains(&b'\n') {
+            return Some(skipped + r.skip_until(b'\n').ok()? as u64);
+        }
+        let len = buf.len();
+        r.consume(len);
+        skipped += len as u64;
+    }
+}
+
 /// Return only committed bytes. Partial final records are retried on append.
 pub(super) fn visit(input: impl Read, source: Source, mut emit: impl FnMut(&str)) -> u64 {
     let mut r = BufReader::with_capacity(PREFIX, input);
     let mut line = Vec::with_capacity(4096);
     let mut done = 0;
     loop {
+        if matches!(source, Source::Codex) {
+            let Ok(buf) = r.fill_buf() else { break };
+            if buf.is_empty() {
+                break;
+            }
+            if irrelevant(buf) {
+                let Some(n) = skip_complete(&mut r) else {
+                    break;
+                };
+                done += n;
+                continue;
+            }
+        }
+        // A header split across buffers still goes through the bounded
+        // prefix check, with the same decision as a contiguous record.
         line.clear();
         let Ok(n) = (&mut r).take(PREFIX as u64).read_until(b'\n', &mut line) else {
             break;
@@ -236,6 +270,30 @@ mod tests {
             r#"{"timestamp":"ok","type":"compacted","payload":{}}"#.into(),
         ] {
             assert!(!irrelevant(s.as_bytes()), "{s}");
+        }
+    }
+
+    #[test]
+    fn split_headers_and_newlines_have_the_same_offsets() {
+        let skip =
+            r#"{"timestamp":"12","type":"event_msg","payload":{"type":"user_message","body":""#;
+        for padding in [0, 1, 11, 40, 80, 128, PREFIX - skip.len() - 4] {
+            let first = format!("{{}}{}\n", " ".repeat(PREFIX - 3 - padding));
+            for len in [0, PREFIX - skip.len() - 4, 2 * PREFIX + 17] {
+                let row = format!("{skip}{}\"}}}}", "a".repeat(len));
+                for final_nl in ["", "\n", "\r\n"] {
+                    let data = format!("{first}{row}{final_nl}");
+                    let mut emitted = 0;
+                    let committed = visit(data.as_bytes(), Source::Codex, |_| emitted += 1);
+                    assert_eq!(emitted, 1);
+                    let want = if final_nl.is_empty() {
+                        first.len()
+                    } else {
+                        data.len()
+                    };
+                    assert_eq!(committed as usize, want);
+                }
+            }
         }
     }
 
