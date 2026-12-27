@@ -1482,7 +1482,7 @@ impl Rail {
         if !select(&mut self.groups,id,join){return;}
         self.claim_selection();
         self.follow=None;cancel(self.host,FOLLOW);
-        let last=self.flight.take();
+        let last=self.take_motion();
         cancel(self.host,MOTION);
         if changed && id.marked() {
             self.flight=Flight::start(self.screen,from,to,if join{None}else{old.as_ref()},&self.groups[0][0],last);
@@ -1784,7 +1784,7 @@ pub fn activate_parked(h:HWND)->bool{
                 .map(|i|rail.monitor_slot(i))
                 .unwrap_or(side);
             if !select(&mut rail.groups,id,false){return false;}
-            let last=rail.flight.take();
+            let last=rail.take_motion();
             rail.flight=Flight::start(rail.screen,from,side,previous.as_ref(),&rail.groups[0][0],last);
             rail.launch(true);
             return true;

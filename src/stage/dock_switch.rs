@@ -229,13 +229,21 @@ impl Direct {
     /// reorders the groups. Use the picture that is still predominant.
     /// A frozen, interrupted rail flight already carries its own tracks.
     pub(super) fn outgoing(&self, screen: RECT) -> Option<Id> {
-        if self.cover.is_some() {
-            return None;
+        if let Some(flight) = self.cover.as_ref() {
+            // This is the last frame actually submitted, not the trajectory
+            // extrapolated while the Dock was waiting for its own target.
+            if flight.still.is_some() || flight.sweeping {
+                return None;
+            }
+            return flight.tracks.iter().filter_map(|t| {
+                let (r, alpha) = t.last.get()?;
+                if alpha == 0 || !t.id.valid() { return None; }
+                let pixels = u64::from(width(r).unsigned_abs()) * u64::from(height(r).unsigned_abs());
+                Some((pixels.saturating_mul(u64::from(alpha)), t.id))
+            }).max_by_key(|(weight, _)| *weight).map(|(_, id)| id);
         }
         let covered = self.foreground.as_ref().is_some_and(|f| f.alpha >= 128);
-        if self.visible.is_some() && !covered
-            && ready(self.target, screen).is_some()
-        {
+        if self.visible.is_some() && !covered && ready(self.target, screen).is_some() {
             return Some(self.target);
         }
         self.source.filter(|id| ready(*id, screen).is_some())
@@ -356,6 +364,12 @@ pub(crate) fn cancel_switch_for(h: HWND) {
 }
 
 impl Rail {
+    /// An interrupted rail flight belongs to the Dock until the next
+    /// selection. Transfer it back before cancel_direct destroys its host.
+    pub(super) fn take_motion(&mut self) -> Option<Flight> {
+        self.flight.take().or_else(|| self.direct.as_mut()?.cover.take())
+    }
+
     pub(super) fn cancel_direct(&mut self) {
         if self.direct.take().is_some() {
             cancel(self.host, DIRECT);

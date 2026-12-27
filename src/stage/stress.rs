@@ -1276,3 +1276,45 @@ fn rail_interrupt_uses_the_visible_window_during_a_dock_fade() {
         },
     );
 }
+
+#[test]
+#[ignore = "private desktop, rail to Dock and back in one unfinished animation"]
+fn rail_dock_rail_keeps_the_last_submitted_geometry() {
+    crate::desktop_tests::resource_test(
+        "stage::stress::rail_dock_rail_keeps_the_last_submitted_geometry",
+        || {
+            let _desktop = crate::desktop_tests::Desktop::isolated();
+            let scene = Scene::new();
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| scene.originals[i].id);
+            for (travel, shown) in [(30, a), (260, c)] {
+                let mut r = scene.open();
+                assert_eq!(click_card(&mut r), c);
+                advance(&mut r, 20);
+                advance(&mut r, travel);
+                let motion = r.flight.as_ref().unwrap();
+                let host = motion.host;
+                let shown_rect = motion.tracks.iter().find(|t| t.id == shown).unwrap().last.get().unwrap().0;
+                RAILS.set(vec![r]);
+                assert!(activate_direct(d.0));
+                let mut r = RAILS.take().pop().unwrap();
+                pump();
+                assert!(r.flight.is_none() && r.pending() == Some(d));
+                assert!(unsafe { IsWindow(host).as_bool() });
+                r.open = true;
+                r.reveal.v = 1.;
+                r.paint();
+                let slot = r.rows.ids.iter().position(|&id| id == Some(b)).unwrap();
+                r.choose(b, false, slot);
+                assert!(r.direct.is_none() && r.pending() == Some(b));
+                let next = r.flight.as_ref().unwrap();
+                assert_eq!(next.host, host, "replaced the visible DWM surface");
+                assert_eq!(next.outgoing, Some(shown));
+                let kept = next.tracks.iter().find(|t| t.id == shown).unwrap();
+                assert_eq!(kept.last.get().unwrap().0, shown_rect);
+                for _ in 0..60 { advance(&mut r, 17); }
+                check_active(&r, b);
+                scene.reset(r);
+            }
+        },
+    );
+}
