@@ -226,7 +226,7 @@ fn now_ms() -> u64 {
 }
 
 enum Job {
-    Update { region: RECT, epoch: u64, had_pixels: bool },
+    Update { region: RECT, epoch: u64, had_pixels: bool, restoring: bool },
     Approach(Approach),
     Clear,
 }
@@ -352,11 +352,18 @@ struct Publication {
     // The UI kept its old glass through the slide. The new catalog still
     // needs all its sources before its first frame can safely replace it.
     retained: bool,
+    // On restore a settled Dock can be displaying an opening sample even
+    // when WGC had no live strips before the slide.
+    restoring: bool,
 }
 
 impl Publication {
     fn reopened(had_pixels: bool, desktop: bool) -> Self {
         Self { retained: had_pixels && !desktop, ..Self::default() }
+    }
+
+    fn returning()->Self {
+        Self { retained:true, restoring:true, ..Self::default() }
     }
 
     fn idle_empty(&mut self, now: u64, had_pixels: bool) -> bool {
@@ -389,6 +396,7 @@ impl Publication {
         }
         self.waiting = None;
         self.retained = false;
+        self.restoring = false;
         self.has_pixels = pixels;
         true
     }
@@ -451,7 +459,7 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                             // A retained UI image can outlive an idle device.
                             // Retrying an empty catalog must not require one.
                             if crate::game::protected(region) { Job::Clear } else {
-                                Job::Update { region, epoch, had_pixels: next_frame.has_pixels || next_frame.retained }
+                                Job::Update { region, epoch, had_pixels: next_frame.has_pixels || next_frame.retained, restoring:next_frame.restoring }
                             }
                         }
                     }
@@ -488,13 +496,17 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                 // Coalesced jobs may skip Clear. Keep only the latest
                 // region and discard deadlines from all previous epochs.
                 let mut reopened = false;
-                if let Job::Update { region: r, epoch: next, had_pixels } = &job {
+                if let Job::Update { region: r, epoch: next, had_pixels, restoring } = &job {
                     region = *r;
                     reopened = epoch != *next;
                     if reopened {
                         epoch = *next;
-                        let desktop = *had_pixels && !panel && crate::is_desktop(unsafe { GetForegroundWindow() });
-                        next_frame = Publication::reopened(*had_pixels, desktop);
+                        next_frame = if *restoring && !panel {
+                            Publication::returning()
+                        } else {
+                            let desktop = *had_pixels && !panel && crate::is_desktop(unsafe { GetForegroundWindow() });
+                            Publication::reopened(*had_pixels, desktop)
+                        };
                     }
                 } else {
                     next_frame = Publication::default();
@@ -511,15 +523,20 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                     shared.busy_since.store(0, Ordering::Relaxed);
                     continue;
                 }
+                let mut first_catalog = None;
                 if active.is_none() {
                     let needed = match &job {
-                        Job::Update { region: r, epoch: next, had_pixels } => {
-                            let needed = !windows_under(&visible_region(*r, panel)).is_empty();
+                        Job::Update { region: r, epoch: next, had_pixels, .. } => {
+                            let list = windows_under(&visible_region(*r, panel));
+                            let needed = !list.is_empty();
+                            if needed {
+                                first_catalog = Some((std::time::Instant::now(), list));
+                            }
                             if !panel && !needed {
                                 // The Dock may have held the last good image while a
                                 // desktop slide outlived the idle worker's device.
                                 // Retire that image without spinning D3D back up.
-                                let publish = next_frame.idle_empty(now_ms(), *had_pixels);
+                                let publish = next_frame.idle_empty(now_ms(), *had_pixels || next_frame.retained);
                                 if next_frame.deadline().is_none() {
                                     shared.desktop_epoch.store(next.wrapping_add(1), Ordering::Release);
                                 }
@@ -550,9 +567,18 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                 let (_,c)=active.as_mut().unwrap();
                 let had_windows=!c.caps.is_empty();
                 let changed = match job {
-                    // Always re-enumerate, even when a matching static
-                    // crop is being republished after a quick reversal.
-                    Job::Update { region: r, .. } => c.update(r) || reopened,
+                    // Reuse only this request's enumeration when obtaining a
+                    // shared device was immediate. A cold driver may have taken
+                    // several frames, in which case refresh the Z order.
+                    Job::Update { region: r, .. } => {
+                        let fresh = first_catalog.filter(|(at,_)|
+                            at.elapsed() < std::time::Duration::from_millis(4));
+                        let changed = match fresh {
+                            Some((_, list)) => c.update_list(r, list),
+                            None => c.update(r),
+                        };
+                        changed || reopened
+                    }
                     Job::Clear | Job::Approach(_) => {
                         c.clear();
                         false
@@ -576,6 +602,13 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                 } else {
                     c.order.iter().all(|h| c.caps.get(h).is_some_and(|cap| cap.crop.is_some()))
                 };
+                // Empty/zero-filled WGC textures are common before a restored
+                // GPU client submits its first frame. Keep the previous glass
+                // until valid pixels arrive or the absolute deadline expires.
+                let ready = ready && (!next_frame.restoring || c.order.iter().all(|h| {
+                    c.caps.get(h).and_then(|cap|cap.crop.as_ref())
+                        .is_some_and(|(_,pm)| restored_content(pm))
+                }));
                 let publish=if panel {
                     changed && ready
                 } else {
@@ -646,6 +679,21 @@ fn intersect(a: &RECT, b: &RECT) -> Option<RECT> {
 }
 
 /// Visible, uncloaked app windows overlapping `region`, top to bottom, down to the first opaque one covering it all.
+fn desktop_class(name: &[u16]) -> bool {
+    ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
+        .iter().any(|s| name.len() == s.len() && name.iter().copied().eq(s.encode_utf16()))
+}
+
+#[test]
+fn desktop_class_matches_only_the_shell_surfaces() {
+    for name in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        assert!(desktop_class(&name.encode_utf16().collect::<Vec<_>>()));
+    }
+    for name in ["", "ProgmanX", "workerW", "Shell_TrayWnd2", "Worker中"] {
+        assert!(!desktop_class(&name.encode_utf16().collect::<Vec<_>>()));
+    }
+}
+
 fn windows_under(region: &RECT) -> Vec<(isize, RECT)> {
     struct S {
         coverage: coverage::Coverage,
@@ -660,6 +708,10 @@ fn windows_under(region: &RECT) -> Vec<(isize, RECT)> {
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
         if pid == s.me {
+            return true.into();
+        }
+        let Some(r) = rect_of(h) else { return true.into() };
+        if !s.coverage.overlaps(r) {
             return true.into();
         }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
@@ -680,11 +732,9 @@ fn windows_under(region: &RECT) -> Vec<(isize, RECT)> {
         }
         let mut cls = [0u16; 64];
         let n = GetClassNameW(h, &mut cls) as usize;
-        let cls = String::from_utf16_lossy(&cls[..n]);
-        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        if desktop_class(&cls[..n]) {
             return true.into();
         }
-        let Some(r) = rect_of(h) else { return true.into() };
         if s.coverage.admit(r,ex & WS_EX_LAYERED.0 == 0) {
             s.out.push((h.0 as isize,r));
         }
@@ -695,6 +745,13 @@ fn windows_under(region: &RECT) -> Vec<(isize, RECT)> {
         let _ = EnumWindows(Some(each), LPARAM(&mut s as *mut S as isize));
     }
     s.out
+}
+
+// Only used at the start of a desktop return. As soon as one non-black
+// visible texel is seen the strip counts as painted. Genuinely black
+// windows are allowed by the same bounded fallback as a missing frame.
+fn restored_content(pm:&Pixmap)->bool {
+    pm.data().as_chunks::<4>().0.iter().any(|p|p[3]!=0 && (p[0]|p[1]|p[2])!=0)
 }
 
 enum StripRead {
@@ -932,9 +989,12 @@ impl Captures {
                 }
             }
         }
-        let order: Vec<isize> = list.iter().map(|(h, _)| *h).collect();
-        changed |= order != self.order;
-        self.order = order;
+        let handles = list.iter().map(|(h, _)| *h);
+        if !self.order.iter().copied().eq(handles.clone()) {
+            self.order.clear();
+            self.order.extend(handles);
+            changed = true;
+        }
         for (h, rect) in &list {
             let Some(cap) = self.caps.get(h) else { continue };
             let latest=cap.latest.clone();
@@ -982,6 +1042,7 @@ pub struct Backdrop {
     restarts: u32,
     strips: Vec<Strip>,
     epoch: u64,
+    restoring: bool,
     region: RECT,
     opening: Opening,
 }
@@ -1071,7 +1132,7 @@ impl Backdrop {
                     if !hook.is_invalid() {hooks.push(hook);}
                 }
             }
-            Some(Backdrop { hooks, panel, notify, pending, shared, jobs, restarts: 0, strips: Vec::new(), epoch:0, region: RECT::default(), opening:Opening::default() })
+            Some(Backdrop { hooks, panel, notify, pending, shared, jobs, restarts: 0, strips: Vec::new(), epoch:0, restoring:false, region: RECT::default(), opening:Opening::default() })
         }
     }
 
@@ -1089,6 +1150,7 @@ impl Backdrop {
 
     /// Stop every capture (dock hidden, or no glass wanted).
     pub fn clear(&mut self) {
+        self.restoring = false;
         self.opening = Opening { last: self.region, ..Opening::default() };
         self.epoch=self.epoch.wrapping_add(1);
         self.strips.clear();
@@ -1142,8 +1204,22 @@ impl Backdrop {
     /// re-enumerated the *final* layout. Even an unchanged static window must
     /// be republished: the result in the mailbox may predate the last click.
     pub(crate) fn resume_after_slide(&mut self, region: RECT) -> bool {
+        self.restoring = false;
         self.epoch = self.epoch.wrapping_add(1);
         self.update(region)
+    }
+
+    /// Restart the existing worker behind the return cover, not after
+    /// its fade. Carry the intent through coalesced layout notifications.
+    pub(crate) fn resume_restoring(&mut self, region: RECT) -> bool {
+        self.restoring = !self.panel;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.update(region)
+    }
+
+    fn refresh_job(&self) -> Job {
+        Job::Update { region:self.region, epoch:self.epoch,
+            had_pixels:self.has_pixels() || self.restoring, restoring:self.restoring }
     }
 
     /// Ask the worker to bring the captures in line with the windows behind `region` (screen pixels). True when
@@ -1151,7 +1227,7 @@ impl Backdrop {
     pub fn update(&mut self, region: RECT) -> bool {
         if crate::game::protected(region){
             let changed=self.has_pixels();
-            if changed || self.region!=RECT::default(){self.clear();}
+            if changed || self.restoring || self.region!=RECT::default(){self.clear();}
             return changed;
         }
         if self.region == RECT::default() {
@@ -1159,7 +1235,7 @@ impl Backdrop {
             self.opening.preview = None;
         }
         self.region = region;
-        self.send(Job::Update { region, epoch: self.epoch, had_pixels: self.has_pixels() });
+        self.send(self.refresh_job());
         self.take()
     }
 
@@ -1169,6 +1245,7 @@ impl Backdrop {
         if let Ok(mut o) = self.shared.out.try_lock() {
             if let Some((_,v)) = o.take().filter(|(epoch,_)|*epoch==self.epoch) {
                 self.strips = v;
+                self.restoring = false;
                 changed = true;
             }
         }
@@ -1207,7 +1284,7 @@ impl Backdrop {
         crate::hang::report_threads("live glass capture stuck for 3 s, worker replaced", &threads);
         self.replace_worker("stuck");
         if let Some(tx) = &self.jobs {
-            let _ = tx.send(Job::Update { region: self.region, epoch: self.epoch, had_pixels: self.has_pixels() });
+            let _ = tx.send(self.refresh_job());
         }
         let had = !self.strips.is_empty();
         self.strips.clear();
@@ -1288,7 +1365,7 @@ impl Backdrop {
     pub(crate) fn test_source() -> Self {
         Self {
             hooks:Vec::new(),panel:false,notify:-1,pending:Arc::new(AtomicBool::new(false)),
-            shared:Arc::new(Shared::default()), jobs:None,restarts:0,strips:Vec::new(),epoch:0,region:RECT::default(),
+            shared:Arc::new(Shared::default()), jobs:None,restarts:0,strips:Vec::new(),epoch:0,restoring:false,region:RECT::default(),
             opening:Opening::default(),
         }
     }
@@ -1340,6 +1417,58 @@ mod reveal_tests {
     const OWNER: Owner = (17, 9);
 
     #[test]
+    fn restoring_glass_survives_coalesced_requests_and_stale_desktop_mail() {
+        let mut b=Backdrop::test_source();
+        let (tx,rx)=channel();
+        b.jobs=Some(tx);
+        let old=b.epoch;
+        assert!(!b.has_pixels());
+        // The only visible pixels may live in the Dock's material strip.
+        assert!(!b.resume_restoring(REGION));
+        let first=rx.try_recv().unwrap();
+        let Job::Update{restoring:true, had_pixels:true, epoch, ..}=first else{panic!()};
+        assert_ne!(old,epoch);
+        b.shared.publish(0,old,Vec::new());
+        assert!(!b.update(REGION));
+        assert!(matches!(rx.try_recv(),Ok(Job::Update{restoring:true,had_pixels:true,epoch:e,..}) if e==epoch));
+        b.publish_test_rows(|_|63);
+        assert!(b.take());
+        assert_eq!(b.covering(REGION).unwrap().data()[0],63);
+        assert!(!b.update(REGION));
+        assert!(matches!(rx.try_recv(),Ok(Job::Update{restoring:false,had_pixels:true,..})));
+        assert!(!b.resume_restoring(REGION));
+        assert!(matches!(rx.try_recv(),Ok(Job::Update{restoring:true,..})));
+        b.clear();
+        assert!(!b.restoring && matches!(rx.try_recv(),Ok(Job::Clear)));
+        assert!(!b.update(REGION));
+        assert!(matches!(rx.try_recv(),Ok(Job::Update{restoring:false,had_pixels:false,..})));
+    }
+
+    #[test]
+    fn restore_skips_black_and_empty_frames_without_postponing_the_first_good_strip(){
+        let mut pm=Pixmap::new(1024,4).unwrap();
+        let mut state=Publication::returning();
+        assert!(!state.idle_empty(10,true));
+        for alpha in [0,150,255] {
+            pm.data_mut().as_chunks_mut::<4>().0.fill([0,0,0,alpha]);
+            assert!(!restored_content(&pm));
+            assert!(!state.send(22,true,restored_content(&pm),true));
+            assert_eq!(state.deadline(),Some(207));
+        }
+        // A single changed texel at the far edge of a dark image is enough.
+        pm.data_mut().as_chunks_mut::<4>().0.last_mut().unwrap()[1]=1;
+        assert!(restored_content(&pm));
+        assert!(state.send(23,true,restored_content(&pm),true));
+        assert!(!state.restoring && state.deadline().is_none());
+        // Real black windows must still work if no other frame ever arrives.
+        let mut black=Publication::returning();
+        assert!(!black.send(300,true,false,true));
+        for t in 301..485 {assert!(!black.send(t,true,false,true));}
+        assert!(black.send(485,false,false,true));
+        assert!(black.has_pixels && !black.restoring);
+    }
+
+    #[test]
     fn desktop_slide_rejects_old_strips_and_resumes_once_at_the_final_region() {
         let mut b = Backdrop::test_source();
         let (tx, rx) = channel();
@@ -1349,7 +1478,7 @@ mod reveal_tests {
         let next = RECT { right: REGION.right + 5, ..REGION };
         b.publish_test_rows(|_| 17);
         assert!(!b.resume_after_slide(next));
-        let Job::Update { region, epoch, had_pixels } = rx.try_recv().unwrap() else { panic!() };
+        let Job::Update { region, epoch, had_pixels, restoring:false } = rx.try_recv().unwrap() else { panic!() };
         assert!(rx.try_recv().is_err() && had_pixels);
         assert_eq!(region, next);
         assert_ne!(epoch, old);

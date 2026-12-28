@@ -1193,7 +1193,7 @@ pub struct Dock {
     bd_last: f64,
     bd_timer: bool,
     retired_mask: Option<footprint::Mask>,
-    bd_slide: Option<RECT>, // during Show Desktop, only remember the last requested strip
+    bd_slide: Option<material::Slide>,
     wall_strip: Option<(windows::Win32::Foundation::RECT, usize, Pixmap)>, // the wallpaper under the plate, scaled once
     over: Option<Pixmap>, // icons, rim, labels: everything drawn over the glass
     reveal_glass: material::Reveal,
@@ -1807,7 +1807,7 @@ impl Dock {
             // Drop both the worker and its window hooks when live glass is off.
             self.backdrop=if material::capture(&self.cfg) {crate::backdrop::Backdrop::new(self.hwnd,self.main_dock())} else {None};
             self.bd_due=(false,false);
-            if let Some(r) = &mut self.bd_slide { *r = RECT::default(); }
+            if let Some(slide) = &mut self.bd_slide { *slide = Default::default(); }
             self.behind = None;
             self.backdrop_gen += 1;
             self.drawn.clear();
@@ -3755,7 +3755,8 @@ impl Dock {
     // A normal auto-hide leaves the edge window alive so it can slide back.
     // Unlike full-screen concealment it used to keep sampling covered windows.
     fn clear_offscreen_surfaces(&mut self) {
-        if self.bd_slide.is_none() && !self.hidden && !self.fullscreen && !self.cfg.motion_reduced()
+        if self.bd_slide.is_none() && !self.reveal_glass.desktop_unsettled()
+            && !self.hidden && !self.fullscreen && !self.cfg.motion_reduced()
             && self.backdrop.as_ref().is_some_and(|b|b.has_pixels()) {
             if let Some(scene)=&self.behind {
                 self.reveal_glass.remember(Instant::now(),glass_owner(),scene);
@@ -3765,7 +3766,7 @@ impl Dock {
         }
         self.press_cache=None;
         self.snow_clock(false);
-        if let Some(r) = &mut self.bd_slide { *r = RECT::default(); }
+        if let Some(slide) = &mut self.bd_slide { *slide = Default::default(); }
         if let Some(b) = self.backdrop.as_mut() {
             if b.region() != RECT::default() || b.has_pixels() {
                 b.clear();
@@ -3785,12 +3786,16 @@ impl Dock {
     }
 
     /// Explorer exposes intermediate layouts while moving an entire stack.
-    /// Keep the last material (and its existing fade) and sample once at the
-    /// end, including interrupted/reversed trips. No polling timer is needed.
+    /// Hold the displayed material until the real return strip or the final
+    /// layout is available, including interrupted trips. No polling timer.
     pub(crate) fn desktop_transition(&mut self, active: bool) {
         if active {
             if self.bd_slide.is_some() { return; }
-            self.bd_slide = Some(self.backdrop.as_ref().map(|b| b.region()).unwrap_or_default());
+            self.bd_slide = Some(material::Slide {
+                region: self.backdrop.as_ref().map(|b| b.region()).unwrap_or_default(),
+                interrupted: self.reveal_glass.freeze_for_slide(self.behind.as_mut(), self.backdrop_gen),
+                seeded: false,
+            });
             unsafe {
                 if self.bd_timer { let _ = KillTimer(self.hwnd, TIMER_BACKDROP); }
                 let _ = KillTimer(self.hwnd, TIMER_BACKDROP_RECHECK);
@@ -3800,7 +3805,34 @@ impl Dock {
             return;
         }
 
-        let Some(region) = self.bd_slide.take() else { return; };
+        self.finish_desktop_transition(false);
+    }
+
+    /// A valid return cover can supply the exact pixels behind this Dock
+    /// before Explorer has even restored the app. Borrow it once, never
+    /// capture the screen (which now includes our own glass).
+    pub(crate) fn desktop_underlay(&mut self, band: RECT, image: &Pixmap, holes: &[RECT]) {
+        let Some(slide) = self.bd_slide.as_mut() else { return; };
+        if slide.seeded || self.hidden || self.hide >= 1. || self.backdrop.is_none()
+            || (self.fullscreen && !self.cfg.fullscreen_reveal) || !material::capture(&self.cfg)
+            || self.cfg.motion_reduced() || crate::game::protected(slide.region) { return; }
+        let Some(scene) = self.behind.as_mut().filter(|s| s.0 == slide.region) else { return; };
+        let Some(mut strip) = material::verified_strip(slide.region, band, image, holes) else { return; };
+        material::filter_strip(&mut strip, self.dpi as f32, self.cfg.dock_material == "frost", self.system_dark);
+        slide.seeded = true;
+        self.reveal_glass.seed_restoring(Instant::now(), scene, strip);
+        if self.reveal_glass.active() { self.wake(); }
+    }
+
+    /// Called when a real restored client takes focus, before the cover
+    /// fades. Taking the slide makes repeated notices and final cleanup inert.
+    pub(crate) fn desktop_restoring(&mut self) {
+        self.finish_desktop_transition(true);
+    }
+
+    fn finish_desktop_transition(&mut self, restoring: bool) {
+        let Some(slide) = self.bd_slide.take() else { return; };
+        let region = slide.region;
         let Some(b) = self.backdrop.as_mut() else { return; };
         // Acknowledge both notification producers even if the Dock hid
         // during the slide. Otherwise the next reveal could miss frames.
@@ -3812,9 +3844,19 @@ impl Dock {
         if self.fullscreen && !self.cfg.fullscreen_reveal { return; }
         self.bd_last = self.clock.elapsed().as_secs_f64();
         if !self.cfg.motion_reduced() && self.behind.is_some() {
-            self.reveal_glass.resume_after_slide(Instant::now());
+            if !restoring {
+                if slide.seeded {
+                    self.reveal_glass.freeze_for_slide(self.behind.as_mut(), self.backdrop_gen);
+                }
+                self.reveal_glass.resume_after_slide(Instant::now());
+            } else if !slide.seeded {
+                self.reveal_glass.resume_restoring(Instant::now());
+            }
         }
-        if b.resume_after_slide(region) {
+        let changed = if restoring { b.resume_restoring(region) } else { b.resume_after_slide(region) };
+        // On a true desktop with no WGC pixels there need not be another
+        // publication. Finish any interrupted transition back to wallpaper.
+        if changed || (!restoring && (slide.interrupted || slide.seeded) && !b.has_pixels()) {
             self.backdrop_gen += 1;
             self.wake();
         }
@@ -4759,7 +4801,7 @@ impl Dock {
                 bottom: (rb * dpi).ceil() as i32,
             };
             let glass_id = self.glass.as_ref().map_or(0, |g| g.data().as_ptr() as usize);
-            if let Some(last) = &mut self.bd_slide { *last = region; }
+            if let Some(slide) = &mut self.bd_slide { slide.region = region; }
             let cached = self.behind.as_ref().is_some_and(|c| c.0 == region && c.1 == self.backdrop_gen && c.2 == glass_id)
                 && (self.bd_slide.is_some() || self.backdrop.as_ref().filter(|_| self.cfg.live_glass).is_none_or(|b| b.region() == region));
             let old_scene=if cached {None}else{self.behind.take()};
@@ -4795,15 +4837,7 @@ impl Dock {
                     if let Some(b) = source { b.draw(region, &mut composite); }
                     composite
                 };
-                // Use one stable low-pass filter across wallpaper and window layers.
-                if self.cfg.dock_material=="frost" {
-                    gfx::blur_background(&mut comp,(29.*dpi as f32).clamp(18.,58.));
-                    let veil=if self.system_dark{[48,41,40]}else{[251,248,246]};
-                    for p in comp.data_mut().as_chunks_mut::<4>().0 {
-                        for c in 0..3{p[c]=((u16::from(p[c])*5+veil[c]*3+4)/8) as u8;}
-                        p[3]=255;
-                    }
-                }else{gfx::blur_background(&mut comp,(5.0*dpi as f32).clamp(4.,10.));}
+                material::filter_strip(&mut comp, dpi as f32, self.cfg.dock_material == "frost", self.system_dark);
                 Some(comp)
             })() };
             if let Some(c) = fresh {

@@ -231,6 +231,8 @@ fn present_clipped(
 pub(super) struct Edge {
     pending: Option<Pending>,
     remaining: Option<(RECT, Region)>,
+    // Borrowed by the Dock in the very same submission, never an idle cache.
+    underlay: Option<(RECT, Patch)>,
     area: Option<RECT>,
     old: Option<Mask>,
     layer: Option<Hold>,
@@ -272,6 +274,7 @@ impl Edge {
         if let Some(full) = patch.as_ref().filter(|p| p.holes.is_empty()) {
             if let Some(layer) = present_pixels(target, clean, r, &full.image, copy) {
                 self.coverage = Some(area);
+                self.underlay = patch.map(|verified| (r, verified));
                 return Some(layer);
             }
         }
@@ -282,14 +285,25 @@ impl Edge {
             return None;
         }
         let partial = patch.as_ref().filter(|p| !p.holes.is_empty());
-        let (layer, remaining) =
-            present_mixed(target, r, &old, current, partial, copy).or_else(|| {
+        let (layer, remaining) = match present_mixed(target, r, &old, current, partial, copy) {
+            Some(result) => {
+                if partial.is_some() {
+                    self.underlay = patch.map(|verified| (r, verified));
+                }
+                result
+            }
+            None => {
                 partial?;
-                present_mixed(target, r, &old, current, None, copy)
-            })?;
+                present_mixed(target, r, &old, current, None, copy)?
+            }
+        };
         self.coverage = Some(if remaining.is_none() { area } else { clean });
         self.remaining = remaining.map(|live| (target, live));
         Some(layer)
+    }
+
+    pub(super) fn take_underlay(&mut self) -> Option<(RECT, Patch)> {
+        self.underlay.take()
     }
 
     pub(super) fn clip_live(&mut self, hwnd: HWND, screen: RECT, covered: RECT) {

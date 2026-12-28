@@ -15,10 +15,14 @@ impl Coverage {
         self.gaps.is_empty()
     }
 
+    pub fn overlaps(&self, bounds: RECT) -> bool {
+        self.gaps.iter().any(|g| intersect(g, &bounds).is_some())
+    }
+
     /// A layered window needs the pixels under it for alpha composition.
     pub fn admit(&mut self, bounds: RECT, opaque: bool) -> bool {
         if !opaque {
-            return self.gaps.iter().any(|g| intersect(g, &bounds).is_some());
+            return self.overlaps(bounds);
         }
         let mut visible = false;
         for i in (0..self.gaps.len()).rev() {

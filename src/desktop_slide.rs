@@ -134,6 +134,7 @@ struct Recovery {
     at:Instant,
     landing:Option<(Landing,RECT)>,
     fade:Option<Instant>,
+    resumed:bool,
 }
 impl Recovery {
     fn new()->Self{
@@ -144,7 +145,16 @@ impl Recovery {
                 .or_else(||all.first())?;
             Some((Landing::desktop(route.hwnd,route.pid),route.screen))
         });
-        Self{at,landing:target,fade:None}
+        Self{at,landing:target,fade:None,resumed:false}
+    }
+
+    // Begin resampling while the cover is still opaque. Explorer may
+    // activate another group member before it restores the expected one.
+    // Do not sample a different foreground on the way to a focus repair.
+    fn resume_glass(&mut self, visible_member:bool, intended:bool, reversing:bool)->bool{
+        if self.resumed || reversing || !visible_member || !intended && self.fade.is_none(){return false;}
+        self.resumed=true;
+        true
     }
 
     // Explorer may report activation before the first usable presentation.
@@ -553,8 +563,17 @@ pub fn frame<'a>(interrupted:bool,docks:impl Iterator<Item=&'a mut crate::dock::
             if !desktop {forget_trip();return;}
             if submission.presented() && (!f.outgoing_start ||
                 now.saturating_duration_since(f.began)>=Duration::from_millis(470)){
-                let masks=docks.filter_map(band::Mask::read).collect::<Vec<_>>();
-                for plane in &mut f.planes {plane.bridge_with(&masks,Hold::copy_screen);}
+                let mut docks=docks.collect::<Vec<_>>();
+                let masks=docks.iter_mut().filter_map(|d|band::Mask::read(d)).collect::<Vec<_>>();
+                for plane in &mut f.planes {
+                    plane.bridge_with(&masks,Hold::copy_screen);
+                    // The verified pre-restore strip already contains the
+                    // background and never our controls. Consume it here,
+                    // before presenting the shield, without another capture.
+                    if let Some((r,patch))=plane.edge.take_underlay() {
+                        for d in &mut docks {d.desktop_underlay(r,&patch.image,&patch.holes);}
+                    }
+                }
                 f.phase=Phase::Shield(Submission::mark());
             }
         }
@@ -569,7 +588,8 @@ pub fn frame<'a>(interrupted:bool,docks:impl Iterator<Item=&'a mut crate::dock::
         }
         Phase::Restoring(gate)=>{
             if f.again || f.input!=input_stamp(){FRONT.take();}
-            if !desktop && !foreground.is_invalid() && !participant(foreground) && now.saturating_duration_since(gate.at)>Duration::from_millis(110){
+            let member=!desktop && !foreground.is_invalid() && participant(foreground);
+            if !desktop && !foreground.is_invalid() && !member && now.saturating_duration_since(gate.at)>Duration::from_millis(110){
                 forget_trip();
                 return;
             }
@@ -578,12 +598,26 @@ pub fn frame<'a>(interrupted:bool,docks:impl Iterator<Item=&'a mut crate::dock::
                 FRONT.get().is_some_and(|c|!unsafe{IsIconic(c.hwnd)}.as_bool()){
                 restore_selection(f.input);
             }
+            let mut docks=docks;
+            if !gate.resumed && member {
+                let intended=FRONT.get().is_none_or(|c|c.hwnd==foreground);
+                let visible=unsafe{IsWindowVisible(foreground).as_bool() && !IsIconic(foreground).as_bool()};
+                if gate.resume_glass(visible,intended,f.again) {
+                    for d in docks.by_ref() {d.desktop_restoring();}
+                }
+            }
             match gate.alpha(now,desktop) {
                 Some(255)=>{}
                 Some(a)=>for p in &f.planes {p.fade(a);},
                 None=>{
                     forget_trip();
-                    if f.again && !desktop {drop(f);toggle();}
+                    if f.again && !desktop {
+                        // A queued reversal can span two flights without
+                        // an inactive tick. Re-arm a previously resumed Dock.
+                        drop(f);
+                        toggle();
+                        if active(){for d in docks {d.desktop_transition(true);}}
+                    }
                     return;
                 }
             }
@@ -656,6 +690,22 @@ fn slides_are_reversible_and_clear_each_monitor(){
 }
 
 #[test]
+fn first_eligible_foreground_resumes_glass_before_the_cover_fades(){
+    let now=Instant::now();
+    let gate=||Recovery{at:now,landing:None,fade:None,resumed:false};
+    let mut g=gate();
+    assert!(!g.resume_glass(false,true,false),"a missing window is not a colour source");
+    assert!(!g.resume_glass(true,false,false),"Explorer can briefly select the wrong client");
+    assert!(!g.resume_glass(true,true,true),"a queued reversal must stay frozen");
+    assert!(g.resume_glass(true,true,false));
+    assert_eq!(g.alpha(now+Duration::from_millis(10),false),Some(255));
+    assert!(!g.resume_glass(true,true,false),"no duplicate requests");
+    let mut other=gate();
+    assert_eq!(other.alpha(now+Duration::from_millis(135),false),Some(255));
+    assert!(other.resume_glass(true,false,false),"bounded fallback when focus is not repaired");
+}
+
+#[test]
 fn desktop_fade_has_a_clean_interval_and_a_deadline(){
     let ms=Duration::from_millis;
     for t in [0,22,129] {assert!(!begin_fade(ms(t),true));}
@@ -665,7 +715,7 @@ fn desktop_fade_has_a_clean_interval_and_a_deadline(){
     }
     assert!(begin_fade(ms(900),false));
     let now=Instant::now();
-    let mut gate=Recovery{at:now,landing:None,fade:None};
+    let mut gate=Recovery{at:now,landing:None,fade:None,resumed:false};
     for t in [45,125,220,650] {assert_eq!(gate.alpha(now+ms(t),true),Some(255));}
     assert_eq!(gate.alpha(now+ms(670),false),Some(255));
     let fades:Vec<_>=(0..92).map(|x|gate.alpha(now+ms(670+x),false).unwrap()).collect();

@@ -341,8 +341,56 @@ type Owner = (isize, u32);
 const SEED_TTL: Duration = Duration::from_millis(1200);
 const FIRST_FRAME: Duration = Duration::from_millis(400);
 const FADE_SECONDS: f64 = 0.120;
+// Run alongside the desktop cover, including the leading verified strip.
+const RESTORE_SECONDS: f64 = 0.092;
 const HOLD_SECONDS: f64 = 0.070;
 const MAX_FADE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct Slide {
+    pub region: RECT,
+    pub interrupted: bool,
+    pub seeded: bool,
+}
+
+// The return cover uses physical BGRA pixels, with holes in band-local
+// coordinates. Crop only the exact strip. An incomplete image must never
+// substitute a scaled, partially black or wallpaper-backed approximation.
+pub(super) fn verified_strip(region: RECT, band: RECT, image: &Pixmap, holes: &[RECT]) -> Option<Pixmap> {
+    let (w, h) = (band.right.checked_sub(band.left)?, band.bottom.checked_sub(band.top)?);
+    if (w, h) != (image.width() as i32, image.height() as i32)
+        || region.left < band.left || region.top < band.top
+        || region.right > band.right || region.bottom > band.bottom {
+        return None;
+    }
+    let r = tiny_skia::IntRect::from_ltrb(
+        region.left.checked_sub(band.left)?, region.top.checked_sub(band.top)?,
+        region.right.checked_sub(band.left)?, region.bottom.checked_sub(band.top)?,
+    )?;
+    if u64::from(r.width()) * u64::from(r.height()) > (MAX_FADE_BYTES / 4) as u64
+        || holes.iter().any(|q| q.left < 0 || q.top < 0 || q.right > w || q.bottom > h
+            || q.left >= q.right || q.top >= q.bottom
+            || (q.left < r.right() && q.right > r.left() && q.top < r.bottom() && q.bottom > r.top())) {
+        return None;
+    }
+    let strip = image.clone_rect(r)?;
+    strip.data().as_chunks::<4>().0.iter().all(|p| p[3] == 255).then_some(strip)
+}
+
+/// All glass inputs (opening, wallpaper, WGC and the return cover) share
+/// one colour transform. The input is already premultiplied BGRA.
+pub(super) fn filter_strip(comp: &mut Pixmap, dpi: f32, frost: bool, dark: bool) {
+    if frost {
+        crate::gfx::blur_background(comp, (29. * dpi).clamp(18., 58.));
+        let veil = if dark { [48, 41, 40] } else { [251, 248, 246] };
+        for p in comp.data_mut().as_chunks_mut::<4>().0 {
+            for c in 0..3 { p[c] = ((u16::from(p[c]) * 5 + veil[c] * 3 + 4) / 8) as u8; }
+            p[3] = 255;
+        }
+    } else {
+        crate::gfx::blur_background(comp, (5.0 * dpi).clamp(4., 10.));
+    }
+}
 
 struct Swatch {
     owner: Owner,
@@ -458,12 +506,20 @@ struct Handoff {
     live: Option<bool>,
     extended: bool,
     desktop_pending: bool,
+    restoring: bool,
 }
 
 impl Handoff {
     fn begin(&mut self, now: Instant, old: &Pixmap, new: &Pixmap, live: bool, active: bool) -> bool {
         let changed_source = self.live.replace(live).is_some_and(|prev| prev != live);
         let foreground = self.foreground.is_some_and(|t| now.saturating_duration_since(t) < SEED_TTL);
+        if self.restoring && !self.desktop_pending {
+            // Already blending to the verified cover or to the first WGC
+            // frame. Retarget in place without stretching the deadline on
+            // every subsequent activation / live frame in the same burst.
+            if active { return false; }
+            self.restoring = false;
+        }
         if self.desktop_pending {
             // A resumed capture can first republish the identical cached
             // image. Keep the permit for the real handoff, even if only a
@@ -476,6 +532,7 @@ impl Handoff {
                 self.extended = false;
                 return true;
             }
+            self.restoring = false;
         }
         // Both images are already blurred. Compare at most 96 distributed
         // pixels. Ignore alpha, conversion noise, cursors and small updates.
@@ -596,8 +653,32 @@ impl Reveal {
         if h.desktop_pending && h.foreground.is_some_and(|t| now.saturating_duration_since(t) < SEED_TTL) {
             return;
         }
+        if h.restoring && self.from.is_some() { return; }
         h.desktop_pending = false;
         h.foreground = Some(now);
+    }
+
+    /// A rapid second click must stop the *destination* of the previous
+    /// fade, not just the capture worker. Move the exact displayed strip to
+    /// the resting scene. Its revision, refraction and control lenses remain
+    /// valid. A queued but unpainted delivery belongs to the old epoch too.
+    pub fn freeze_for_slide(&mut self, scene: Option<&mut Scene>, generation: u64) -> bool {
+        let interrupted = scene.is_some_and(|s| {
+            let pending = s.1 != generation || self.waiting.is_some();
+            s.1 = generation;
+            if let Some(shown) = self.from.take().filter(|p| same_size(p, &s.3)) {
+                s.3 = shown;
+                return true;
+            }
+            pending
+        });
+        *self = Self { revision: self.revision, ..Self::default() };
+        interrupted
+    }
+
+    pub fn desktop_unsettled(&self) -> bool {
+        self.handoff.as_ref().is_some_and(|h| (h.restoring && self.active())
+            || (h.desktop_pending && h.foreground.is_some_and(|t| t.elapsed() < SEED_TTL)))
     }
 
     /// The Dock remained visible while Explorer replaced the background.
@@ -611,6 +692,18 @@ impl Reveal {
         let h = self.handoff.get_or_insert_with(Handoff::default);
         h.foreground = Some(now);
         h.desktop_pending = true;
+        h.restoring = false;
+    }
+
+    pub fn resume_restoring(&mut self, now: Instant) {
+        self.resume_after_slide(now);
+        if let Some(h) = &mut self.handoff { h.restoring = true; }
+    }
+
+    pub fn seed_restoring(&mut self, now: Instant, scene: &mut Scene, target: Pixmap) {
+        self.resume_restoring(now);
+        let prior = std::mem::replace(&mut scene.3, target);
+        self.accept(now, Some((scene.0, scene.1, scene.2, prior)), scene, true);
     }
 
     pub fn retains_strip(&self, scene: Option<&Scene>, motion: bool) -> bool {
@@ -711,13 +804,14 @@ impl Reveal {
             if let Some(h) = self.handoff.as_mut() {
                 h.live = Some(live);
                 h.desktop_pending = false;
+                h.restoring = false;
             }
         } else if let (Some(h), Some(previous)) = (self.handoff.as_mut(), old.as_ref()) {
             // Compare after HDR correction. Reuse the strip already on screen
             // (including a partially blended frame), never queue old targets.
             if h.begin(now, &previous.3, &new.3, live, self.from.is_some()) {
                 if self.from.is_none() { self.from = old.map(|s| s.3); }
-                self.remaining = FADE_SECONDS;
+                self.remaining = if h.restoring { RESTORE_SECONDS } else { FADE_SECONDS };
                 self.hold = 0.;
                 self.started = None;
                 self.revision = self.revision.wrapping_add(1);
@@ -798,6 +892,106 @@ mod reveal_tests {
         let mut pm = Pixmap::new(w, h).unwrap();
         pm.fill(tiny_skia::Color::from_rgba8(20, 20, 20, 255));
         (RECT { left: -(w as i32), top: 40, right: 0, bottom: 40 + h as i32 }, 1, 99, pm)
+    }
+
+    #[test]
+    fn verified_return_strip_uses_physical_pixels_and_band_local_holes() {
+        let band = RECT { left: -1603, top: -87, right: -1403, bottom: 73 };
+        let region = RECT { left: -1584, top: -72, right: -1422, bottom: 24 };
+        let mut image = Pixmap::new(200, 160).unwrap();
+        for (i, p) in image.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = [(i % 200) as u8, (i / 200) as u8, 211, 255];
+        }
+        let above = RECT { left: 19, top: 0, right: 181, bottom: 15 };
+        let strip = verified_strip(region, band, &image, &[above]).unwrap();
+        assert_eq!((strip.width(), strip.height()), (162, 96));
+        for (i, p) in strip.data().as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(*p, [(19 + i % 162) as u8, (15 + i / 162) as u8, 211, 255]);
+        }
+        let invalid = [
+            RECT { bottom: 16, ..above },
+            RECT { left: 180, top: 110, right: 181, bottom: 111 },
+            RECT { left: -1, ..above },
+            RECT { top: 15, ..above },
+        ];
+        for hole in invalid { assert!(verified_strip(region, band, &image, &[hole]).is_none()); }
+        for outside in [
+            RECT { left: band.left - 1, ..region },
+            RECT { bottom: band.bottom + 1, ..region },
+            RECT { right: region.left, ..region },
+            RECT { top: i32::MIN, ..region },
+        ] { assert!(verified_strip(outside, band, &image, &[]).is_none()); }
+        for wrong in [RECT { left: band.left - 1, ..band }, RECT { bottom: i32::MAX, ..band }] {
+            assert!(verified_strip(region, wrong, &image, &[]).is_none());
+        }
+        image.data_mut()[(110 * 200 + 180) * 4 + 3] = 254;
+        assert!(verified_strip(region, band, &image, &[]).is_none());
+    }
+
+    #[test]
+    fn desktop_restore_has_one_deadline_through_repeated_activation_and_capture() {
+        let start = Instant::now();
+        for hz in [60., 90., 120., 144., 165., 240.] {
+            for seeded in [false, true] {
+                let mut state = Reveal::default();
+                let mut shown = scene(16);
+                let addr = shown.3.data().as_ptr();
+                if seeded {
+                    state.seed_restoring(start, &mut shown, scene(214).3);
+                } else {
+                    state.resume_restoring(start);
+                    let mut next = scene(214);
+                    state.replace_for(start, Some(shown), &mut next, true, || (5, 11));
+                    shown = next;
+                }
+                assert_eq!(state.scene(&shown.3).data().as_ptr(), addr);
+                let mut level = 16u8;
+                let mut frames = 0;
+                while state.active() {
+                    let now = start + Duration::from_secs_f64(frames as f64 / hz);
+                    state.foreground(now);
+                    let mut next = scene(if frames % 2 == 0 { 243 } else { 219 });
+                    state.replace_for(now, Some(shown), &mut next, true, || (5, 11));
+                    shown = next;
+                    assert_eq!(state.scene(&shown.3).data().as_ptr(), addr);
+                    state.advance(1. / hz, Some(&shown.3));
+                    let current = state.scene(&shown.3).data()[0];
+                    let goal = shown.3.data()[0];
+                    // The incoming video alternates between two tones.
+                    // Always advance towards the latest one, never overshoot.
+                    assert!((level.min(goal)..=level.max(goal)).contains(&current));
+                    assert!(current.abs_diff(level) <= 58);
+                    level = current;
+                    frames += 1;
+                    assert!(frames <= 24, "a stream of frames must never keep a restore alive");
+                }
+                assert_eq!(level, shown.3.data()[0]);
+                assert!((frames as f64 / hz - RESTORE_SECONDS).abs() < 1. / hz + 1e-6);
+                assert!(!state.desktop_unsettled());
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_restore_freezes_each_reversal_and_releases_the_old_target() {
+        let start = Instant::now();
+        let mut state = Reveal::default();
+        let mut shown = scene(222);
+        let addr = shown.3.data().as_ptr();
+        for cycle in 1..=32 {
+            let now = start + Duration::from_millis(cycle * 10);
+            state.seed_restoring(now, &mut shown, scene(if cycle % 2 == 0 { 240 } else { 18 }).3);
+            for _ in 0..cycle % 10 { state.advance(1. / 120., Some(&shown.3)); }
+            let level = state.scene(&shown.3).data()[0];
+            let key = state.generation(cycle);
+            assert!(state.freeze_for_slide(Some(&mut shown), cycle));
+            assert_eq!(shown.1, cycle);
+            assert_eq!(shown.3.data().as_ptr(), addr);
+            for _ in 0..20 { state.advance(1. / 120., Some(&shown.3)); }
+            assert_eq!(shown.3.data()[0], level);
+            assert_eq!(state.generation(cycle), key);
+            assert!(!state.needs_scene() && !state.desktop_unsettled());
+        }
     }
 
     #[test]

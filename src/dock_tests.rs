@@ -1471,6 +1471,117 @@ fn desktop_slide_holds_one_plate_then_resumes_live_glass_without_a_stale_frame()
 }
 
 #[test]
+#[ignore = "private desktop and synthetic strips, no screen sampling"]
+fn desktop_slide_reversal_keeps_the_displayed_material_even_with_queued_pixels() {
+    with_dock_window(|hwnd| {
+        let mut d = opening_dock(hwnd, 1.25);
+        d.cfg.snow = false;
+        d.cfg.auto_hide = false;
+        d.desktop_transition(true);
+        opening_step(&mut d, (-200., -200.));
+        d.hide = 0.;
+        d.desktop_transition(false);
+        let bottom = d.win_h - d.bottom_gap();
+        let paint = |d: &mut Dock| d.render(bottom - d.plate_h(), bottom);
+        let advance = |d: &mut Dock| d.reveal_glass.advance(1. / 120., d.behind.as_ref().map(|s| &s.3));
+        let publish = |d: &mut Dock, row: fn(i32) -> u8| {
+            d.backdrop.as_ref().unwrap().publish_test_rows(row);
+            d.handle(DockEv::BackdropReady);
+        };
+        publish(&mut d, |_| 228);
+        paint(&mut d);
+        for _ in 0..20 { advance(&mut d); }
+        paint(&mut d);
+        assert_eq!(d.behind.as_ref().unwrap().3.data()[0], 228);
+
+        // A late first trip starts fading to a dark wallpaper. The second
+        // click lands mid-fade, after another delivery but before its paint.
+        d.desktop_transition(true);
+        d.desktop_transition(false);
+        publish(&mut d, |_| 12);
+        paint(&mut d);
+        for _ in 0..4 { advance(&mut d); }
+        paint(&mut d);
+        let shown = d.reveal_glass.scene(&d.behind.as_ref().unwrap().3);
+        let addr = shown.data().as_ptr();
+        let level = shown.data()[0];
+        assert!((120..194).contains(&level));
+        publish(&mut d, |_| 3);
+        d.desktop_transition(true);
+        for hide in [0., 0.22, 0.68, 0.44, 0.12, 0.] {
+            d.hide = hide;
+            advance(&mut d);
+            paint(&mut d);
+            let shown = d.reveal_glass.scene(&d.behind.as_ref().unwrap().3);
+            assert_eq!(shown.data()[0], level, "old target advanced during reversal");
+            assert_eq!(shown.data().as_ptr(), addr, "the visible allocation should move, not be copied");
+            assert!(!d.reveal_glass.active(), "a frozen plate must not keep the frame loop alive");
+        }
+        assert!(!d.bd_timer);
+
+        // Restart the worker before the end of the return cover. A frame
+        // queued between repeated foreground events must survive the latter.
+        d.desktop_restoring();
+        d.backdrop.as_ref().unwrap().publish_test_rows(|_| 229);
+        d.desktop_restoring();
+        d.desktop_transition(false);
+        d.handle(DockEv::BackdropReady);
+        paint(&mut d);
+        assert_eq!(d.behind.as_ref().unwrap().3.data()[0], 229);
+        assert_eq!(d.reveal_glass.scene(&d.behind.as_ref().unwrap().3).data()[0], level);
+        for _ in 0..12 { advance(&mut d); }
+        assert!(!d.reveal_glass.active());
+        assert!(!d.bd_timer);
+    });
+}
+
+#[test]
+#[ignore = "private desktop and synthetic colour bands, no live captures"]
+fn desktop_slide_verified_cover_matches_live_colour_and_hands_off_once() {
+    with_dock_window(|hwnd| {
+        for (scale, style, dark) in [(1.25, "glass", false), (1.5, "frost", true)] {
+            let mut d = opening_dock(hwnd, scale);
+            d.cfg.auto_hide = false;
+            d.cfg.snow = false;
+            d.cfg.dock_material = style.into();
+            d.system_dark = dark;
+            d.desktop_transition(true);
+            opening_step(&mut d, (-200., -200.));
+            d.hide = 0.;
+            let region = d.behind.as_ref().unwrap().0;
+            let band = RECT { left: region.left - 4, top: region.top - 6, right: region.right, bottom: region.bottom };
+            let mut image = Pixmap::new((band.right - band.left) as u32, (band.bottom - band.top) as u32).unwrap();
+            let tint = Color::from_rgba8(221, 132, 27, 255);
+            image.fill(tint);
+            let ptr = d.behind.as_ref().unwrap().3.data().as_ptr();
+            let hole = RECT { left: 1, top: 0, right: 5, bottom: 7 };
+            d.desktop_underlay(band, &image, &[hole]);
+            assert!(!d.reveal_glass.active(), "a single missing pixel vetoes an underlay");
+            d.desktop_underlay(band, &image, &[RECT { right: 4, ..hole }]);
+            assert!(d.reveal_glass.active());
+            let seed = d.behind.as_ref().unwrap().3.clone();
+            assert_eq!(d.reveal_glass.scene(&seed).data().as_ptr(), ptr);
+            assert!(seed.data()[0] > seed.data()[1] && seed.data()[1] > seed.data()[2]);
+            image.fill(Color::BLACK);
+            d.desktop_underlay(band, &image, &[]);
+            assert!(seed.data() == d.behind.as_ref().unwrap().3.data());
+            for _ in 0..6 { d.reveal_glass.advance(1. / 120., Some(&seed)); }
+            d.desktop_restoring();
+            d.backdrop.as_ref().unwrap().publish_test_strip(tint);
+            d.desktop_restoring();
+            d.handle(DockEv::BackdropReady);
+            let bottom = d.win_h - d.bottom_gap();
+            d.render(bottom - d.plate_h(), bottom);
+            assert!(seed.data() == d.behind.as_ref().unwrap().3.data(), "return cover and WGC differ");
+            for _ in 0..6 { d.reveal_glass.advance(1. / 120., Some(&seed)); }
+            assert!(!d.reveal_glass.active(), "WGC restarted the cover fade");
+            d.desktop_transition(false);
+            assert!(!d.bd_timer);
+        }
+    });
+}
+
+#[test]
 #[ignore="synthetic WGC input and private desktop"]
 fn opening_keeps_scene_while_idle_and_honours_only_the_requested_opacity() {
     with_dock_window(|hwnd| {
