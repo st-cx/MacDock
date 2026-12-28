@@ -2059,7 +2059,7 @@ impl Dock {
         let now = gfx::wallpaper_on(Some(self.display.rect), 240, fh);
         let changed = now.as_ref().map(|p| p.data()) != self.frost.as_ref().map(|p| p.data());
         if changed {
-            self.load_frost();
+            self.install_frost(now);
         }
         changed
     }
@@ -2074,18 +2074,13 @@ impl Dock {
         // 240 px wide: light enough blur that the wallpaper still reads through the glass, as on macOS
         let fh = (240.0 * self.screen_h / self.screen_w).round().max(1.0) as u32;
         let frost = gfx::wallpaper_on(Some(self.display.rect), 240, fh);
+        self.install_frost(frost);
+    }
+
+    fn install_frost(&mut self, frost: Option<Pixmap>) {
         let gw = (self.screen_w * self.dpi / 2.0).round().max(1.0) as u32;
         let gh = (self.screen_h * self.dpi / 2.0).round().max(1.0) as u32;
-        let Some(mut glass) = gfx::wallpaper_on(Some(self.display.rect), gw, gh) else {
-            // Keep the last good pair while Explorer is restarting.
-            if self.glass.is_none() && frost.is_some() {
-                self.frost = frost;
-                self.drawn.clear();
-                self.wake();
-            }
-            return;
-        };
-        // Keep original sampling density, discard the rest of the monitor after cropping.
+        // Keep original sampling density, read only the strip needed by glass.
         let sx=(self.screen_w*self.dpi) as f32/gw as f32;
         let sy=(self.screen_h*self.dpi) as f32/gh as f32;
         let band=((self.plate_h()+self.bottom_gap()+96.).max(240.)*self.dpi/2.).ceil() as u32;
@@ -2094,16 +2089,17 @@ impl Dock {
             DockEdge::Left=>(0,0,gw.min(band),gh),
             DockEdge::Right=>(gw.saturating_sub(band),0,gw.min(band),gh),
         };
-        self.glass_map=(sx,sy,0.,0.);
-        if let Some(mut crop)=Pixmap::new(w,h) {
-            let span=w as usize*4;
-            for (j,row) in crop.data_mut().chunks_exact_mut(span).enumerate() {
-                let pos=((j+y as usize)*gw as usize+x as usize)*4;
-                row.copy_from_slice(&glass.data()[pos..pos+span]);
+        let rect=tiny_skia::IntRect::from_xywh(x as i32,y as i32,w,h);
+        let Some(mut glass) = rect.and_then(|r| gfx::wallpaper_strip(self.display.rect,(gw,gh),r)) else {
+            // Keep the last good pair while Explorer is restarting.
+            if self.glass.is_none() && frost.is_some() {
+                self.frost = frost;
+                self.drawn.clear();
+                self.wake();
             }
-            glass=crop;
-            self.glass_map=(sx,sy,x as f32*sx,y as f32*sy);
-        }
+            return;
+        };
+        self.glass_map=(sx,sy,x as f32*sx,y as f32*sy);
         gfx::blur_background(&mut glass, 1.0);
         self.reveal_glass = Default::default();
         self.glass = Some(glass);

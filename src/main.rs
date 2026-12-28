@@ -852,7 +852,8 @@ impl App {
                 // The periodic desktop render can stall the entire animation.
                 // Leave explicit wallpaper changes alone.
                 if matches!(de, DockEv::WallpaperCheck) {
-                    if source == self.dock.hwnd && !desktop_slide::active() && self.fly.is_none() && !self.genie.as_ref().is_some_and(|g| g.busy()) {
+                    if source == self.dock.hwnd && self.fly.is_none() && !self.defer_scans()
+                        && !overview::awake() && !switcher::active() && !flyout::fading() {
                         let sig = gfx::wallpaper_sig();
                         gfx::wallpaper_probe(|| {
                             self.dock.check_wallpaper(sig);

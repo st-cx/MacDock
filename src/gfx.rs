@@ -357,15 +357,18 @@ pub fn wallpaper(fw: u32, fh: u32) -> Option<Pixmap> {
 
 /// Clip before conversion. Independent tiles should never each decode a monitor-sized bitmap.
 pub fn widget_wallpaper((x, y): (i32, i32), w: u32, h: u32) -> Option<Pixmap> {
-    if let Some((src, at)) = desktop_shot() {
+    let shot=desktop_shot();
+    if let Some((src, at)) = &shot {
         let r = RECT { left: x - at.left, top: y - at.top, right: x - at.left + w as i32, bottom: y - at.top + h as i32 };
-        if let Some(p) = fill_from(&src, Some(wall_crop(r,at)), w, h).filter(|p| has_rgb(p.data())) { return Some(p); }
+        if let Some(p) = fill_from(src, Some(wall_crop(r,*at)), w, h).filter(|p| has_rgb(p.data())) { return Some(p); }
     }
-    let mon = crate::display::at_point(windows::Win32::Foundation::POINT { x: x + 48, y: y + 48 }).rect;
+    let mon = crate::display::at_point(windows::Win32::Foundation::POINT { x: x.saturating_add(48), y: y.saturating_add(48) }).rect;
     let mut out = Pixmap::new(w, h)?;
     out.fill(tiny_skia::Color::from_rgba8(0x40, 0x30, 0x28, 0xFF));
-    if let Some(full) = wallpaper_on(Some(mon), (mon.right-mon.left) as u32, (mon.bottom-mon.top) as u32) {
-        out.draw_pixmap(mon.left-x, mon.top-y, full.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+    if let Some((area, (dx,dy)))=wall_fit::Output::widget(mon,(x,y),(w,h)) {
+        if let Some(part)=wallpaper_source(mon,area,shot) {
+            out.draw_pixmap(dx,dy,part.as_ref(),&tiny_skia::PixmapPaint::default(),tiny_skia::Transform::identity(),None);
+        }
     }
     Some(out)
 }
@@ -375,18 +378,34 @@ pub fn widget_wallpaper((x, y): (i32, i32), w: u32, h: u32) -> Option<Pixmap> {
 /// a slideshow, Spotlight, a solid colour, a different picture per monitor, or a live wallpaper app hosted under it.
 /// If that fails, the wallpaper file is read as before.
 pub fn wallpaper_on(mon: Option<RECT>, fw: u32, fh: u32) -> Option<Pixmap> {
+    wallpaper_region(mon, wall_fit::Output::full(fw, fh)?)
+}
+
+mod wall_fit;
+
+/// Preserve the full monitor's fill transform, but only materialize the
+/// part behind this edge. Coordinates are in the fitted output image.
+pub(crate) fn wallpaper_strip(mon: RECT, size: (u32, u32), clip: tiny_skia::IntRect) -> Option<Pixmap> {
+    wallpaper_region(Some(mon), wall_fit::Output::part(size, clip)?)
+}
+
+fn wallpaper_region(mon: Option<RECT>, out: wall_fit::Output) -> Option<Pixmap> {
     let mon = mon.unwrap_or_else(|| crate::display::Display::primary().rect);
-    if let Some(p) = desktop_shot().and_then(|(src, at)| {
+    wallpaper_source(mon, out, desktop_shot())
+}
+
+fn wallpaper_source(mon: RECT, out: wall_fit::Output, shot: Option<(IWICBitmapSource,RECT)>) -> Option<Pixmap> {
+    if let Some(p) = shot.and_then(|(src, at)| {
         let r = RECT { left: mon.left - at.left, top: mon.top - at.top, right: mon.right - at.left, bottom: mon.bottom - at.top };
         // PrintWindow may succeed with a blank monitor. Check each crop
         // separately; the file/solid fallback can still supply real black.
-        fill_from(&src, Some(wall_crop(r,at)), fw, fh).filter(|p| has_rgb(p.data()))
+        out.read(&src, Some(wall_crop(r,at)), true)
     }) {
         return Some(p);
     }
     let path = spi_wallpaper()?;
     if path.is_empty() {
-        return solid_background(fw, fh);
+        return solid_background(out.rect.width(), out.rect.height());
     }
     let path = if std::path::Path::new(&path).is_file() {
         path
@@ -399,7 +418,7 @@ pub fn wallpaper_on(mon: Option<RECT>, fw: u32, fh: u32) -> Option<Pixmap> {
         let wp = wide(&path);
         let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = dec.GetFrame(0).ok()?;
-        fill_from(&frame.cast().ok()?, None, fw, fh)
+        out.read(&frame.cast().ok()?, None, false)
     }
 }
 
@@ -416,7 +435,7 @@ pub fn wallpaper_sig() -> u64 {
             let mut v: Vec<_> = rd
                 .flatten()
                 .filter(|e| e.file_name().to_string_lossy().starts_with("Transcoded"))
-                .filter_map(|e| Some((e.file_name(), e.metadata().ok()?.len(), e.metadata().ok()?.modified().ok()?)))
+                .filter_map(|e| { let metadata=e.metadata().ok()?; Some((e.file_name(), metadata.len(), metadata.modified().ok()?)) })
                 .collect();
             v.sort();
             v.hash(&mut h);
@@ -654,38 +673,7 @@ fn spi_wallpaper() -> Option<String> {
 /// `src` (cut to `crop` first, if given), "fill" fitted (scaled to cover, centre cut) to `fw` x `fh` with WIC's
 /// Fant filter, which averages every source pixel: a smooth blur when shrinking hard.
 fn fill_from(src: &IWICBitmapSource, crop: Option<RECT>, fw: u32, fh: u32) -> Option<Pixmap> {
-    unsafe {
-        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let src: IWICBitmapSource = match crop {
-            Some(c) => {
-                let (mut sw, mut sh) = (0u32, 0u32);
-                src.GetSize(&mut sw, &mut sh).ok()?;
-                let x = c.left.clamp(0, sw as i32);
-                let y = c.top.clamp(0, sh as i32);
-                let r = WICRect { X: x, Y: y, Width: c.right.clamp(x, sw as i32) - x, Height: c.bottom.clamp(y, sh as i32) - y };
-                if r.Width < 1 || r.Height < 1 {
-                    return None;
-                }
-                let cl = f.CreateBitmapClipper().ok()?;
-                cl.Initialize(src, &r).ok()?;
-                cl.cast().ok()?
-            }
-            None => src.clone(),
-        };
-        let (mut w, mut h) = (0u32, 0u32);
-        src.GetSize(&mut w, &mut h).ok()?;
-        let s = (fw as f64 / w as f64).max(fh as f64 / h as f64);
-        let dw = ((w as f64 * s).ceil() as u32).max(fw);
-        let dh = ((h as f64 * s).ceil() as u32).max(fh);
-        let sc = f.CreateBitmapScaler().ok()?;
-        sc.Initialize(&src, dw, dh, WICBitmapInterpolationModeFant).ok()?;
-        let cv = f.CreateFormatConverter().ok()?;
-        cv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        let rc = WICRect { X: ((dw - fw) / 2) as i32, Y: ((dh - fh) / 2) as i32, Width: fw as i32, Height: fh as i32 };
-        let mut v = vec![0u8; (fw * fh * 4) as usize];
-        cv.CopyPixels(&rc, fw * 4, &mut v).ok()?;
-        Pixmap::from_vec(v, IntSize::from_wh(fw, fh)?)
-    }
+    wall_fit::Output::full(fw,fh)?.read(src,crop,false)
 }
 
 /// Text style for [`text_ex`].
