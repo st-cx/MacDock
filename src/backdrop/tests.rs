@@ -39,6 +39,43 @@ fn captures() -> (SharedDevice, Captures) {
 }
 
 #[test]
+fn mapped_glass_handles_pitch_alpha_and_every_changed_row() {
+    assert!(read_rows(0, 9, None, |_| panic!()).is_none());
+    assert!(read_rows(1, 0, None, |_| panic!()).is_none());
+    let (w, h, pitch) = (13, 17, 64);
+    let mut bytes = vec![77; pitch * h];
+    let load = |bytes: &[u8], previous: Option<&Pixmap>| {
+        read_rows(w as u32, h as u32, previous, |y| &bytes[y * pitch..][..w * 4])
+            .unwrap().normalize(previous)
+    };
+    for (raw, expected) in [
+        ([2, 3, 4, 200], [2, 3, 4, 200]),
+        ([0, 0, 0, 0], [0, 0, 0, 0]),
+        ([0, 0, 0, 255], [0, 0, 0, 150]),
+        ([0, 0, 0, 72], [0, 0, 0, 72]),
+        ([1, 0, 0, 0], [1, 0, 0, 255]),
+    ] {
+        for line in bytes.chunks_exact_mut(pitch) {
+            line[..w * 4].as_chunks_mut::<4>().0.fill(raw);
+        }
+        let StripRead::Pixels(image) = load(&bytes, None) else { panic!() };
+        assert!(image.data().as_chunks::<4>().0.iter().all(|p| *p == expected));
+        for line in bytes.chunks_exact_mut(pitch) { line[w * 4..].fill(29); }
+        assert!(matches!(load(&bytes, Some(&image)), StripRead::Unchanged));
+        let rotated = Pixmap::new(h as u32, w as u32).unwrap();
+        assert!(matches!(load(&bytes, Some(&rotated)), StripRead::Pixels(_)));
+        for row in 0..h {
+            let offset = row * pitch + (w - 1) * 4;
+            bytes[offset] ^= 1;
+            let StripRead::Pixels(actual) = load(&bytes, Some(&image)) else { panic!() };
+            let StripRead::Pixels(reference) = load(&bytes, None) else { panic!() };
+            assert!(actual.data() == reference.data());
+            bytes[offset] ^= 1;
+        }
+    }
+}
+
+#[test]
 #[ignore = "private desktop, synthetic D3D source only"]
 fn isolated_static_move_crop_gpu() {
     let _desktop = crate::desktop_tests::Desktop::isolated();
@@ -90,7 +127,12 @@ fn isolated_static_move_crop_gpu() {
         let (screen, src) = coverage::crop(bounds, strip, (w, h)).unwrap();
         assert_eq!(screen, strip);
         c.copy_strip(&tex, src).unwrap();
-        let pm = c.read(src).unwrap();
+        if i == 0 {
+            assert!(c.read(RECT::default(), None).is_none());
+            assert!(c.read(RECT { left: i32::MIN, ..src }, None).is_none());
+        }
+        let StripRead::Pixels(pm) = c.read(src, None).unwrap() else { panic!() };
+        assert!(matches!(c.read(src, Some(&pm)), Some(StripRead::Unchanged)));
         for (n, p) in pm.data().as_chunks::<4>().0.iter().enumerate() {
             let (dx, dy) = (n % 1600, n / 1600);
             assert_eq!(

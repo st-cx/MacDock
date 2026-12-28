@@ -1320,6 +1320,83 @@ fn opening_step(d: &mut Dock, at: (f64, f64)) {
 #[path = "dock/pacing.rs"] mod pacing;
 
 #[test]
+#[ignore = "private desktop, synthetic glass and Dock controls"]
+fn desktop_slide_holds_one_plate_then_resumes_live_glass_without_a_stale_frame() {
+    with_dock_window(|hwnd| {
+        let mut d = opening_dock(hwnd, 1.25);
+        d.cfg.snow = false;
+        d.cfg.magnify = 1.;
+        d.cfg.auto_hide = false;
+        d.desktop_transition(true);
+        opening_step(&mut d, (-200., -200.));
+        let bottom = d.win_h - d.bottom_gap();
+        let paint = |d: &mut Dock| d.render(bottom - d.plate_h(), bottom);
+        let region = d.behind.as_ref().unwrap().0;
+        let scene = d.behind.as_ref().unwrap().3.data().as_ptr();
+        assert_ne!(region, RECT::default());
+        for hide in [0.75, 0.6, 0.5, 0.25, 0.4, 0.1, 0.] {
+            d.hide = hide;
+            d.handle(DockEv::BackdropRecheck);
+            paint(&mut d);
+            assert_eq!(d.behind.as_ref().unwrap().3.data().as_ptr(), scene, "re-blurred while paused");
+            assert_eq!(d.backdrop.as_ref().unwrap().region(), RECT::default());
+        }
+        d.desktop_transition(false);
+        assert_eq!(d.backdrop.as_ref().unwrap().region(), region);
+        d.backdrop.as_ref().unwrap().publish_test_rows(|_| 16);
+        d.handle(DockEv::BackdropReady);
+        paint(&mut d);
+        for _ in 0..24 { d.reveal_glass.advance(1./120., d.behind.as_ref().map(|s| &s.3)); }
+        paint(&mut d);
+        assert!(!d.reveal_glass.active());
+        assert_eq!(d.behind.as_ref().unwrap().3.data()[0], 16);
+        let before = d.surface.as_mut().unwrap().bytes().to_vec();
+        let version = d.backdrop_gen;
+        d.bd_due = (true, true);
+        d.bd_timer = true;
+        d.desktop_transition(true);
+        d.backdrop.as_ref().unwrap().publish_test_rows(|_| 250);
+        for _ in 0..100 {
+            d.desktop_transition(true);
+            for ev in [DockEv::BackdropFirst, DockEv::Backdrop(false), DockEv::Backdrop(true),
+                DockEv::BackdropTick, DockEv::BackdropReady, DockEv::BackdropRecheck] {
+                d.handle(ev);
+            }
+        }
+        assert_eq!(d.bd_due, (false, false));
+        assert!(!d.bd_timer);
+        assert_eq!(d.backdrop_gen, version);
+        d.desktop_transition(false);
+        d.desktop_transition(false);
+        d.handle(DockEv::BackdropReady);
+        assert_eq!(d.backdrop_gen, version);
+        assert_eq!(d.backdrop.as_ref().unwrap().covering(region).unwrap().data()[0], 16);
+        d.drawn.clear();
+        paint(&mut d);
+        assert!(d.surface.as_mut().unwrap().bytes() == before, "the whole Dock must keep its colours");
+        d.reveal_glass.foreground(Instant::now());
+        d.backdrop.as_ref().unwrap().publish_test_rows(|_| 228);
+        d.handle(DockEv::BackdropReady);
+        paint(&mut d);
+        assert!(d.reveal_glass.active());
+        assert_eq!(d.behind.as_ref().unwrap().3.data()[0], 228);
+        d.desktop_transition(true);
+        d.hide = 1.;
+        d.clear_offscreen_surfaces();
+        d.desktop_transition(false);
+        assert_eq!(d.backdrop.as_ref().unwrap().region(), RECT::default());
+        assert!(!d.reveal_glass.needs_scene());
+        d.fullscreen = true;
+        d.cfg.fullscreen_reveal = true;
+        d.hide = 0.;
+        d.desktop_transition(true);
+        paint(&mut d);
+        d.desktop_transition(false);
+        assert_eq!(d.backdrop.as_ref().unwrap().region(), region, "visible full-screen reveal");
+    });
+}
+
+#[test]
 #[ignore="synthetic WGC input and private desktop"]
 fn opening_keeps_scene_while_idle_and_honours_only_the_requested_opacity() {
     with_dock_window(|hwnd| {

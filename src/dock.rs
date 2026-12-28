@@ -1191,6 +1191,7 @@ pub struct Dock {
     bd_due: (bool, bool), // backdrop events waiting for the next allowed repaint: (frames, layout)
     bd_last: f64,
     bd_timer: bool,
+    bd_slide: Option<RECT>, // during Show Desktop, only remember the last requested strip
     wall_strip: Option<(windows::Win32::Foundation::RECT, usize, Pixmap)>, // the wallpaper under the plate, scaled once
     over: Option<Pixmap>, // icons, rim, labels: everything drawn over the glass
     reveal_glass: material::Reveal,
@@ -1605,7 +1606,7 @@ impl Dock {
         let now = Instant::now();
         Dock {
             hwnd, cfg, display, profile:Profile::load(display),size_wheel:0, library_launch:None, arrivals:Default::default(), config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
-            win_w: 1.0, win_h: 1.0, items: Vec::new(), pages:Default::default(), drag_page:0, icons: HashMap::new(), surface: None, drawn: Vec::new(), next_frame: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop, backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, reveal_glass: Default::default(), outlines: Default::default(), glass_layer: None, over: None, wall_strip: None,
+            win_w: 1.0, win_h: 1.0, items: Vec::new(), pages:Default::default(), drag_page:0, icons: HashMap::new(), surface: None, drawn: Vec::new(), next_frame: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop, backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, bd_slide: None, behind: None, reveal_glass: Default::default(), outlines: Default::default(), glass_layer: None, over: None, wall_strip: None,
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, resting_pointer:None, plate_left: 0.0, focus_shift: 0.0, focus_velocity: 0., sweep_from: None, tracking_time:0., label_hold:0., glint: None, glint_velocity:0., glint_power:0., corner: None,
             plate_w: 0.0, seps: Vec::new(), groups: Default::default(), running_now: HashMap::new(), clock: now, last_t: 0.0, last_paint: now, awake: false, rest_until:None, press_cache:None, badge_queue:Vec::new(), hidden: false,
             fullscreen: false, full_owner: None, covered:false, fs_edge_since: None,
@@ -1804,6 +1805,7 @@ impl Dock {
             // Drop both the worker and its window hooks when live glass is off.
             self.backdrop=if material::capture(&self.cfg) {crate::backdrop::Backdrop::new(self.hwnd,self.main_dock())} else {None};
             self.bd_due=(false,false);
+            if let Some(r) = &mut self.bd_slide { *r = RECT::default(); }
             self.behind = None;
             self.backdrop_gen += 1;
             self.drawn.clear();
@@ -3761,6 +3763,7 @@ impl Dock {
         }
         self.press_cache=None;
         self.snow_clock(false);
+        if let Some(r) = &mut self.bd_slide { *r = RECT::default(); }
         if let Some(b) = self.backdrop.as_mut() {
             if b.region() != RECT::default() || b.has_pixels() {
                 b.clear();
@@ -3778,6 +3781,39 @@ impl Dock {
         self.label = None;
     }
 
+    /// Explorer exposes intermediate layouts while moving an entire stack.
+    /// Keep the last material (and its existing fade) and sample once at the
+    /// end, including interrupted/reversed trips. No polling timer is needed.
+    pub(crate) fn desktop_transition(&mut self, active: bool) {
+        if active {
+            if self.bd_slide.is_some() { return; }
+            self.bd_slide = Some(self.backdrop.as_ref().map(|b| b.region()).unwrap_or_default());
+            unsafe {
+                if self.bd_timer { let _ = KillTimer(self.hwnd, TIMER_BACKDROP); }
+                let _ = KillTimer(self.hwnd, TIMER_BACKDROP_RECHECK);
+            }
+            self.bd_timer = false;
+            self.bd_due = (false, false);
+            return;
+        }
+
+        let Some(region) = self.bd_slide.take() else { return; };
+        let Some(b) = self.backdrop.as_mut() else { return; };
+        // Acknowledge both notification producers even if the Dock hid
+        // during the slide. Otherwise the next reveal could miss frames.
+        b.handled(true);
+        b.handled(false);
+        if self.hidden || self.hide >= 1. || region == RECT::default() { return; }
+        // A user can reveal the Dock over a full-screen browser. As in
+        // normal rendering, Backdrop::update still excludes protected games.
+        if self.fullscreen && !self.cfg.fullscreen_reveal { return; }
+        self.bd_last = self.clock.elapsed().as_secs_f64();
+        if b.resume_after_slide(region) {
+            self.backdrop_gen += 1;
+            self.wake();
+        }
+    }
+
     /// Take in what changed behind the plate; repaint only when the strip under it really changed.
     fn backdrop_tick(&mut self) {
         let (frames, layout) = std::mem::take(&mut self.bd_due);
@@ -3790,12 +3826,6 @@ impl Dock {
         if self.hidden || self.hide >= 1.0 || b.region() == RECT::default() { return; }
         if layout {
             unsafe { SetTimer(self.hwnd, TIMER_BACKDROP_RECHECK, 100, None) };
-        }
-        // Explorer briefly uncovers unrelated windows while changing Z order.
-        // Never create GPU capture sessions for these intermediate layouts.
-        if crate::desktop_slide::active() && !b.has_pixels() {
-            unsafe {SetTimer(self.hwnd,TIMER_BACKDROP_RECHECK,180,None);}
-            return;
         }
         let ch = b.update(b.region());
         if ch {
@@ -4722,23 +4752,18 @@ impl Dock {
                 bottom: (rb * dpi).ceil() as i32,
             };
             let glass_id = self.glass.as_ref().map_or(0, |g| g.data().as_ptr() as usize);
+            if let Some(last) = &mut self.bd_slide { *last = region; }
             let cached = self.behind.as_ref().is_some_and(|c| c.0 == region && c.1 == self.backdrop_gen && c.2 == glass_id)
-                && self.backdrop.as_ref().filter(|_| self.cfg.live_glass).is_none_or(|b| b.region() == region);
+                && (self.bd_slide.is_some() || self.backdrop.as_ref().filter(|_| self.cfg.live_glass).is_none_or(|b| b.region() == region));
             let old_scene=if cached {None}else{self.behind.take()};
             let fresh = if cached { None } else { (|| {
                 let live = self.cfg.live_glass && !self.hidden && self.hide < 1.0;
                 let mut source = self.backdrop.as_mut().filter(|_| live);
                 let mut image = None;
                 if let Some(b) = source.as_deref_mut() {
-                    if self.bitmap_clear && !self.fullscreen && !crate::desktop_slide::active() {
-                        self.reveal_glass.prime(b,region);
-                    }
-                    if region != b.region() {
-                        if crate::desktop_slide::active() && !b.has_pixels() {
-                            unsafe {SetTimer(self.hwnd,TIMER_BACKDROP_RECHECK,180,None);}
-                        } else {
-                            b.update(region);
-                        }
+                    if self.bd_slide.is_none() {
+                        if self.bitmap_clear && !self.fullscreen { self.reveal_glass.prime(b, region); }
+                        if region != b.region() { b.update(region); }
                     }
                     image = self.reveal_glass.take_open().or_else(|| b.covering(region).cloned());
                 }
@@ -5269,6 +5294,12 @@ impl Dock {
     }
 
     pub fn handle(&mut self, e: DockEv) -> Option<Act> {
+        // Leave the worker's pending bits set to coalesce a burst; the
+        // falling edge acknowledges them before requesting the final scene.
+        if self.bd_slide.is_some() && matches!(e, DockEv::Backdrop(_) | DockEv::BackdropFirst |
+            DockEv::BackdropReady | DockEv::BackdropRecheck | DockEv::BackdropTick) {
+            return None;
+        }
         match e {
             DockEv::Wake => self.wake(),
             DockEv::DiscardPress => {
@@ -5404,7 +5435,7 @@ impl Dock {
                     return None;
                 }
                 if !self.slides() || (self.fullscreen && !self.cfg.fullscreen_reveal) { return None; }
-                if self.bitmap_clear && !self.hidden && !self.fullscreen && self.hide>=1. && !crate::desktop_slide::active() {
+                if self.bitmap_clear && !self.hidden && !self.fullscreen && self.hide>=1. && self.bd_slide.is_none() {
                     if let Some(b)=self.backdrop.as_mut() { b.approach(); }
                 }
                 if self.hidden {
@@ -5488,10 +5519,6 @@ impl Dock {
             }
             DockEv::BackdropRecheck => {
                 if self.hidden || self.hide >= 1.0 {return None;}
-                if crate::desktop_slide::active() {
-                    unsafe {SetTimer(self.hwnd,TIMER_BACKDROP_RECHECK,180,None);}
-                    return None;
-                }
                 if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
                     if b.region() == RECT::default() {
                         // The first frame of a reveal may have been postponed

@@ -226,7 +226,7 @@ fn now_ms() -> u64 {
 }
 
 enum Job {
-    Update(RECT, u64),
+    Update { region: RECT, epoch: u64, had_pixels: bool },
     Approach(Approach),
     Clear,
 }
@@ -439,7 +439,7 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                                 next_frame=Publication::default();
                                 continue;
                             };
-                            Job::Update(c.region,epoch)
+                            Job::Update { region: c.region, epoch, had_pixels: next_frame.has_pixels }
                         }
                     }
                 } else if shared.retiring.blocked.load(Ordering::Acquire) {
@@ -487,10 +487,16 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                 }
                 if active.is_none() {
                     let needed = match &job {
-                        Job::Update(r, next) => {
+                        Job::Update { region: r, epoch: next, had_pixels } => {
                             let needed = !windows_under(&visible_region(*r, panel)).is_empty();
                             if !panel && !needed {
                                 shared.desktop_epoch.store(next.wrapping_add(1), Ordering::Release);
+                                // The Dock may have held the last good image while a
+                                // desktop slide outlived the idle worker's device.
+                                // Retire that image without spinning D3D back up.
+                                if *had_pixels {
+                                    shared.publish(notify, *next, Vec::new());
+                                }
                             }
                             needed
                         }
@@ -515,7 +521,7 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                 let (_,c)=active.as_mut().unwrap();
                 let had_windows=!c.caps.is_empty();
                 let changed = match job {
-                    Job::Update(r,next) => {
+                    Job::Update { region: r, epoch: next, .. } => {
                         // A very fast reversal may coalesce Clear and Update.
                         // Republish a matching static crop even when unchanged.
                         let reopened=next!=epoch;
@@ -557,17 +563,23 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                     next_frame.send(now_ms(),changed,ready,c.caps.values().any(|cap|cap.crop.is_some()))
                 };
                 if publish {
-                    if let Ok(mut o) = shared.out.lock() {
-                        *o = Some((epoch,c.strips()));
-                    }
-                    unsafe {
-                        let _ = PostMessageW(HWND(notify as *mut _), WM_BACKDROP, WPARAM(2), LPARAM(0));
-                    }
+                    shared.publish(notify, epoch, c.strips());
                 }
             }
         })
         .ok()?;
     Some(tx)
+}
+
+impl Shared {
+    fn publish(&self, notify: isize, epoch: u64, strips: Vec<Strip>) {
+        if let Ok(mut out) = self.out.lock() {
+            *out = Some((epoch, strips));
+        }
+        if notify != 0 {
+            unsafe { let _ = PostMessageW(HWND(notify as *mut _), WM_BACKDROP, WPARAM(2), LPARAM(0)); }
+        }
+    }
 }
 
 thread_local! {
@@ -661,6 +673,62 @@ fn windows_under(region: &RECT) -> Vec<(isize, RECT)> {
         let _ = EnumWindows(Some(each), LPARAM(&mut s as *mut S as isize));
     }
     s.out
+}
+
+enum StripRead {
+    Unchanged,
+    Pixels(Pixmap),
+}
+
+/// A window can repaint many times without changing the narrow strip under
+/// the Dock. Read only visible row bytes, skipping GPU pitch padding. The
+/// first differing row starts a copy; preceding rows already match the
+/// immutable crop and need not be read back from staging a second time.
+fn read_rows<'a>(w: u32, h: u32, previous: Option<&Pixmap>,
+                 row: impl Fn(usize) -> &'a [u8]) -> Option<StripRead> {
+    if w == 0 || h == 0 { return None; }
+    let stride = (w as usize).checked_mul(4)?;
+    let previous = previous.filter(|p| (p.width(), p.height()) == (w, h));
+    let mut first = 0;
+    if let Some(p) = previous {
+        for saved in p.data().chunks_exact(stride) {
+            if saved != row(first) { break; }
+            first += 1;
+        }
+        if first == h as usize { return Some(StripRead::Unchanged); }
+    }
+    let mut pm = Pixmap::new(w, h)?;
+    let (prefix, rest) = pm.data_mut().split_at_mut(first * stride);
+    if let Some(p) = previous { prefix.copy_from_slice(&p.data()[..prefix.len()]); }
+    for (i, dst) in rest.chunks_exact_mut(stride).enumerate() {
+        dst.copy_from_slice(row(first + i));
+    }
+    Some(StripRead::Pixels(pm))
+}
+
+impl StripRead {
+    /// Repair missing alpha or opaque black only after releasing the GPU
+    /// mapping. Only such repairs can turn a raw difference into a match.
+    fn normalize(self, previous: Option<&Pixmap>) -> Self {
+        let Self::Pixels(mut pm) = self else { return self; };
+        let dst = pm.data_mut();
+        let alpha = dst.chunks_exact(4).any(|p| p[3] != 0);
+        let rgb = crate::gfx::has_rgb(dst);
+        if alpha && !rgb {
+            // A blank opaque capture must not mask the entire wallpaper.
+            dst.chunks_exact_mut(4).for_each(|p| p[3] = p[3].min(150));
+        } else if !alpha && rgb {
+            // Some apps omit alpha. An all-zero overlay still stays clear.
+            dst.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        } else {
+            return Self::Pixels(pm);
+        }
+        if previous.is_some_and(|p| p.width() == pm.width() && p.height() == pm.height() && p.data() == pm.data()) {
+            Self::Unchanged
+        } else {
+            Self::Pixels(pm)
+        }
+    }
 }
 
 impl Captures {
@@ -793,44 +861,25 @@ impl Captures {
         Some(())
     }
 
-    fn read(&self,r:RECT)->Option<Pixmap>{
-        let (w,h)=((r.right-r.left) as u32,(r.bottom-r.top) as u32);
+    fn read(&self,r:RECT,previous:Option<&Pixmap>)->Option<StripRead>{
+        let (w,h)=(r.right.checked_sub(r.left)? as u32,r.bottom.checked_sub(r.top)? as u32);
         let (st,width,height)=self.staging.as_ref()?;
-        if w>*width || h>*height {return None;}
-        let mut pm=Pixmap::new(w,h)?;
+        if w==0 || h==0 || w>*width || h>*height {return None;}
+        let row = (w as usize).checked_mul(4)?;
         unsafe {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
-            let row = w as usize * 4;
-            if m.pData.is_null() || (m.RowPitch as usize)<row {
+            if m.pData.is_null() || (m.RowPitch as usize)<row || (m.RowPitch as usize)>isize::MAX as usize / h as usize {
                 self.ctx.Unmap(st,0);
                 return None;
             }
-            let dst = pm.data_mut();
-            let (mut any_alpha, mut any_colour) = (false, false);
-            for y in 0..h as usize {
-                // The scratch texture can be wider than the copied strip.
-                // Never expose row padding or data from an older source.
+            let pixels = read_rows(w, h, previous, |y| {
                 let start=m.pData.cast::<u8>().add(y*m.RowPitch as usize);
-                let s=std::slice::from_raw_parts(start,row);
-                dst[y * row..][..row].copy_from_slice(s);
-                any_alpha |= s.chunks_exact(4).any(|p| p[3] != 0);
-                any_colour |= s.iter().any(|&b| b != 0);
-            }
+                std::slice::from_raw_parts(start,row)
+            });
             self.ctx.Unmap(st, 0);
-            // A blank opaque capture can mask the whole plate. For an
-            // exact black strip keep some wallpaper visible even if the
-            // app is actually showing black. Leave dark colours unchanged.
-            if any_alpha && !crate::gfx::has_rgb(dst) {
-                dst.chunks_exact_mut(4).for_each(|p| p[3] = p[3].min(150));
-            }
-            if !any_alpha && any_colour {
-                // some windows hand over no alpha at all: they are opaque. All zero is a fully clear
-                // window (an invisible overlay), not a black one: it stays see-through.
-                dst.chunks_exact_mut(4).for_each(|p| p[3] = 255);
-            }
+            Some(pixels?.normalize(previous))
         }
-        Some(pm)
     }
 
     /// Bring the captures in line with the windows behind `region` (screen pixels) and re-read the strips
@@ -878,19 +927,17 @@ impl Captures {
             drop(tex);
             l.fresh=false;
             drop(l);
-            let Some(pm)=self.read(source) else{continue;};
-            let crop=Some((screen,Arc::new(pm)));
-            let cap = self.caps.get_mut(h).unwrap();
-            let same = match (&cap.crop, &crop) {
-                (Some((ra, a)), Some((rb, b))) => ra == rb && a.data() == b.data(),
-                (None, None) => true,
-                _ => false,
-            };
-            changed |= !same;
+            let previous = self.caps.get(h).and_then(|c| c.crop.as_ref())
+                .filter(|(r, _)| *r == screen).map(|(_, p)| p.as_ref());
+            let Some(read) = self.read(source, previous) else { continue; };
+            let Some(cap) = self.caps.get_mut(h) else { continue; };
+            if let StripRead::Pixels(pm) = read {
+                cap.crop = Some((screen, Arc::new(pm)));
+                changed = true;
+            }
             // Store the complete bounds so a later move resamples the
             // immutable source even if the window never repaints.
             cap.rect = *rect;
-            cap.crop = crop;
         }
         changed
     }
@@ -1069,6 +1116,14 @@ impl Backdrop {
         self.opening.take(now_ms(), region, source).or_else(|| open_pixels(region))
     }
 
+    /// Keep the visible strip and existing sessions until the worker has
+    /// re-enumerated the *final* layout. Even an unchanged static window must
+    /// be republished: the result in the mailbox may predate the last click.
+    pub(crate) fn resume_after_slide(&mut self, region: RECT) -> bool {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.update(region)
+    }
+
     /// Ask the worker to bring the captures in line with the windows behind `region` (screen pixels). True when
     /// what the dock shows changed since the last call: strips arrived, or a stuck worker was dropped.
     pub fn update(&mut self, region: RECT) -> bool {
@@ -1082,7 +1137,7 @@ impl Backdrop {
             self.opening.preview = None;
         }
         self.region = region;
-        self.send(Job::Update(region,self.epoch));
+        self.send(Job::Update { region, epoch: self.epoch, had_pixels: self.has_pixels() });
         self.take()
     }
 
@@ -1130,7 +1185,7 @@ impl Backdrop {
         crate::hang::report_threads("live glass capture stuck for 3 s, worker replaced", &threads);
         self.replace_worker("stuck");
         if let Some(tx) = &self.jobs {
-            let _ = tx.send(Job::Update(self.region,self.epoch));
+            let _ = tx.send(Job::Update { region: self.region, epoch: self.epoch, had_pixels: self.has_pixels() });
         }
         let had = !self.strips.is_empty();
         self.strips.clear();
@@ -1261,6 +1316,31 @@ mod reveal_tests {
 
     const REGION: RECT = RECT { left: -1930, top: -125, right: -10, bottom: -25 };
     const OWNER: Owner = (17, 9);
+
+    #[test]
+    fn desktop_slide_rejects_old_strips_and_resumes_once_at_the_final_region() {
+        let mut b = Backdrop::test_source();
+        let (tx, rx) = channel();
+        b.jobs = Some(tx);
+        b.test_new_window_after_desktop(REGION);
+        let old = b.epoch;
+        let next = RECT { right: REGION.right + 5, ..REGION };
+        b.publish_test_rows(|_| 17);
+        assert!(!b.resume_after_slide(next));
+        let Job::Update { region, epoch, had_pixels } = rx.try_recv().unwrap() else { panic!() };
+        assert!(rx.try_recv().is_err() && had_pixels);
+        assert_eq!(region, next);
+        assert_ne!(epoch, old);
+        assert!(!b.saw_desktop());
+        assert_eq!(b.covering(REGION).unwrap().data()[0], 255, "keep the settled image");
+        b.shared.publish(0, old, Vec::new());
+        assert!(!b.take() && b.has_pixels(), "late empty desktop");
+        b.shared.publish(0, epoch, Vec::new());
+        assert!(b.take() && !b.has_pixels());
+        assert!(!b.resume_after_slide(next));
+        assert!(matches!(rx.try_recv(), Ok(Job::Update { had_pixels: false, .. })));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn approach_is_one_shot_with_hysteresis_and_a_hard_expiry() {

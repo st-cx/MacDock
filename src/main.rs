@@ -225,9 +225,24 @@ struct App {
     /// menu bar, widgets, Alt+Tab, Claude login as this process started them (changing them needs a restart)
     started: [bool; 3],
     desktop_pending: bool,
+    /// Last transition state delivered to the Dock materials, including
+    /// monitors attached while a desktop animation is in progress.
+    desktop_motion: bool,
 }
 
 impl App {
+    fn sync_desktop_motion(&mut self) -> bool {
+        let active = desktop_slide::active();
+        if self.desktop_motion != active {
+            self.desktop_motion = active;
+            self.dock.desktop_transition(active);
+            for dock in &mut self.secondary {
+                dock.desktop_transition(active);
+            }
+        }
+        active
+    }
+
     fn safe_to_update(&self) -> bool {
         use windows::Win32::{
             System::SystemInformation::GetTickCount64,
@@ -324,6 +339,8 @@ impl App {
                 }else{
                     desktop_slide::toggle();
                 }
+                // Backdrop events can be queued behind this very click.
+                self.sync_desktop_motion();
             }
             Act::DockClick { front, wins, active } => {
                 // Respect a reversal before selection. Do not reverse a
@@ -776,6 +793,7 @@ impl App {
             let hwnd = dock::create_window();
             dropfiles::register(hwnd);
             let mut dock = Dock::new(hwnd, self.dock.cfg.clone(), d);
+            if self.desktop_motion { dock.desktop_transition(true); }
             dock.start();
             self.secondary.push(dock);
         }
@@ -1171,7 +1189,7 @@ mod monitor_tests {
         cfg.hide_taskbar = false;
         cfg.badges = false;
         let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(),
-            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, primary_owner:None, screens:game::Screens::default(), bar_away: false, explorer_pid: None, desktop_pending:false, started: [false; 3] };
+            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, primary_owner:None, screens:game::Screens::default(), bar_away: false, explorer_pid: None, desktop_pending:false, desktop_motion:false, started: [false; 3] };
         app.reconcile_displays();
         assert_eq!(app.secondary.len(), displays.len());
         let first = app.secondary[0].hwnd;
@@ -1229,7 +1247,13 @@ fn class_of(h: HWND) -> String {
 }
 
 fn is_desktop(h: HWND) -> bool {
-    matches!(class_of(h).as_str(), "Progman" | "WorkerW")
+    // Called every desktop animation tick. Both names are seven UTF-16
+    // units; leave room for an extra unit so a longer prefix cannot match.
+    let mut buf = [0u16; 9];
+    let length = unsafe { GetClassNameW(h, &mut buf) };
+    length == 7 &&
+        (buf[..7].iter().copied().eq("Progman".encode_utf16()) ||
+         buf[..7].iter().copied().eq("WorkerW".encode_utf16()))
 }
 
 /// The desktop sits above every app window (show desktop is on), not at the bottom as usual. The first
@@ -1508,7 +1532,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     widgets::set_frost(cfg.widget_frost);
     let want_widgets = cfg.desktop_widgets;
     let started = [cfg.menu_bar, want_widgets, cfg.claude_usage_oauth];
-    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, primary_owner:None, screens:game::Screens::default(), bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
+    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, primary_owner:None, screens:game::Screens::default(), bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, desktop_motion:false, started };
     app.apply_genie_timing();
     if app.dock.config().launchpad_style == "classic" {
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)
@@ -1564,7 +1588,8 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         let mut events = Vec::new();
         let mut clock=frame_clock::FrameClock::new();
         'run: loop {
-            let animating = desktop_slide::active() || stage::animating() || app.genie.as_ref().is_some_and(|g|g.busy());
+            // The last frame can end a flight without another Windows message.
+            let animating = app.sync_desktop_motion() || stage::animating() || app.genie.as_ref().is_some_and(|g|g.busy());
             widgets::window_motion(animating);
             // Run before blocking in GetMessage after the last animation frame.
             if app.desktop_pending && !animating && !stage::switching() {
@@ -1642,7 +1667,9 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 }
             }
             if update::finish_if_ready(|| app.safe_to_update()) { break 'run; }
-            if app.desktop_pending && !desktop_slide::active() && !stage::animating() && !stage::switching() && !app.genie.as_ref().is_some_and(|g|g.busy()) {
+            // Input can also cancel the flight before another frame is drawn.
+            let sliding = app.sync_desktop_motion();
+            if app.desktop_pending && !sliding && !stage::animating() && !stage::switching() && !app.genie.as_ref().is_some_and(|g|g.busy()) {
                 app.desktop_pending=false;
                 app.keep_over_desktop(GetForegroundWindow());
             }
