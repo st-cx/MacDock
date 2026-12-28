@@ -1,8 +1,8 @@
 //! Keep the content right above and beside a Dock stable while Explorer
 //! replaces minimized thumbnails. A Dock HWND also includes wide, completely
 //! transparent margins for magnification, shadows, tooltips and controls.
-use super::{covers, height, width, Hold, Image, Route};
-use crate::backdrop::card_sheet::edge::Request;
+use super::{covers, height, width, Hold, Image};
+use crate::backdrop::card_sheet::edge::{Patch, Request, MAX_CLIENTS};
 pub(super) use crate::dock::footprint::Mask;
 use tiny_skia::Pixmap;
 use windows::Win32::{
@@ -41,90 +41,29 @@ fn missing(r: RECT, c: RECT) -> Option<RECT> {
     }
 }
 
-struct Region(HRGN);
-impl Drop for Region {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteObject(self.0);
-        }
-    }
-}
+mod region;
+mod shadow;
+use region::Region;
+use shadow::Shadows;
 
-impl Region {
-    fn new(r: RECT, old: &Mask, now: &Mask) -> Option<Self> {
-        if old.hwnd != now.hwnd || old.bounds != now.bounds || !overlap(now.bounds, r) {
-            return None;
-        }
-        unsafe {
-            let result = Self(CreateRectRgn(0, 0, width(r), height(r)));
-            let hole = Self(CreateRectRgn(0, 0, 1, 1));
-            if result.0.is_invalid() || hole.0.is_invalid() {
-                return None;
-            }
-            // Protect both the last submitted and current Dock frames.
-            for q in old
-                .holes
-                .iter()
-                .chain(&now.holes)
-                .filter(|q| overlap(r, **q))
-            {
-                if !SetRectRgn(
-                    hole.0,
-                    q.left.max(r.left) - r.left,
-                    q.top.max(r.top) - r.top,
-                    q.right.min(r.right) - r.left,
-                    q.bottom.min(r.bottom) - r.top,
-                )
-                .as_bool()
-                {
-                    return None;
-                }
-                if matches!(
-                    CombineRgn(result.0, result.0, hole.0, RGN_DIFF),
-                    RGN_ERROR | NULLREGION
-                ) {
-                    return None;
-                }
-            }
-            Some(result)
-        }
-    }
-
-    fn install(self, hwnd: HWND) -> bool {
-        if unsafe { SetWindowRgn(hwnd, self.0, false) } == 0 {
-            return false;
-        }
-        std::mem::forget(self); // Windows now owns the HRGN.
-        true
-    }
-}
-
-// Paint the verified edge and read only the space outside the Dock. Both
-// operations finish before the single destination gets nonzero opacity.
-fn present_pixels(
-    target: RECT,
-    clean: RECT,
-    r: RECT,
-    image: &Pixmap,
-    copy: &mut impl FnMut(HDC, i32, i32, RECT) -> bool,
-) -> Option<Hold> {
+fn paint_pixels(dc: HDC, target: RECT, r: RECT, image: &Pixmap) -> bool {
     let (w, h) = (width(r), height(r));
     if w <= 0 || h <= 0 || (image.width(), image.height()) != (w as u32, h as u32) {
-        return None;
+        return false;
     }
-    Hold::paint(target, |dc, _, _| unsafe {
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
             ..Default::default()
-        };
+        },
+        ..Default::default()
+    };
+    unsafe {
         SetDIBitsToDevice(
             dc,
             r.left - target.left,
@@ -139,10 +78,139 @@ fn present_pixels(
             &info,
             DIB_RGB_COLORS,
         ) == h
+    }
+}
+
+// One invisible surface for both the full edge and the clean upper part.
+fn present_pixels(
+    target: RECT,
+    clean: RECT,
+    r: RECT,
+    image: &Pixmap,
+    copy: &mut impl FnMut(HDC, i32, i32, RECT) -> bool,
+) -> Option<Hold> {
+    Hold::paint(target, |dc, _, _| {
+        paint_pixels(dc, target, r, image)
             && (target == r || copy(dc, clean.left - target.left, clean.top - target.top, clean))
     })
 }
 
+fn verified(target: RECT, r: RECT, patch: &Patch) -> Option<Region> {
+    let mut reg = Region::full(r)?;
+    for &hole in &patch.holes {
+        if hole.left < 0
+            || hole.right > width(r)
+            || hole.top < 0
+            || hole.bottom > height(r)
+            || hole.left >= hole.right
+            || hole.top >= hole.bottom
+        {
+            return None;
+        }
+        reg.combine(&Region::rect(hole)?, RGN_DIFF)?;
+    }
+    reg.shift(r.left - target.left, r.top - target.top)?;
+    Some(reg)
+}
+
+// Preserve the exact union of the old and new Dock frames. A trusted
+// partial patch can fill some or all of that space without sampling the
+// real controls. The live plane gets the complementary region only after
+// this still is on the compositor, never during the moving phase.
+fn present_mixed(
+    target: RECT,
+    r: RECT,
+    old: &Mask,
+    now: &Mask,
+    patch: Option<&Patch>,
+    copy: &mut impl FnMut(HDC, i32, i32, RECT) -> bool,
+) -> Option<(Hold, Option<Region>)> {
+    let mut live = Region::ink(target, old, now)?;
+    let mut read = live.complement(target)?;
+    let trusted = if let Some(patch) = patch {
+        let verified = verified(target, r, patch)?;
+        live.combine(&verified, RGN_DIFF)?;
+        read.combine(&verified, RGN_DIFF)?;
+        Some((verified, patch))
+    } else {
+        None
+    };
+    let shadows = if live.empty()? {
+        None
+    } else {
+        Shadows::prepare(target, old, now, &live, &mut read)
+    };
+    let layer = Hold::paint_window(target, |hwnd, dc, _, _| {
+        let paint = || -> Option<()> {
+            if !read.empty()? && (!read.select(dc) || !copy(dc, 0, 0, target)) {
+                return None;
+            }
+            if let Some(repaired) = shadows.and_then(|s| s.repair(dc, target)) {
+                live.combine(&repaired, RGN_DIFF)?;
+            }
+            if let Some((verified, patch)) = trusted {
+                if !verified.select(dc) || !paint_pixels(dc, target, r, &patch.image) {
+                    return None;
+                }
+            }
+            if !unsafe { GdiFlush() }.as_bool() {
+                return None;
+            }
+            if !live.empty()? {
+                let still = live.complement(target)?;
+                if still.empty()? || !still.install(hwnd) {
+                    return None;
+                }
+            }
+            Some(())
+        };
+        paint().is_some()
+    })?;
+    let remaining = (!live.empty()?).then_some(live);
+    Some((layer, remaining))
+}
+
+type Client = (HWND, u32, RECT);
+fn sources(images: &[Image], r: RECT) -> impl Iterator<Item = Client> + '_ {
+    images
+        .iter()
+        .rev()
+        .map(|i| i.route)
+        .filter(move |i| overlap(i.bounds, r))
+        .take(MAX_CLIENTS)
+        .map(|i| (i.hwnd, i.pid, i.bounds))
+}
+
+struct Pending {
+    band: RECT,
+    clients: Vec<Client>,
+    request: Request,
+}
+impl Pending {
+    fn begin(band: RECT, images: &[Image]) -> Option<Self> {
+        let clients: Vec<_> = sources(images, band).collect();
+        let &(hwnd, pid, bounds) = clients.first()?;
+        let request = if clients.len() == 1 && covers(bounds, band, band) {
+            Request::start(hwnd, pid, bounds, band)?
+        } else {
+            Request::stack(&clients, band)?
+        };
+        Some(Self {
+            band,
+            clients,
+            request,
+        })
+    }
+
+    fn finish(mut self, r: RECT, images: &[Image]) -> Option<Patch> {
+        if self.band != r || !sources(images, r).eq(self.clients.iter().copied()) {
+            return None;
+        }
+        self.request.take_patch()
+    }
+}
+
+#[cfg(test)]
 fn present_clipped(
     r: RECT,
     region: Region,
@@ -159,18 +227,10 @@ fn present_clipped(
     })
 }
 
-fn top_source(images: &[Image], r: RECT) -> Option<Route> {
-    let route = images
-        .iter()
-        .rev()
-        .map(|i| i.route)
-        .find(|i| overlap(i.bounds, r))?;
-    covers(route.bounds, r, route.screen).then_some(route)
-}
-
 #[derive(Default)]
 pub(super) struct Edge {
-    pending: Option<(RECT, Route, Request)>,
+    pending: Option<Pending>,
+    remaining: Option<(RECT, Region)>,
     area: Option<RECT>,
     old: Option<Mask>,
     layer: Option<Hold>,
@@ -180,11 +240,8 @@ pub(super) struct Edge {
 impl Edge {
     pub(super) fn prepare(&mut self, area: RECT, images: &[Image]) {
         self.area = Some(area);
-        self.pending = missing(area, crate::overlay::above_docks(area)).and_then(|band| {
-            let route = top_source(images, band)?;
-            let job = Request::start(route.hwnd, route.pid, route.bounds, band)?;
-            Some((band, route, job))
-        });
+        self.pending = missing(area, crate::overlay::above_docks(area))
+            .and_then(|band| Pending::begin(band, images));
     }
 
     pub(super) fn matches(&self, m: &Mask) -> bool {
@@ -211,34 +268,51 @@ impl Edge {
             return None;
         }
         let target = if reuse { r } else { area };
-        if let Some((requested, source, mut job)) = pending {
-            let same = requested == r
-                && top_source(images, r).is_some_and(|current| {
-                    (current.hwnd, current.pid, current.bounds)
-                        == (source.hwnd, source.pid, source.bounds)
-                });
-            if same {
-                if let Some(img) = job.take() {
-                    if let Some(layer) = present_pixels(target, clean, r, &img, copy) {
-                        self.coverage = Some(area);
-                        return Some(layer);
-                    }
-                }
+        let patch = pending.and_then(|job| job.finish(r, images));
+        if let Some(full) = patch.as_ref().filter(|p| p.holes.is_empty()) {
+            if let Some(layer) = present_pixels(target, clean, r, &full.image, copy) {
+                self.coverage = Some(area);
+                return Some(layer);
             }
         }
-        // No matching pixels yet, or a mixed stack. Exclude the opaque
-        // and translucent control footprints from both the copy and HWND.
-        // Live thumbnails remain underneath only where still needed.
         let old = old?;
         let mut hits = now.iter().filter(|m| overlap(m.bounds, r));
         let current = hits.next()?;
         if hits.next().is_some() || !crate::overlay::only_dock(r, current.hwnd, current.bounds) {
             return None;
         }
-        let region = Region::new(target, &old, current)?;
-        let layer = present_clipped(target, region, |dc, _, _| copy(dc, 0, 0, target))?;
-        self.coverage = Some(clean);
+        let partial = patch.as_ref().filter(|p| !p.holes.is_empty());
+        let (layer, remaining) =
+            present_mixed(target, r, &old, current, partial, copy).or_else(|| {
+                partial?;
+                present_mixed(target, r, &old, current, None, copy)
+            })?;
+        self.coverage = Some(if remaining.is_none() { area } else { clean });
+        self.remaining = remaining.map(|live| (target, live));
         Some(layer)
+    }
+
+    pub(super) fn clip_live(&mut self, hwnd: HWND, screen: RECT, covered: RECT) {
+        let Some((target, mut region)) = self.remaining.take().or_else(|| {
+            // The upper-only fallback also has a clean rectangular complement.
+            if !overlap(screen, covered) || covered == screen {
+                return None;
+            }
+            let mut outside = Region::full(screen)?;
+            let mut cut = Region::full(covered)?;
+            cut.shift(covered.left - screen.left, covered.top - screen.top)?;
+            outside.combine(&cut, RGN_DIFF)?;
+            Some((screen, outside))
+        }) else {
+            return;
+        };
+        if region
+            .shift(target.left - screen.left, target.top - screen.top)
+            .is_some()
+        {
+            // Failure leaves the original full live plane in place.
+            region.install(hwnd);
+        }
     }
 
     pub(super) fn attach(&mut self, patch: Option<Hold>) {
@@ -309,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn alpha_runs_cover_every_occupied_pixel_even_in_partial_tiles() {
+    fn alpha_runs_cover_only_occupied_pixels_including_the_last_column() {
         for (w, h) in [(1, 1), (29, 44), (245, 53), (1601, 197), (187, 1263)] {
             let area = RECT {
                 left: -900,
@@ -342,6 +416,17 @@ mod tests {
                     "{x} {y} {p:?}"
                 );
             }
+            let marked = m.holes.iter().map(|r| width(*r) * height(*r)).sum::<i32>();
+            assert_eq!(
+                marked as usize,
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| p[3] != 0)
+                    .count(),
+                "transparent neighbours must not be included"
+            );
             assert!(Mask::scan(HWND::default(), area, &pixels[..last]).is_none());
         }
     }
@@ -495,7 +580,7 @@ mod tests {
             ReleaseDC(result.hwnd,dc);
             drop(result);
             let test=|| {
-                let mask=Region::new(band,&a,&b).unwrap();
+                let mask=Region::ink(band,&a,&b).unwrap().complement(band).unwrap();
                 let ink=COLORREF(0x0038479a);
                 let patch=present_clipped(band,mask,|dc,w,h|{
                     let brush=CreateSolidBrush(ink);
@@ -539,5 +624,158 @@ mod tests {
             set_docks(std::iter::empty());
             DestroyWindow(dock).unwrap();
         });
+    }
+    #[test]
+    #[ignore = "isolated desktop, synthetic shadow, DWM client and still only"]
+    fn curved_shadow_restores_the_underlay_and_fades_each_pixel_once() {
+        let _desk = crate::desktop_tests::Desktop::isolated();
+        use super::super::{Plane, Route};
+        use crate::overlay::tests::layer;
+        let screen = RECT {
+            left: -360,
+            top: -80,
+            right: 440,
+            bottom: 480,
+        };
+        let band = RECT {
+            left: -330,
+            top: 358,
+            right: 410,
+            bottom: 480,
+        };
+        let clean = RECT {
+            bottom: band.top,
+            ..screen
+        };
+        let (w, h) = (width(band), height(band));
+        let client = layer();
+        let route = Route {
+            hwnd: client,
+            pid: std::process::id(),
+            bounds: screen,
+            screen,
+            dx: 0,
+            dy: 0,
+        };
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        // Rounded wings and a magnified centre plus one changed shadow.
+        let opacity = |x: i32, y: i32| -> u8 {
+            let d = (x - x.clamp(109, w - 109)).pow(2) + (y - 64).pow(2);
+            match d {
+                0..=1600 => 230,
+                1601..=1764 => 42,
+                1765..=1936 => 24,
+                1937..=2116 => 8,
+                _ => 0,
+            }
+        };
+        let over = |a: u8| ((192 * (255 - u32::from(a)) + 127) / 255) as u8;
+        for y in 0..h {
+            for x in 0..w {
+                pixels[((y * w + x) * 4 + 3) as usize] = opacity(x, y);
+            }
+        }
+        let mut invalid = pixels.clone();
+        invalid[((20 * w + 150) * 4 + 3) as usize] = 2;
+        let a = Mask::scan(client, band, &invalid).unwrap();
+        let b = Mask::scan(client, band, &pixels).unwrap();
+        let mut image = Pixmap::new(w as u32, h as u32).unwrap();
+        image
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .fill([64, 64, 64, 255]);
+        let patch = Patch {
+            image,
+            holes: vec![RECT {
+                left: 0,
+                top: 0,
+                right: w / 2,
+                bottom: h,
+            }],
+        };
+        let mut bg = crate::gfx::Surface::new(w as u32, h as u32).unwrap();
+        for (p, ink) in bg
+            .bytes()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(pixels.as_chunks::<4>().0.iter())
+        {
+            let k = over(ink[3]);
+            p.copy_from_slice(&[k, k, k, 255]);
+        }
+        // This one cannot be the background of a black shadow.
+        bg.bytes()[((20 * w + 151) * 4) as usize..][..3].fill(255);
+        for (target, verified) in [(screen, None), (band, Some(&patch))] {
+            let mut plane = Plane::new(screen, &[route]).unwrap();
+            let mut copies = 0;
+            let (still, rest) =
+                present_mixed(target, band, &a, &b, verified, &mut |dc, x, y, r| unsafe {
+                    assert_eq!(r, target);
+                    copies += 1;
+                    fill(dc, x, y, r)
+                        && BitBlt(
+                            dc,
+                            band.left - target.left,
+                            band.top - target.top,
+                            w,
+                            h,
+                            bg.dc(),
+                            0,
+                            0,
+                            SRCCOPY,
+                        )
+                        .is_ok()
+                })
+                .unwrap();
+            assert_eq!(copies, 1);
+            plane.edge.remaining = Some((target, rest.unwrap()));
+            plane.edge.clip_live(plane.hwnd, screen, clean);
+            let (tl, tt) = (band.left - target.left, band.top - target.top);
+            unsafe {
+                let front = Region::full(screen).unwrap();
+                let rear = Region::full(screen).unwrap();
+                assert_eq!(GetWindowRgn(still.hwnd, front.0), COMPLEXREGION);
+                assert_eq!(GetWindowRgn(plane.hwnd, rear.0), COMPLEXREGION);
+                let dc = GetDC(still.hwnd);
+                let mut shadow_px = 0;
+                for y in 0..h {
+                    for x in 0..w {
+                        let stable = PtInRegion(front.0, x + tl, y + tt).as_bool();
+                        let live = PtInRegion(
+                            rear.0,
+                            x + band.left - screen.left,
+                            y + band.top - screen.top,
+                        )
+                        .as_bool();
+                        let patch_px = verified.is_some() && x >= w / 2;
+                        let a = opacity(x, y);
+                        let expect_live =
+                            !patch_px && (a > 48 || (y == 20 && (150..=151).contains(&x)));
+                        assert_eq!(live, expect_live, "live at {x},{y} (opacity {a})");
+                        assert_ne!(live, stable, "gap or duplicate at {x},{y}");
+                        if stable && a > 0 && a < 49 {
+                            shadow_px += 1;
+                            if shadow_px % 29 == 1 {
+                                let colour = GetPixel(dc, x + tl, y + tt);
+                                assert_ne!(colour.0, u32::MAX);
+                                let v = if patch_px { 64 } else { 192 };
+                                assert!(
+                                    (colour.0 as u8).abs_diff(v) <= 1,
+                                    "at {x},{y} got {colour:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+                assert!(shadow_px > 3000);
+                assert!(!PtInRegion(rear.0, 270, 97).as_bool());
+                ReleaseDC(still.hwnd, dc);
+            }
+        }
+        unsafe {
+            DestroyWindow(client).unwrap();
+        }
     }
 }

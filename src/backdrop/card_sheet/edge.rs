@@ -3,6 +3,9 @@
 //! The only WGC target is our own narrow off-screen sheet, never the Dock,
 //! a monitor, or the source application.
 use super::*;
+mod stack;
+pub(crate) use stack::{Patch, MAX_CLIENTS};
+use stack::Plan;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -98,10 +101,9 @@ fn eligible(source: Source, bounds: RECT) -> bool {
 }
 
 pub(crate) struct Request {
-    source: Source,
-    bounds: RECT,
+    plan: Arc<Plan>,
     start: Instant,
-    pixels: Receiver<Pixmap>,
+    pixels: Receiver<Patch>,
     cancelled: Arc<AtomicBool>,
     wake: SyncSender<()>,
 }
@@ -115,11 +117,20 @@ impl Drop for Request {
 
 impl Request {
     pub(crate) fn start(source: HWND, pid: u32, bounds: RECT, band: RECT) -> Option<Self> {
-        let crop = Crop::new(bounds, band)?;
-        let source = (source.0 as isize, pid);
-        if !eligible(source, bounds) || BUSY.swap(true, Ordering::AcqRel) {
+        Self::launch(Plan::single(source, pid, bounds, band)?)
+    }
+
+    /// Pass clients front first, with physical pre-minimize bounds.
+    pub(crate) fn stack(windows: &[(HWND, u32, RECT)], band: RECT) -> Option<Self> {
+        Self::launch(Plan::stack(windows, band)?)
+    }
+
+    fn launch(plan: Plan) -> Option<Self> {
+        if !plan.current() || BUSY.swap(true, Ordering::AcqRel) {
             return None;
         }
+        let plan = Arc::new(plan);
+        let worker_plan = Arc::clone(&plan);
         let permit = Permit;
         let start = Instant::now();
         let (send, pixels) = sync_channel(1);
@@ -133,7 +144,7 @@ impl Request {
                 let _permit = permit;
                 let until = start + READ;
                 let valid = || !worker_cancel.load(Ordering::Acquire) && Instant::now() < until;
-                if !valid() || !eligible(source, bounds) {
+                if !valid() || !worker_plan.current() {
                     return;
                 }
                 let _apt = crate::fly_wifi::mta();
@@ -141,12 +152,11 @@ impl Request {
                     let _ =
                         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 }
-                let _ = read(source, crop, until, &valid, signal, ready, send);
+                let _ = read(&worker_plan, until, &valid, signal, ready, send);
             })
             .ok()?;
         Some(Self {
-            source,
-            bounds,
+            plan,
             start,
             pixels,
             cancelled,
@@ -154,35 +164,33 @@ impl Request {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn take(&mut self) -> Option<Pixmap> {
+        let patch = self.take_patch()?;
+        patch.holes.is_empty().then_some(patch.image)
+    }
+    pub(crate) fn take_patch(&mut self) -> Option<Patch> {
         let pixels = self.pixels.try_recv().ok()?;
-        (self.start.elapsed() <= EXPIRE && eligible(self.source, self.bounds)).then_some(pixels)
+        (self.start.elapsed() <= EXPIRE && self.plan.current()).then_some(pixels)
     }
 }
 
 fn read(
-    source: Source,
-    crop: Crop,
+    plan: &Plan,
     until: Instant,
     valid: &impl Fn() -> bool,
     signal: SyncSender<()>,
     ready: Receiver<()>,
-    send: SyncSender<Pixmap>,
+    send: SyncSender<Patch>,
 ) -> Option<()> {
-    let (w, h) = crop.size;
-    let hwnd = HWND(source.0 as *mut _);
+    let size = plan.size;
+    let (w, h) = size;
     // A DirectComposition client can have transparent visuals even when the
     // HWND isn't layered. An opaque backdrop would flatten them to alpha 255.
     // Leave one keyed row outside the thumbnail to prove this compositor
     // preserves transparency before trusting the image.
-    let keyed =
-        unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 } & WS_EX_NOREDIRECTIONBITMAP.0 != 0;
-    let size = (w, h + i32::from(keyed));
-    if size.1 > 16384 || w * size.1 > MAX_PIXELS {
-        return None;
-    }
-    let sheet = Sheet::new(w, size.1)?;
-    if keyed {
+    let sheet = Sheet::new(w, h)?;
+    if plan.keyed {
         unsafe {
             SetLayeredWindowAttributes(
                 sheet.0,
@@ -193,7 +201,7 @@ fn read(
             .ok()?;
         }
     }
-    let pic = Picture::bind(sheet.0, hwnd, source.1)?;
+    let mut thumbnails = Vec::with_capacity(plan.parts.len());
     let rect = RECT {
         left: 0,
         top: 0,
@@ -201,25 +209,27 @@ fn read(
         bottom: h,
     };
     let tile = Tile {
-        source,
-        rect: RECT {
-            bottom: size.1,
-            ..rect
-        },
+        source: plan.parts.first()?.source,
+        rect,
         index: 0,
     };
-    if !valid()
-        || !eligible(source, crop.bounds)
-        || !pic.update(&DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: 15,
-            rcSource: crop.source_rect(pic.size)?,
-            rcDestination: rect,
-            opacity: 255,
-            fVisible: true.into(),
-            ..Default::default()
-        })
-    {
-        return None;
+    for part in &plan.parts {
+        let source = part.source;
+        let pic = Picture::bind(sheet.0, HWND(source.0 as *mut _), source.1)?;
+        if !valid()
+            || !eligible(source, part.crop.bounds)
+            || !pic.update(&DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: 15,
+                rcSource: part.crop.source_rect(pic.size)?,
+                rcDestination: part.dest,
+                opacity: 255,
+                fVisible: true.into(),
+                ..Default::default()
+            })
+        {
+            return None;
+        }
+        thumbnails.push(pic);
     }
     if !valid() {
         return None;
@@ -236,7 +246,7 @@ fn read(
     // wait too. The handler has no reference to the pool or image.
     let token = session.0.FrameArrived(&handler).ok()?;
     let result = (|| {
-        if !valid() || !eligible(source, crop.bounds) || !sheet.outside() {
+        if !valid() || !plan.current() || !sheet.outside() {
             return None;
         }
         session.1.as_ref()?.StartCapture().ok()?;
@@ -250,7 +260,7 @@ fn read(
             ready
                 .recv_timeout(until.saturating_duration_since(Instant::now()))
                 .ok()?;
-            if !valid() || !sheet.outside() || !eligible(source, crop.bounds) {
+            if !valid() || !sheet.outside() || !plan.current() {
                 return None;
             }
             let frame = Lease(session.0.TryGetNextFrame().ok()?);
@@ -267,13 +277,12 @@ fn read(
             )?;
             drop(frame);
             if let Some((_, image)) = batch.pop() {
-                let image = if keyed { strip_key(image)? } else { image };
-                if !opaque(&image) {
+                let Some(patch) = plan.finish(image) else {
                     continue;
-                }
-                if valid() && eligible(source, crop.bounds) {
+                };
+                if valid() && plan.current() {
                     // Return the sole BGRA allocation before WGC teardown.
-                    send.try_send(image).ok()?;
+                    send.try_send(patch).ok()?;
                 }
                 return Some(());
             }
@@ -399,8 +408,7 @@ mod tests {
         let (wake, ready) = sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut request = Request {
-            source: (0, 0),
-            bounds: B,
+            plan: Arc::new(Plan::single(HWND::default(), 0, B, R).unwrap()),
             start: Instant::now(),
             pixels,
             cancelled: cancelled.clone(),
@@ -411,14 +419,19 @@ mod tests {
         drop(request);
         assert!(cancelled.load(Ordering::Acquire));
         assert_eq!(ready.try_recv(), Ok(()));
-        assert!(send.try_send(Pixmap::new(10, 10).unwrap()).is_err());
+        assert!(send
+            .try_send(Patch {
+                image: Pixmap::new(10, 10).unwrap(),
+                holes: vec![]
+            })
+            .is_err());
     }
 
     const FIELD: u32 = 0x003a87d3;
     const BOTTOM: u32 = 0x00bf7835;
     const MARK: u32 = 0x0042bf93;
 
-    unsafe fn client(w: i32, h: i32) -> (Sheet, RECT) {
+    pub(super) unsafe fn client(w: i32, h: i32) -> (Sheet, RECT) {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN) - 2 * w - 768;
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let win = Sheet(
@@ -512,12 +525,31 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "opt-in only, a single synthetic off-screen minimized window"]
+    #[ignore = "opt-in only, synthetic off-screen DirectComposition and redirected clients"]
     fn offscreen_minimized_physical_edge() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+
         assert_eq!(
             std::env::var("MACDOCK_TEST_OFFSCREEN_EDGE").as_deref(),
             Ok("1")
         );
+        // Model the app's persistent OLE STA. If the last apartment disappears
+        // between fixtures, WGC can unload while its callbacks are returning.
+        struct Host;
+        impl Drop for Host {
+            fn drop(&mut self) {
+                unsafe { OleUninitialize() };
+            }
+        }
+        unsafe { OleInitialize(None).unwrap() };
+        let _host = Host;
+        std::thread::spawn(super::composition::offscreen_no_redirect)
+            .join()
+            .unwrap();
+        std::thread::spawn(redirected_client).join().unwrap();
+    }
+
+    fn redirected_client() {
         let _apt = crate::fly_wifi::mta();
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

@@ -14,6 +14,14 @@ const OPAQUE: [u8; 4] = [73, 138, 209, 255];
 const INK: [u8; 4] = [183, 49, 110, 255];
 
 fn pattern(x: i32, y: i32, mode: &str) -> [u8; 4] {
+    if mode == "rim" {
+        if !(6..W - 6).contains(&x) || y >= H - 6 {
+            return [0; 4];
+        }
+        if x == 6 || x == W - 7 || y == H - 7 {
+            return [17, 54, 112, 136];
+        }
+    }
     if mode == "black" {
         return [0, 0, 0, 255];
     }
@@ -41,17 +49,11 @@ fn pattern(x: i32, y: i32, mode: &str) -> [u8; 4] {
     }
 }
 
-#[test]
-#[ignore = "only an explicitly opted-in offscreen synthetic DirectComposition client"]
-fn offscreen_no_redirect() {
-    assert_eq!(
-        std::env::var("MACDOCK_TEST_OFFSCREEN_EDGE").as_deref(),
-        Ok("1")
-    );
+pub(super) fn offscreen_no_redirect() {
     let _apt = crate::fly_wifi::mta();
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let x = GetSystemMetrics(SM_XVIRTUALSCREEN) - 2 * W - 1024;
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN) - 2 * W - 768;
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let (dev, ctx) = crate::gfx::new_d3d().unwrap();
         let dxgi: IDXGIDevice = dev.cast().unwrap();
@@ -81,6 +83,7 @@ fn offscreen_no_redirect() {
             "mixed",
             "almost",
             "protected",
+            "rim",
             "opaque",
         ] {
             let h = Sheet(
@@ -160,6 +163,7 @@ fn offscreen_no_redirect() {
             if mode == "protected" {
                 SetWindowDisplayAffinity(hnd, WDA_EXCLUDEFROMCAPTURE).unwrap();
                 assert!(Request::start(hnd, pid, bounds, band).is_none());
+                assert!(Request::stack(&[(hnd, pid, bounds)], band).is_none());
                 eprintln!("protected rejected");
                 continue;
             }
@@ -201,7 +205,117 @@ fn offscreen_no_redirect() {
                 assert!(start.elapsed() < Duration::from_secs(2));
                 std::thread::sleep(Duration::from_millis(2));
             }
+            if mode == "rim" {
+                verify_rim(hnd, bounds, band);
+            }
         }
         assert!(samples.iter().all(|(_, ok)| *ok), "{samples:?}");
+    }
+}
+
+unsafe fn verify_rim(top: HWND, bounds: RECT, band: RECT) {
+    let pid = std::process::id();
+    let (rear, back) = super::tests::client(W, H);
+    assert_eq!(bounds, back);
+    let _ = ShowWindow(rear.0, SW_SHOWMINNOACTIVE);
+    for _ in 0..4 {
+        DwmFlush().unwrap();
+    }
+    assert!(IsIconic(rear.0).as_bool());
+    for case in ["maximized", "edge-only", "stack", "overlap"] {
+        let offset = if case == "overlap" { 731 } else { 0 };
+        // Simulate a maximized screen clipped seven physical pixels inside
+        // the outer HWND. Both actual fixture windows remain off-screen.
+        let region = if case == "maximized" {
+            RECT {
+                left: band.left + 7,
+                right: band.right - 7,
+                bottom: band.bottom - 7,
+                ..band
+            }
+        } else {
+            band
+        };
+        let placement = RECT {
+            left: bounds.left + offset,
+            right: bounds.right + offset,
+            ..bounds
+        };
+        let mut group = vec![(top, pid, placement)];
+        if matches!(case, "stack" | "overlap") {
+            group.push((rear.0, pid, back));
+        }
+        let start = Instant::now();
+        let mut req = Request::stack(&group, region).unwrap();
+        let patch = loop {
+            if let Some(p) = req.take_patch() {
+                break p;
+            }
+            assert!(start.elapsed() < EXPIRE, "{case} had no frame");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let frame = start.elapsed();
+        while BUSY.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut dropped = 0usize;
+        let mut diff = 0usize;
+        let mut maxerror = 0u8;
+        let width = region.right - region.left;
+        assert_eq!(
+            (patch.image.width(), patch.image.height()),
+            (width as u32, (region.bottom - region.top) as u32)
+        );
+        for (n, pixel) in patch.image.data().as_chunks::<4>().0.iter().enumerate() {
+            let (ix, iy) = (n as i32 % width, n as i32 / width);
+            let x = ix + region.left - bounds.left;
+            let y = iy + region.top - bounds.top;
+            let a = if x < offset {
+                [0; 4]
+            } else {
+                pattern(x - offset, y, "rim")
+            };
+            let missing = patch
+                .holes
+                .iter()
+                .any(|r| r.left <= ix && ix < r.right && r.top <= iy && iy < r.bottom);
+            assert_eq!(
+                missing,
+                a[3] != 255 && (a[3] != 0 || group.len() == 1),
+                "{case} missing at {x},{y}"
+            );
+            if missing {
+                assert_eq!(*pixel, [0; 4]);
+                dropped += 1;
+                continue;
+            }
+            let bg = if (75..142).contains(&x) && (6..=85).contains(&(H - y)) {
+                0x0042bf93u32
+            } else if y >= H - 112 {
+                0x00bf7835u32
+            } else {
+                0x003a87d3u32
+            };
+            let b = (bg << 8 | 255).to_be_bytes();
+            let expected = if a[3] == 0 { b } else { a };
+            if *pixel != expected {
+                diff += 1;
+                if diff < 3 {
+                    eprintln!("{case} at {x},{y}: {pixel:?} expected {expected:?}");
+                }
+                maxerror = maxerror.max(
+                    (0..4)
+                        .map(|i| pixel[i].abs_diff(expected[i]))
+                        .max()
+                        .unwrap(),
+                );
+            }
+        }
+        eprintln!(
+            "case={case} {frame:?} gaps={} dropped={dropped} different={diff} max_error={maxerror}",
+            patch.holes.len()
+        );
+        assert_eq!(diff, 0);
     }
 }

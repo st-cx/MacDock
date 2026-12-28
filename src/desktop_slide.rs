@@ -300,7 +300,7 @@ impl Plane {
             if self.images[i+1..].iter().any(|other| {
                 let a=other.route;
                 covers(a.bounds,r.bounds,r.screen) && unsafe {
-                    GetWindowLongW(a.hwnd,GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0==0
+                    GetWindowLongW(a.hwnd,GWL_EXSTYLE) as u32 & (WS_EX_LAYERED|WS_EX_NOREDIRECTIONBITMAP).0==0
                 }
             }) {self.images.remove(i);}
         }
@@ -326,7 +326,6 @@ impl Plane {
     }
     fn bridge_with(&mut self, masks:&[band::Mask],
         mut copy:impl FnMut(windows::Win32::Graphics::Gdi::HDC,i32,i32,RECT)->bool){
-        self.retire_covered();
         let Some(area)=self.bounds() else{return};
         let Some(front)=self.images.last() else{return};
         // CAPTUREBLT also sees topmost windows. A fresh cover is drawn in
@@ -346,13 +345,16 @@ impl Plane {
     }
     fn retire_live(&mut self){
         self.departing=None;
+        self.retire_covered();
         if let Some(layer) = &self.hold {
             // A cropped still cannot replace the pixels behind the real Dock.
             // Keep only mirrors that reach into the uncovered strip. They
             // sample application windows directly, so cannot contain the Dock.
             let covered = self.edge.coverage().unwrap_or(layer.bounds);
             self.images.retain(|i| !covers(covered, i.route.bounds, i.route.screen));
-            if self.images.is_empty() {
+            if let Some(i)=self.images.first(){
+                self.edge.clip_live(self.hwnd,i.route.screen,covered);
+            } else {
                 unsafe{let _=ShowWindow(self.hwnd,SW_HIDE);}
             }
         }

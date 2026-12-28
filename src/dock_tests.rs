@@ -1347,13 +1347,41 @@ fn desktop_return_keeps_only_control_geometry_after_releasing_the_dib() {
         d.render(bottom-d.plate_h(),bottom);
         let before=footprint::Mask::read(&mut d).expect("visible alpha");
         assert!(!before.holes.is_empty());
+        let (w,h)=((before.bounds.right-before.bounds.left)as usize,(before.bounds.bottom-before.bounds.top)as usize);
+        let data=d.surface.as_mut().unwrap().bytes();
+        let mut old_mask=vec![false;w*h];
+        let mut seen=vec![false;w.div_ceil(12)*h.div_ceil(12)];
+        for (i,_) in data.as_chunks::<4>().0.iter().enumerate().filter(|(_,p)|p[3]!=0) {
+            let (x,y)=((i%w)/12*12,(i/w)/12*12);
+            if !std::mem::replace(&mut seen[(y/12)*w.div_ceil(12)+x/12],true) {
+                for j in y.saturating_sub(3)..(y+15).min(h) {
+                    old_mask[j*w+x.saturating_sub(3)..j*w+(x+15).min(w)].fill(true);
+                }
+            }
+        }
+        let redundant=data.as_chunks::<4>().0.iter().zip(old_mask).filter(|(p,b)|p[3]==0 && *b).count();
+        let ink=before.holes.iter().map(|r|r.right-r.left).sum::<i32>();
+        let shade=before.shadows.iter().map(|s|s.rect.right-s.rect.left).sum::<i32>();
+        assert_eq!(ink as usize,data.as_chunks::<4>().0.iter().filter(|p|p[3]!=0).count());
+        assert!(redundant>0 && shade>0);
+        let mut timings=[0u128;25];
+        for time in &mut timings {
+            let start=std::time::Instant::now();
+            std::hint::black_box(footprint::Mask::scan(hwnd,before.bounds,data).unwrap());
+            *time=start.elapsed().as_micros();
+        }
+        timings.sort_unstable();
+        eprintln!("outline ink={ink} shadow={shade} former_transparent={redundant} extra_transparent=0 scan_p50_us={} scan_p95_us={}",timings[12],timings[23]);
         d.panels.beat_timer=false;
         d.awake=false;
         d.handle(DockEv::DiscardPress);
         assert!(d.surface.is_none());
         let retired=footprint::Mask::read(&mut d).expect("mask after DIB retirement");
         assert_eq!(before,retired);
-        assert!(retired.holes.len()<=192);
+        let bytes=std::mem::size_of_val(&*retired.holes)+std::mem::size_of_val(&*retired.shadows);
+        assert!(!retired.shadows.is_empty());
+        assert!(bytes<=148*1024);
+        eprintln!("retired mask {}x{} runs={} shadow_runs={} bytes={bytes}",retired.bounds.right-retired.bounds.left,retired.bounds.bottom-retired.bounds.top,retired.holes.len(),retired.shadows.len());
         d.handle(DockEv::DiscardPress);
         assert_eq!(footprint::Mask::read(&mut d).unwrap(),before);
         // A changed size or monitor origin must invalidate stale geometry.
