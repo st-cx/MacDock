@@ -349,9 +349,20 @@ enum Waiting {
 struct Publication {
     waiting: Option<Waiting>,
     has_pixels: bool,
+    // The UI kept its old glass through the slide. The new catalog still
+    // needs all its sources before its first frame can safely replace it.
+    retained: bool,
 }
 
 impl Publication {
+    fn reopened(had_pixels: bool, desktop: bool) -> Self {
+        Self { retained: had_pixels && !desktop, ..Self::default() }
+    }
+
+    fn idle_empty(&mut self, now: u64, had_pixels: bool) -> bool {
+        self.send(now, had_pixels, true, false)
+    }
+
     fn deadline(&self) -> Option<u64> {
         self.waiting.map(|wait| match wait {
             Waiting::Window(t) | Waiting::Empty(t) => t,
@@ -368,7 +379,7 @@ impl Publication {
             if !matches!(self.waiting, Some(Waiting::Window(_))) {
                 self.waiting = Some(Waiting::Window(now + 185));
             }
-        } else if !pixels && self.has_pixels {
+        } else if !pixels && (self.has_pixels || self.retained) {
             self.waiting.get_or_insert(Waiting::Empty(now + 120));
         } else {
             self.waiting = None;
@@ -377,6 +388,7 @@ impl Publication {
             return false;
         }
         self.waiting = None;
+        self.retained = false;
         self.has_pixels = pixels;
         true
     }
@@ -412,6 +424,7 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
             let closer = spawn_closer(shared.clone(),notify);
             let mut next_frame=Publication::default();
             let mut epoch=0;
+            let mut region = RECT::default();
             let mut empty_since = std::time::Instant::now();
             let mut opening: Option<(u64, Arc<PreviewSlot>)> = None;
             loop {
@@ -435,11 +448,11 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                             // Re-enumerate once on the worker. If Explorer
                             // skipped a layout event, this still discovers the
                             // incoming window. An actual desktop clears once.
-                            let Some((_,c))=&active else {
-                                next_frame=Publication::default();
-                                continue;
-                            };
-                            Job::Update { region: c.region, epoch, had_pixels: next_frame.has_pixels }
+                            // A retained UI image can outlive an idle device.
+                            // Retrying an empty catalog must not require one.
+                            if crate::game::protected(region) { Job::Clear } else {
+                                Job::Update { region, epoch, had_pixels: next_frame.has_pixels || next_frame.retained }
+                            }
                         }
                     }
                 } else if shared.retiring.blocked.load(Ordering::Acquire) {
@@ -472,6 +485,20 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                     job = j; // only the latest region matters
                 }
                 shared.busy_since.store(now_ms(), Ordering::Relaxed);
+                // Coalesced jobs may skip Clear. Keep only the latest
+                // region and discard deadlines from all previous epochs.
+                let mut reopened = false;
+                if let Job::Update { region: r, epoch: next, had_pixels } = &job {
+                    region = *r;
+                    reopened = epoch != *next;
+                    if reopened {
+                        epoch = *next;
+                        let desktop = *had_pixels && !panel && crate::is_desktop(unsafe { GetForegroundWindow() });
+                        next_frame = Publication::reopened(*had_pixels, desktop);
+                    }
+                } else {
+                    next_frame = Publication::default();
+                }
                 if let Job::Approach(request) = job {
                     // A coalesced Clear must still close the preceding WGC
                     // sessions. A preview never opens a device or a session.
@@ -480,7 +507,6 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                         c.clear();
                         c.staging = None;
                     }
-                    next_frame = Publication::default();
                     opening = request.sample();
                     shared.busy_since.store(0, Ordering::Relaxed);
                     continue;
@@ -490,11 +516,14 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                         Job::Update { region: r, epoch: next, had_pixels } => {
                             let needed = !windows_under(&visible_region(*r, panel)).is_empty();
                             if !panel && !needed {
-                                shared.desktop_epoch.store(next.wrapping_add(1), Ordering::Release);
                                 // The Dock may have held the last good image while a
                                 // desktop slide outlived the idle worker's device.
                                 // Retire that image without spinning D3D back up.
-                                if *had_pixels {
+                                let publish = next_frame.idle_empty(now_ms(), *had_pixels);
+                                if next_frame.deadline().is_none() {
+                                    shared.desktop_epoch.store(next.wrapping_add(1), Ordering::Release);
+                                }
+                                if publish {
                                     shared.publish(notify, *next, Vec::new());
                                 }
                             }
@@ -521,21 +550,11 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                 let (_,c)=active.as_mut().unwrap();
                 let had_windows=!c.caps.is_empty();
                 let changed = match job {
-                    Job::Update { region: r, epoch: next, .. } => {
-                        // A very fast reversal may coalesce Clear and Update.
-                        // Republish a matching static crop even when unchanged.
-                        let reopened=next!=epoch;
-                        if reopened {next_frame=Publication::default();}
-                        epoch=next;
-                        let changed = c.update(r);
-                        if !panel && c.order.is_empty() {
-                            shared.desktop_epoch.store(next.wrapping_add(1), Ordering::Release);
-                        }
-                        changed || reopened
-                    }
+                    // Always re-enumerate, even when a matching static
+                    // crop is being republished after a quick reversal.
+                    Job::Update { region: r, .. } => c.update(r) || reopened,
                     Job::Clear | Job::Approach(_) => {
                         c.clear();
-                        next_frame=Publication::default();
                         false
                     }
                 };
@@ -562,6 +581,9 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                 } else {
                     next_frame.send(now_ms(),changed,ready,c.caps.values().any(|cap|cap.crop.is_some()))
                 };
+                if !panel && matches!(job, Job::Update { .. }) && c.order.is_empty() && next_frame.deadline().is_none() {
+                    shared.desktop_epoch.store(epoch.wrapping_add(1), Ordering::Release);
+                }
                 if publish {
                     shared.publish(notify, epoch, c.strips());
                 }

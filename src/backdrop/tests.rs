@@ -1,6 +1,50 @@
 use super::*;
 use std::time::{Duration, Instant};
 use windows::core::w;
+
+#[test]
+fn restore_filters_a_transient_empty_catalog_with_or_without_a_device() {
+    for idle in [true, false] {
+        let mut out = Publication::reopened(true, false);
+        let empty = |out: &mut Publication, ms| {
+            if idle { out.idle_empty(ms, true) } else { out.send(ms, true, true, false) }
+        };
+        assert!(!empty(&mut out, 10), "a single empty snapshot flashed wallpaper, idle={idle}");
+        assert!(!empty(&mut out, 48));
+        assert_eq!(out.deadline(), Some(130), "layout traffic cannot postpone the retry");
+        assert!(!out.send(78, true, false, false));
+        assert_eq!(out.deadline(), Some(263));
+        assert!(!out.send(79, true, false, true), "a rear layer is not a complete scene");
+        assert!(out.send(92, true, true, true));
+        assert!(out.deadline().is_none() && out.has_pixels);
+    }
+}
+
+#[test]
+fn restore_still_clears_a_real_desktop_and_times_out_a_missing_window() {
+    for idle in [false, true] {
+        let empty = |out: &mut Publication, ms| {
+            if idle { out.idle_empty(ms, true) } else { out.send(ms, true, true, false) }
+        };
+        let mut out = Publication::reopened(true, true);
+        assert!(empty(&mut out, 10), "an actual desktop must clear immediately");
+        assert!(out.deadline().is_none());
+        let mut out = Publication::reopened(true, false);
+        assert!(!empty(&mut out, 200));
+        assert!(!empty(&mut out, 319));
+        assert!(empty(&mut out, 320), "the absent window cannot leave old content indefinitely");
+        assert!(!out.has_pixels && out.deadline().is_none());
+        let mut out = Publication::reopened(true, false);
+        assert!(!empty(&mut out, 400));
+        assert!(!out.send(520, true, false, false));
+        assert!(!out.send(704, false, false, false));
+        assert!(out.send(705, false, false, false));
+        assert!(out.send(802, true, true, true), "late pixels must still arrive");
+    }
+    let mut clear = Publication::reopened(false, false);
+    assert!(!clear.idle_empty(0, false));
+    assert!(clear.deadline().is_none());
+}
 #[test]
 fn retirement_caps_churn_wakes_once_and_detects_a_stuck_closer() {
     let state = Retiring::default();
