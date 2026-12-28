@@ -80,7 +80,6 @@ fn eligible(source: Source, bounds: RECT) -> bool {
     }
     unsafe {
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-        let excluded = WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP;
         if ex & WS_EX_LAYERED.0 != 0 {
             // No colour key, per-pixel alpha or partially transparent window.
             let (mut alpha, mut flags) = (0, LWA_ALPHA);
@@ -92,7 +91,7 @@ fn eligible(source: Source, bounds: RECT) -> bool {
             }
         }
         IsIconic(h).as_bool()
-            && ex & excluded.0 == 0
+            && ex & WS_EX_TRANSPARENT.0 == 0
             && GetAncestor(h, GA_ROOT) == h
             && crate::shell::window_pid(h) == source.1
     }
@@ -171,8 +170,30 @@ fn read(
     send: SyncSender<Pixmap>,
 ) -> Option<()> {
     let (w, h) = crop.size;
-    let sheet = Sheet::new(w, h)?;
-    let pic = Picture::bind(sheet.0, HWND(source.0 as *mut _), source.1)?;
+    let hwnd = HWND(source.0 as *mut _);
+    // A DirectComposition client can have transparent visuals even when the
+    // HWND isn't layered. An opaque backdrop would flatten them to alpha 255.
+    // Leave one keyed row outside the thumbnail to prove this compositor
+    // preserves transparency before trusting the image.
+    let keyed =
+        unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 } & WS_EX_NOREDIRECTIONBITMAP.0 != 0;
+    let size = (w, h + i32::from(keyed));
+    if size.1 > 16384 || w * size.1 > MAX_PIXELS {
+        return None;
+    }
+    let sheet = Sheet::new(w, size.1)?;
+    if keyed {
+        unsafe {
+            SetLayeredWindowAttributes(
+                sheet.0,
+                COLORREF(BACKGROUND),
+                255,
+                LWA_ALPHA | LWA_COLORKEY,
+            )
+            .ok()?;
+        }
+    }
+    let pic = Picture::bind(sheet.0, hwnd, source.1)?;
     let rect = RECT {
         left: 0,
         top: 0,
@@ -181,7 +202,10 @@ fn read(
     };
     let tile = Tile {
         source,
-        rect,
+        rect: RECT {
+            bottom: size.1,
+            ..rect
+        },
         index: 0,
     };
     if !valid()
@@ -202,7 +226,7 @@ fn read(
     }
     let gpu = capture_device()?;
     let (dev, ctx, rt) = gpu.get();
-    let session = open_session(&sheet, crop.size, rt, valid)?;
+    let session = open_session(&sheet, size, rt, valid)?;
     let handler =
         TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
             let _ = signal.try_send(());
@@ -231,7 +255,7 @@ fn read(
             }
             let frame = Lease(session.0.TryGetNextFrame().ok()?);
             let dims = frame.0.ContentSize().ok()?;
-            if (dims.Width, dims.Height) != crop.size {
+            if (dims.Width, dims.Height) != size {
                 return None;
             }
             let mut batch = read_tiles(
@@ -239,10 +263,14 @@ fn read(
                 ctx,
                 &frame.texture()?,
                 std::slice::from_ref(&tile),
-                (w as u32, h as u32),
+                (w as u32, size.1 as u32),
             )?;
             drop(frame);
-            if let Some((_, image)) = batch.pop().filter(|(_, p)| opaque(p)) {
+            if let Some((_, image)) = batch.pop() {
+                let image = if keyed { strip_key(image)? } else { image };
+                if !opaque(&image) {
+                    continue;
+                }
                 if valid() && eligible(source, crop.bounds) {
                     // Return the sole BGRA allocation before WGC teardown.
                     send.try_send(image).ok()?;
@@ -256,6 +284,17 @@ fn read(
     result
 }
 
+fn strip_key(image: Pixmap) -> Option<Pixmap> {
+    let (w, h) = (image.width(), image.height().checked_sub(1)?);
+    let mut data = image.take();
+    let end = data.len() - w as usize * 4;
+    if data[end..].as_chunks::<4>().0.iter().any(|c| c[3] != 0) {
+        return None;
+    }
+    data.truncate(end); // reuse the frame allocation, without the probe row
+    Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(w, h)?)
+}
+
 fn opaque(image: &Pixmap) -> bool {
     // read_tiles already rejects black/empty frames. Refuse an interrupted
     // paint exposing the sheet's background or a transparent edge.
@@ -267,6 +306,9 @@ fn opaque(image: &Pixmap) -> bool {
         .iter()
         .all(|c| c[3] == 255 && *c != key)
 }
+
+#[cfg(test)]
+mod composition;
 
 #[cfg(test)]
 mod tests {
@@ -324,6 +366,20 @@ mod tests {
         .is_none());
         assert!(Crop::new(B, RECT { right: -2440, ..B }).is_some());
         assert!(Request::start(HWND::default(), 0, B, R).is_none());
+    }
+
+    #[test]
+    fn key_requires_a_transparent_guard_and_reuses_the_strip() {
+        let mut image = Pixmap::new(900, 83).unwrap();
+        image.data_mut()[..900 * 82 * 4].fill(255);
+        let mut flattened = image.clone();
+        *flattened.data_mut().last_mut().unwrap() = 255;
+        assert!(strip_key(flattened).is_none());
+        let ptr = image.data().as_ptr();
+        let strip = strip_key(image).unwrap();
+        assert_eq!(strip.data().as_ptr(), ptr);
+        assert_eq!((strip.width(), strip.height()), (900, 82));
+        assert!(opaque(&strip));
     }
 
     #[test]
