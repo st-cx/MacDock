@@ -55,7 +55,7 @@ fn begin(g: &mut Genie, h: HWND) {
     image.fill(tiny_skia::Color::from_rgba8(40, 80, 180, 255));
     assert!(g.play(
         h.0 as isize,
-        Arc::new(image),
+        Arc::new(image.into()),
         WIN,
         ICON,
         false,
@@ -256,7 +256,7 @@ fn browser_landing_waits_for_a_visible_client_and_bounds_dirty_content() {
         assert!(composited_client(h));
         assert!(g.play(
             h.0 as isize,
-            Arc::new(Pixmap::new(200, 140).unwrap()),
+            Arc::new(Pixmap::new(200, 140).unwrap().into()),
             WIN,
             ICON,
             true,

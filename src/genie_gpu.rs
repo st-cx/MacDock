@@ -7,6 +7,7 @@
 
 use std::sync::{Arc, Weak};
 
+use crate::genie::Frame;
 use tiny_skia::Pixmap;
 #[cfg(not(genie_embedded))]
 use windows::core::PCSTR;
@@ -37,7 +38,7 @@ const MAX_WARM_IMAGE: u64 = 24 * MIB;
 // One CPU-writable transfer pool, separate from the swap and mip-chain
 // budget. Never retain a pool per window or keep it through idle.
 const MAX_UPLOAD: u64 = 16 * MIB;
-type Mesh<'a> = (&'a Arc<Pixmap>, &'a [(f64, f64, f64)], Look);
+type Mesh<'a> = (&'a Arc<Frame>, &'a [(f64, f64, f64)], Look);
 
 fn upload_extent((w, h): (u32, u32)) -> Option<(u32, u32)> {
     if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
@@ -92,7 +93,7 @@ fn retention(extent: (u32, u32), image_bytes: u64, budget: u64) -> Warm {
 /// Keep only a weak key. A new Arc with the same dimensions may reuse
 /// storage but never the previous pixels, even after allocator reuse.
 struct Snapshot {
-    source: Weak<Pixmap>,
+    source: Weak<Frame>,
     size: (u32, u32),
     texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
@@ -104,7 +105,7 @@ struct Upload {
 }
 
 impl Upload {
-    fn new(dev: &ID3D11Device, extent: (u32, u32), initial: Option<&Pixmap>) -> Option<Self> {
+    fn new(dev: &ID3D11Device, extent: (u32, u32), initial: Option<&Frame>) -> Option<Self> {
         // On the cold path the driver can populate all the rows as part
         // of allocation. It must never read padding from the Pixmap.
         let extent = initial.map_or(extent, |p| (p.width(), p.height()));
@@ -137,7 +138,7 @@ impl Upload {
         &self,
         ctx: &ID3D11DeviceContext,
         dst: &ID3D11Texture2D,
-        img: &Pixmap,
+        img: &Frame,
         top: u32,
         cols: u32,
     ) -> bool {
@@ -628,7 +629,7 @@ impl Gpu {
     #[cfg(test)]
     pub fn draw(
         &mut self,
-        img: &Arc<Pixmap>,
+        img: &Arc<Frame>,
         rows: &[(f64, f64, f64)],
         origin: (f64, f64),
         alpha: f32,
@@ -651,7 +652,7 @@ impl Renderer {
     fn prime(&mut self) -> windows::core::Result<()> {
         // The composition tree has no target. This 8x8 transparent sample
         // warms the same texture, mip and shader paths as a user gesture.
-        let sample = Arc::new(Pixmap::new(8, 8).ok_or(windows::Win32::Foundation::E_FAIL)?);
+        let sample = Arc::new(Frame::from(Pixmap::new(8, 8).ok_or(windows::Win32::Foundation::E_FAIL)?));
         self.target = Some(self.create_target()?);
         let result = self.draw_many(
             &[(&sample, &[(0., 8., 0.), (0., 8., 8.)], Look::flat(8., 8.))],
@@ -785,7 +786,7 @@ impl Renderer {
     // Whole-image UpdateSubresource can leave differently sized command
     // buffers resident after a burst. Keep the transfer pool independent
     // of the destination, which always has the exact source dimensions.
-    fn stage_upload(&mut self, dst: &ID3D11Texture2D, img: &Pixmap) -> bool {
+    fn stage_upload(&mut self, dst: &ID3D11Texture2D, img: &Frame) -> bool {
         #[cfg(test)]
         if self.direct_upload {
             return false;
@@ -827,7 +828,7 @@ impl Renderer {
     /// allocation only if no mesh in this frame references the old source.
     fn texture(
         &mut self,
-        img: &Arc<Pixmap>,
+        img: &Arc<Frame>,
         meshes: &[Mesh<'_>],
     ) -> windows::core::Result<ID3D11ShaderResourceView> {
         let key = Arc::as_ptr(img);
@@ -1190,7 +1191,7 @@ mod tests {
                 255,
             ]);
         }
-        let img = Arc::new(image);
+        let img = Arc::new(Frame::from(image));
         let win = R {
             x: 81.,
             y: 39.,
@@ -1265,7 +1266,7 @@ mod tests {
             let tone = if (i % w + i / w) % 2 == 0 { 246 } else { 12 };
             *px = [tone, tone, tone, 255];
         }
-        let img = Arc::new(image);
+        let img = Arc::new(Frame::from(image));
         let base = Look::flat(w as f64, h as f64);
         let rows = [(-340., -20., 10.), (-340., -20., 210.)];
         let mut render = |k| {
@@ -1345,7 +1346,7 @@ mod tests {
         let _desktop = crate::desktop_tests::Desktop::isolated();
         let mut image = Pixmap::new(1920, 978).unwrap();
         image.fill(tiny_skia::Color::from_rgba8(31, 64, 202, 255));
-        let img = Arc::new(image);
+        let img = Arc::new(Frame::from(image));
         // Same device, shader, input, fixed work and readback boundary.
         // Only the timing of the full release changes between the runs.
         let mut g = probe();
@@ -1542,7 +1543,7 @@ mod tests {
                 let (x, y) = (i % w as usize, i / w as usize);
                 *px = [(x + seed) as u8, (y + seed) as u8, (x ^ y) as u8, 255];
             }
-            let img = Arc::new(img);
+            let img = Arc::new(Frame::from(img));
             let look = Look::flat(w as f64, h as f64);
             for scale in [1., 0.277] {
                 let right = w as f64 * scale;
@@ -1584,14 +1585,16 @@ mod tests {
                 let (x, y) = (i % w as usize, i / w as usize);
                 *px = [(x + seed) as u8, (y ^ (seed * 17)) as u8, (x ^ y) as u8, 255];
             }
-            let img = Arc::new(image);
+            let mut dib = crate::gfx::Surface::new(w,h).unwrap();
+            dib.bytes().copy_from_slice(image.data());
+            let native = Arc::new(Frame::captured(dib).unwrap());
+            let img = Arc::new(Frame::from(image));
             let look = Look::flat(w as f64, h as f64);
             for scale in [1., 0.277] {
                 let right = w as f64 * scale;
                 let rows = [(0., right, 0.), (0., right, h as f64 * scale)];
-                for renderer in [&mut g, &mut reference] {
-                    renderer.draw_many(&[(&img, &rows, look)], (0., 0.), 1., false).unwrap();
-                }
+                g.draw_many(&[(&native, &rows, look)], (0., 0.), 1., false).unwrap();
+                reference.draw_many(&[(&img, &rows, look)], (0., 0.), 1., false).unwrap();
                 let (actual, expected) = unsafe { (pixels(&g), pixels(&reference)) };
                 let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
                 assert_eq!(mismatch, None, "{w}x{h} scale {scale}");
@@ -1638,7 +1641,7 @@ mod tests {
             for (round, &(w, h)) in sizes.iter().cycle().take(24).enumerate() {
                 let mut image = Pixmap::new(w, h).unwrap();
                 image.fill(tiny_skia::Color::from_rgba8(25, (round * 6) as u8, 244, 255));
-                let img = Arc::new(image);
+                let img = Arc::new(Frame::from(image));
                 let win = R { x: 0., y: 0., w: w as f64, h: h as f64 };
                 let icon = R { x: win.w / 2., y: win.h + 45., w: 44., h: 44. };
                 let start = Instant::now();
@@ -1683,7 +1686,7 @@ mod tests {
         for tone in [17, 63, 139, 238] {
             let mut image = Pixmap::new(w, h).unwrap();
             image.fill(tiny_skia::Color::from_rgba8(tone, 83, 29, 255));
-            let img = Arc::new(image);
+            let img = Arc::new(Frame::from(image));
             g.set_area(0, 0, w + 90, h + 90).unwrap();
             g.draw(&img, &rows, (0., 0.), 1.).unwrap();
             let sampled = unsafe { pixels(&g) };
@@ -1706,7 +1709,7 @@ mod tests {
         // the next large swap chain allocation.
         g.set_area(0, 0, 2120, 1348).unwrap();
         assert!(g.renderer.tex.is_empty());
-        let small = Arc::new(Pixmap::new(128, 128).unwrap());
+        let small = Arc::new(Frame::from(Pixmap::new(128, 128).unwrap()));
         g.draw(&small, &rows, (0., 0.), 1.).unwrap();
         g.release_texture();
         g.renderer.release_under(WARM_BYTES);
@@ -1735,7 +1738,7 @@ mod tests {
                 255,
             ];
         }
-        let img = Arc::new(image);
+        let img = Arc::new(Frame::from(image));
         let rows = [(-330., -10., 25.), (-330., -10., 225.)];
         for (w, h) in [
             (320, 200),
@@ -1839,7 +1842,7 @@ mod tests {
         let image = |v| {
             let mut p = Pixmap::new(40, 96).unwrap();
             p.fill(tiny_skia::Color::from_rgba8(v, 52, 147, 255));
-            Arc::new(p)
+            Arc::new(Frame::from(p))
         };
         let full = [(0., 40., 0.), (0., 40., 96.)];
         let first = image(23);

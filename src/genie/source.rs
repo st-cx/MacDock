@@ -113,7 +113,7 @@ impl Genie {
     }
 }
 
-pub(super) fn proportional(img: &Pixmap, rect: R) -> bool {
+pub(super) fn proportional(img: tiny_skia::PixmapRef<'_>, rect: R) -> bool {
     // Scaled previews round their dimensions independently, by up to one
     // pixel per axis. Avoid treating a different aspect ratio as this client.
     rect.w > 0.
@@ -137,7 +137,7 @@ pub(super) fn restorable(s: &Snap, h: HWND) -> bool {
     s.pid != 0
         && shell::window_pid(h) == s.pid
         && !is_contour(&s.img)
-        && proportional(&s.img, s.rect)
+        && proportional(s.img.view(), s.rect)
         && (s.minimized || s.at.elapsed() <= REAR_LIMIT)
 }
 
@@ -150,7 +150,7 @@ thread_local! {
 
 pub(super) fn reusable(s: &Snap, h: HWND, front: bool) -> bool {
     let limit = if front { CAPTURE_LIMIT } else { REAR_LIMIT };
-    if s.cold || s.at.elapsed() > limit || is_contour(&s.img) || !proportional(&s.img, s.rect) {
+    if s.cold || s.at.elapsed() > limit || is_contour(&s.img) || !proportional(s.img.view(), s.rect) {
         return false;
     }
     let Some(bounds) = window_rect(h) else {
@@ -191,13 +191,15 @@ fn guarded_copy<T>(mut eligible: impl FnMut() -> bool, copy: impl FnOnce() -> Op
 }
 
 /// Worker only. No screen access if the target or its desktop changed.
-pub(super) fn screen(h: HWND, pid: u32, rect: RECT, limit: i32) -> Option<Pixmap> {
+pub(super) fn screen<T>(
+    h: HWND, pid: u32, rect: RECT, limit: i32, finish: impl FnOnce(Surface) -> Option<T>,
+) -> Option<T> {
     guarded_copy(
         || {
             foreground(h, pid, rect)
                 && exposed(h, rect, |pt| unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) })
         },
-        || grab(rect, limit),
+        || finish(grab_surface(rect, limit)?),
     )
 }
 
@@ -220,7 +222,7 @@ mod tests {
                 w: 2560.,
                 h: 1440.,
             },
-            img: Arc::new(Pixmap::new(2560, 1440).unwrap()),
+            img: Arc::new(Frame::from(Pixmap::new(2560, 1440).unwrap())),
         };
         for ms in [0, 85, 115, 175, 449, 450] {
             assert!(!s.expired_large_preview(at + Duration::from_millis(ms), CAPTURE_LIMIT));
@@ -234,7 +236,7 @@ mod tests {
         s.minimized = true;
         assert!(!s.expired_large_preview(later, CAPTURE_LIMIT));
         s.minimized = false;
-        s.img = Arc::new(Pixmap::new(1536, 1024).unwrap());
+        s.img = Arc::new(Frame::from(Pixmap::new(1536, 1024).unwrap()));
         assert_eq!(s.img.data().len(), SNAP_BYTES_ON_SCREEN);
         assert!(!s.expired_large_preview(later, CAPTURE_LIMIT));
     }
@@ -377,7 +379,7 @@ mod tests {
         assert_eq!(bytes, 14_745_600);
         assert!(g.play(
             key,
-            Arc::new(image),
+            Arc::new(Frame::from(image)),
             rect,
             icon,
             true,
@@ -476,8 +478,8 @@ mod tests {
             w: 1000.,
             h: 800.,
         };
-        assert!(proportional(&Pixmap::new(128, 102).unwrap(), area));
-        assert!(!proportional(&Pixmap::new(128, 72).unwrap(), area));
+        assert!(proportional(Pixmap::new(128, 102).unwrap().as_ref(), area));
+        assert!(!proportional(Pixmap::new(128, 72).unwrap().as_ref(), area));
     }
 
     #[test]
@@ -506,7 +508,7 @@ mod tests {
             let mut s = Snap {
                 minimized: false,
                 pid: shell::window_pid(h),
-                img: Arc::new(Pixmap::new(240, 160).unwrap()),
+                img: Arc::new(Frame::from(Pixmap::new(240, 160).unwrap())),
                 cold: false,
                 at: Instant::now(),
                 rect: R {

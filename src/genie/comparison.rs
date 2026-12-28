@@ -17,7 +17,7 @@ fn compare_genie_native_motion() {
         let b = (i % 199) as u8;
         p.copy_from_slice(&[b, (i / 1680) as u8, 255 - b, 255]);
     }
-    let tile = Arc::new(tile);
+    let tile = Arc::new(Frame::from(tile));
     let win = R {
         x: 90.,
         y: 44.,

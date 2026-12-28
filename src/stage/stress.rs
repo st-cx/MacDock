@@ -289,6 +289,29 @@ fn dock_click_retires_an_obsolete_sidebar_flight() {
             assert!(unsafe { IsWindow(motion).as_bool() });
             advance(&mut r, 225);
             r.direct_tick(desired.0);
+            // The cover must be gone now, even though the empty host can
+            // still be reused. Advance() changes frame time, not Win32 timers.
+            assert!(r.direct.is_none());
+            let empty = r.idle_motion.as_deref().expect("hidden motion host");
+            assert_eq!(empty.host, motion);
+            assert!(!unsafe { IsWindowVisible(motion) }.as_bool());
+            assert!(empty.tracks.is_empty() && empty.still.is_none() && empty.handoff.is_none());
+            assert!(empty.pending.is_none() && empty.restoring.is_none() && empty.outgoing.is_none());
+            // Require the real timer to fire on this private desktop. The
+            // local Rail is detached from RAILS, so route its message here.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let mut msg = MSG::default();
+                if unsafe { PeekMessageW(&mut msg, r.host, WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool()
+                    && msg.wParam.0 == RETIRE_HOST
+                {
+                    r.event_at(WM_TIMER, RETIRE_HOST, POINT::default());
+                    break;
+                }
+                assert!(Instant::now() < deadline, "motion host retirement timer missing");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(r.idle_motion.is_none());
             assert!(
                 !unsafe { IsWindow(motion).as_bool() },
                 "stale cover was not released"
@@ -578,7 +601,7 @@ fn alternating_stage_and_genie() {
         let mut genie = crate::genie::Genie::new();
         let mut tile = tiny_skia::Pixmap::new(1050, 630).unwrap();
         tile.fill(tiny_skia::Color::from_rgba8(43, 119, 242, 255));
-        let tile = std::sync::Arc::new(tile);
+        let tile = std::sync::Arc::new(crate::genie::Frame::from(tile));
         let mut inputs = vec![];
         let mut frames = vec![];
         let mut initial = (0, 0);
@@ -1035,7 +1058,7 @@ fn user_alternates_rail_and_dock_without_parallel_overlays() {
         let mut genie = crate::genie::Genie::new();
         let mut img = tiny_skia::Pixmap::new(2560,1392).unwrap();
         img.fill(tiny_skia::Color::from_rgba8(54,156,94,255));
-        let tile = std::sync::Arc::new(img);
+        let tile = std::sync::Arc::new(crate::genie::Frame::from(img));
         let mut peak = footprint();
         let mut timings = Vec::new();
         let mut initial = (0,0);

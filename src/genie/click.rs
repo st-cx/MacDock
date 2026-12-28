@@ -4,7 +4,7 @@
 use super::*;
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 
-type Pictures = Vec<(isize, Pixmap, R)>;
+pub(super) type Pictures = Vec<(isize, Frame, R)>;
 const CLICK_WAIT: Duration = Duration::from_millis(85);
 
 // The UI is the sole owner. A replacement, timeout or Stage selection
@@ -122,7 +122,7 @@ impl Genie {
                 let h = hwnd_of(key);
                 let mut pictures = Vec::new();
                 if !has_full {
-                    if let Some(img) = source::screen(h, pid, bounds, SNAP_W) {
+                    if let Some(img) = source::screen(h, pid, bounds, SNAP_W, Frame::captured) {
                         pictures.push((
                             key,
                             img,
@@ -141,7 +141,7 @@ impl Genie {
                         .filter(|(k, p)| shell::window_pid(hwnd_of(*k)) == *p)
                         .map(|(k, _)| k)
                         .collect();
-                    pictures.extend(grab_windows(&extra, &request));
+                    pictures.extend(grab_windows(&extra, &request).into_iter().map(|(key,img,r)| (key,img.into(),r)));
                 }
                 let _ = tx.send(pictures);
             })
@@ -213,7 +213,7 @@ impl Genie {
             .into_iter()
             .filter(|(k, img, rect)| {
                 job.started.elapsed() < source::CAPTURE_LIMIT
-                    && source::proportional(img, *rect)
+                    && source::proportional(img.view(), *rect)
                     && live.contains(&hwnd_of(*k))
                     && switch::visible_client(hwnd_of(*k))
                     && window_rect(hwnd_of(*k)).is_some_and(|r| matches(*rect, r))

@@ -91,7 +91,7 @@ impl Record {
             // Only a published minimize is cooled in-place. A disk-only
             // contour has no such guarantee (e.g. a legacy filename).
             if s.minimized && !is_contour(&s.img) {
-                if !source::proportional(&s.img, s.rect) {
+                if !source::proportional(s.img.view(), s.rect) {
                     return None;
                 }
                 // Reuse all filename validation, but leave even the existence
@@ -119,10 +119,10 @@ impl Record {
         }
         let (image, scaled) =
             crate::gfx::read_snapshot(&self.path.to_string_lossy(), 4096, self.limit, current)?;
-        source::proportional(&image, self.rect).then(|| Decoded {
+        source::proportional(image.as_ref(), self.rect).then(|| Decoded {
             key: self.key,
             pid: self.pid,
-            img: Arc::new(image),
+            img: Arc::new(Frame::from(image)),
             scaled,
         })
     }
@@ -135,7 +135,7 @@ pub(super) struct ReadAhead {
     key: isize,
     pid: u32,
     at: Instant,
-    preview: std::sync::Weak<Pixmap>,
+    preview: std::sync::Weak<Frame>,
     detail: Detail,
 }
 
@@ -171,7 +171,7 @@ impl ReadAhead {
 struct Decoded {
     key: isize,
     pid: u32,
-    img: Arc<Pixmap>,
+    img: Arc<Frame>,
     scaled: bool,
 }
 
@@ -245,7 +245,7 @@ impl Detail {
                 continue;
             }
             if let Some(it) = items.iter_mut().find(|it| it.h == key && it.pid == pid) {
-                if !it.win.blocked() && source::proportional(&img, it.win) {
+                if !it.win.blocked() && source::proportional(img.view(), it.win) {
                     it.cold = scaled;
                     it.img = img;
                 }
@@ -261,7 +261,7 @@ fn published_cold_preview_skips_enumeration_and_keeps_bounds() {
         pid: 71,
         cold: true,
         minimized: true,
-        img: Arc::new(Pixmap::new(384, 216).unwrap()),
+        img: Arc::new(Frame::from(Pixmap::new(384, 216).unwrap())),
         rect: R {
             x: -2560.,
             y: -75.,
@@ -338,7 +338,7 @@ fn disk_restore_is_bounded_and_checks_pid() {
         pid,
         cold: true,
         minimized: true,
-        img: Arc::new(Pixmap::new(160, 100).unwrap()),
+        img: Arc::new(Frame::from(Pixmap::new(160, 100).unwrap())),
         rect: R {
             x: -123.,
             y: 12.,
@@ -408,7 +408,7 @@ fn disk_restore_is_bounded_and_checks_pid() {
     assert!(expired.accept(h, &cold).is_none());
     let replaced = start_read(&cold);
     let mut cold = cold;
-    cold.img = Arc::new(cold.img.as_ref().clone());
+    cold.img = Arc::new(Frame::from(cold.img.view().to_owned()));
     assert!(replaced.accept(h, &cold).is_none());
     let pending = start_read(&cold);
     let flag = pending.detail.cancelled.clone();
@@ -465,7 +465,7 @@ mod handoff {
         }
     }
 
-    fn fixture(loaded: bool, run: impl FnOnce(&mut Genie, HWND, &str, &Arc<Pixmap>)) {
+    fn fixture(loaded: bool, run: impl FnOnce(&mut Genie, HWND, &str, &Arc<Frame>)) {
         let _desk = crate::desktop_tests::Desktop::isolated();
         let h = unsafe {
             let h = CreateWindowExW(
@@ -492,8 +492,8 @@ mod handoff {
         g.gpu_tried = true;
         let mut full = Pixmap::new(800, 500).unwrap();
         full.fill(tiny_skia::Color::WHITE);
-        let full = Arc::new(full);
-        let preview = Arc::new(cold_frame(&full).unwrap());
+        let full = Arc::new(Frame::from(full));
+        let preview = Arc::new(Frame::from(cold_frame(full.view()).unwrap()));
         let path = snapshot_path(key, pid, RECTANGLE);
         std::fs::create_dir_all(snap_dir()).unwrap();
         assert!(crate::gfx::save_png(

@@ -36,7 +36,7 @@ fn combined_native_frames() {
         for (i,p) in tile.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *p=[(i%199) as u8,(i/1680) as u8,195,255];
         }
-        let tile=Arc::new(tile);
+        let tile=Arc::new(crate::genie::Frame::from(tile));
         let mut clock=FrameClock::new();
         d.handle(DockEv::EdgeArrival);
         let mut reveal=Vec::new();

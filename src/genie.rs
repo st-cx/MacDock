@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tiny_skia::{IntSize, Pixmap};
+use tiny_skia::{IntSize, Pixmap, PixmapRef};
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWM_TIMING_INFO};
@@ -24,6 +24,10 @@ mod scanline;
 mod group;
 mod timeline;
 mod archive;
+mod cold;
+mod frame;
+use cold::cold_frame;
+pub(crate) use frame::Frame;
 mod source;
 mod click;
 mod press;
@@ -534,7 +538,7 @@ fn shape(win: R, icon: R, p: f64) -> [(f64, f64, f64); ROWS + 1] {
 /// screen (`ox`, `oy`). Scanline by scanline: find the strip, interpolate its edges, sample bilinearly in
 /// fixed point (two channels per u32 lane pair). Split into non-overlapping
 /// scanline blocks. The GPU path never needs the CPU thread pool.
-fn raster(dst: &mut [u8], stride: usize, ox: f64, oy: f64, w: usize, h: usize, rows: &[(f64, f64, f64)], tex: &Pixmap) {
+fn raster(dst: &mut [u8], stride: usize, ox: f64, oy: f64, w: usize, h: usize, rows: &[(f64, f64, f64)], tex: PixmapRef<'_>) {
     let (tw,th)=(tex.width() as usize,tex.height() as usize);
     let Some(required)=h.checked_sub(1).and_then(|n|n.checked_mul(stride)).and_then(|n|n.checked_add(w)) else{return};
     if rows.len()<=ROWS || w==0 || w>stride || required>dst.len()/4{return;}
@@ -670,7 +674,7 @@ struct Column {
     top:f64,bottom:f64,step:f64,coverage:f64
 }
 
-fn raster_side(dst:&mut [u8],stride:usize,ox:f64,oy:f64,w:usize,h:usize,rows:&[(f64,f64,f64)],tex:&Pixmap){
+fn raster_side(dst:&mut [u8],stride:usize,ox:f64,oy:f64,w:usize,h:usize,rows:&[(f64,f64,f64)],tex:PixmapRef<'_>){
     let Some(required)=h.checked_sub(1).and_then(|n|n.checked_mul(stride)).and_then(|n|n.checked_add(w)) else{return};
     if w==0 || w>stride || rows.len()!=ROWS+1 || required>dst.len()/4{return;}
     let pixels=&mut dst.as_chunks_mut::<4>().0[..required];
@@ -738,7 +742,7 @@ struct Snap {
     // Only the actual minimize endpoint remains valid for a prolonged
     // stay in the Dock. An incidental foreground preview expires.
     minimized: bool,
-    img: Arc<Pixmap>,
+    img: Arc<Frame>,
     rect: R, // screen pixels
     at: Instant,
 }
@@ -785,7 +789,7 @@ fn gdi_copy_keeps_channels_and_does_not_write_back(){
 
 /// Copies a window's pixels straight off the screen (the window in front is what's visible there), shrunk to
 /// at most `max_w` px wide by GDI (HALFTONE) so no bigger bitmap is ever allocated.
-pub(crate) fn grab(r: RECT, max_w: i32) -> Option<Pixmap> {
+fn grab_surface(r: RECT, max_w: i32) -> Option<Surface> {
     if crate::game::protected(r){return None;}
     let (w,h) = (r.right.checked_sub(r.left)?,r.bottom.checked_sub(r.top)?);
     let dw = w.min(max_w);
@@ -793,7 +797,7 @@ pub(crate) fn grab(r: RECT, max_w: i32) -> Option<Pixmap> {
     let dh = ((h as f64*dw as f64/w as f64).round() as i32).max(1);
     if dw as i64 * dh as i64 > 12_000_000 { return None; }
     let size = IntSize::from_wh(dw as u32,dh as u32)?;
-    let mut sf = Surface::new(size.width(),size.height())?;
+    let sf = Surface::new(size.width(),size.height())?;
     unsafe {
         let screen = GetDC(HWND::default());
         if screen.0.is_null() { return None; }
@@ -805,50 +809,21 @@ pub(crate) fn grab(r: RECT, max_w: i32) -> Option<Pixmap> {
             let _ = SetBrushOrgEx(dc,0,0,None);
             StretchBlt(dc,0,0,dw,dh,screen,r.left,r.top,w,h,SRCCOPY).ok()
         };
-        let flushed = GdiFlush();
         ReleaseDC(HWND::default(),screen);
         copied.ok()?;
-        if !flushed.as_bool() { return None; }
-        // Leave GDI-owned pages read-only. Set opaque alpha as the frame
-        // moves into Rust's allocation once, instead of walking the DIB twice.
-        Pixmap::from_vec(opaque_copy(sf.bytes()),size)
+        Some(sf)
     }
 }
 
-// Only used after the exact PNG is durable. Box average directly into the
-// fallback so a 4K image needs no half-size or floating-point scratch frame.
-fn cold_frame(src:&Pixmap) -> Option<Pixmap> {
-    let (w,h)=(src.width() as usize,src.height() as usize);
-    let scale=(384./w as f64).min((110000./(w*h) as f64).sqrt()).min(1.);
-    let dw=((w as f64*scale).floor() as usize).max(1);
-    let dh=((h as f64*scale).floor() as usize).max(1);
-    let mut out=Pixmap::new(dw as u32,dh as u32)?;
-    for (y,row) in out.data_mut().chunks_exact_mut(dw*4).enumerate() {
-        let (top,bottom)=(y*h/dh,(y+1)*h/dh);
-        for (x,px) in row.chunks_exact_mut(4).enumerate() {
-            let (l,r)=(x*w/dw,(x+1)*w/dw);
-            let n=((bottom-top)*(r-l)) as u32;
-            let mut sum=[n/2;4];
-            for j in top..bottom {
-                for p in src.data()[(j*w+l)*4..(j*w+r)*4].chunks_exact(4) {
-                    for c in 0..4 { sum[c]+=p[c] as u32; }
-                }
-            }
-            for c in 0..4 { px[c]=(sum[c]/n) as u8; }
-        }
-    }
-    Some(out)
+fn copy_surface(mut sf: Surface) -> Option<Pixmap> {
+    if !unsafe { GdiFlush() }.as_bool() { return None; }
+    let size = IntSize::from_wh(sf.w, sf.h)?;
+    Pixmap::from_vec(opaque_copy(sf.bytes()), size)
 }
 
-#[test]
-fn cold_fallback_bounds_landscape_and_portrait() {
-    for (w,h) in [(1921,1081),(703,1601),(770,443)] {
-        let mut frame=Pixmap::new(w,h).unwrap();
-        frame.fill(tiny_skia::Color::WHITE);
-        let small=cold_frame(&frame).unwrap();
-        assert!(small.width()<=384 && small.data().len()<=440000);
-        assert!(small.data().iter().all(|&v|v==255));
-    }
+#[cfg(test)]
+pub(crate) fn grab(r: RECT, max_w: i32) -> Option<Pixmap> {
+    copy_surface(grab_surface(r, max_w)?)
 }
 
 pub(crate) fn release_free_heap() -> windows::core::Result<()> {
@@ -911,7 +886,7 @@ fn periodic_image(key: isize, pid: u32, rect: RECT, limit: i32, current: impl Fn
     }
     // The foreign print may have timed out after another selection.
     // Do not start a second, screen-based copy for a retired request.
-    current().then(|| source::screen(h, pid, rect, limit)).flatten()
+    current().then(|| source::screen(h, pid, rect, limit, copy_surface)).flatten()
 }
 
 #[derive(Clone, Copy)]
@@ -1108,7 +1083,7 @@ fn picture_from(h: HWND, r: RECT, kind: Picture, paint: impl FnOnce(HDC) -> bool
             for (to,from) in image.data_mut().chunks_exact_mut(dw as usize*4)
                 .zip(src.bytes().chunks_exact(ow as usize*4).skip(y as usize)) {
                 to.copy_from_slice(&from[x as usize*4..(x+w) as usize*4]);
-                for p in to.chunks_exact_mut(4) {
+                for p in to.as_chunks_mut::<4>().0 {
                     lit += ((p[0]|p[1]|p[2]) >= 16) as usize;
                     p[3] = 255;
                 }
@@ -1123,7 +1098,7 @@ fn picture_from(h: HWND, r: RECT, kind: Picture, paint: impl FnOnce(HDC) -> bool
         if !GdiFlush().as_bool() || expired() { return None; }
         drop(src);
         let mut lit=0usize;
-        for p in dst.bytes().chunks_exact_mut(4) {
+        for p in dst.bytes().as_chunks_mut::<4>().0 {
             if (p[0]|p[1]|p[2]) >= 16 { lit+=1; }
             p[3]=255;
         }
@@ -1240,9 +1215,9 @@ fn front_first(wins: &[HWND]) -> Vec<HWND> {
 // A background-only window can minimize before ever exposing a frame. Never
 // substitute a screenshot of whatever is behind it. Use a translucent contour
 // at its restore bounds, sharing a single small texture across all such windows.
-static CONTOUR: std::sync::OnceLock<Arc<Pixmap>> = std::sync::OnceLock::new();
+static CONTOUR: std::sync::OnceLock<Arc<Frame>> = std::sync::OnceLock::new();
 
-fn is_contour(img: &Arc<Pixmap>) -> bool {
+fn is_contour(img: &Arc<Frame>) -> bool {
     CONTOUR.get().is_some_and(|p| Arc::ptr_eq(p, img))
 }
 
@@ -1271,16 +1246,16 @@ fn window_contour(h: HWND) -> Option<Snap> {
     if w < 80. || height < 60. || w*height > 16_000_000. { return None; }
     Some(Snap { pid:shell::window_pid(h), img:contour(), rect:R{x,y,w,h:height}, cold:false, minimized:false, at:Instant::now() })
 }
-fn contour()->Arc<Pixmap>{
+fn contour()->Arc<Frame>{
     CONTOUR.get_or_init(|| {
         let mut image = Pixmap::new(192, 128).unwrap();
-        for (i, px) in image.data_mut().chunks_exact_mut(4).enumerate() {
+        for (i, px) in image.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x,y) = (i%192, i/192);
             let light = if x==0 || x==191 || y==0 || y==127 { 217 }
                 else { 63 + ((191-x)*38/191 + (127-y)*48/127) as u8 };
             px.copy_from_slice(&[light+32,light+13,light,255]);
         }
-        Arc::new(image)
+        Arc::new(Frame::from(image))
     }).clone()
 }
 
@@ -1303,14 +1278,14 @@ struct WriteJob {
     key: isize,
     pid: u32,
     file: String,
-    img: Arc<Pixmap>,
+    img: Arc<Frame>,
 }
 
 // One short-lived encoder. A rapid reversal invalidates the write before
 // publication; the window fan can never open a partially encoded PNG.
 #[derive(Default)]
 struct Writes {
-    published:HashMap<isize,std::sync::Weak<Pixmap>>,
+    published:HashMap<isize,std::sync::Weak<Frame>>,
     running: bool,
     active: Option<isize>,
     erase:std::collections::VecDeque<isize>,
@@ -1324,7 +1299,7 @@ impl Writes {
         self.published.remove(&key);
     }
 
-    fn durable(&self,key:isize,img:&Arc<Pixmap>)->bool{
+    fn durable(&self,key:isize,img:&Arc<Frame>)->bool{
         self.published.get(&key).is_some_and(|p|std::ptr::eq(p.as_ptr(),Arc::as_ptr(img)))
     }
     fn enqueue(&mut self, job: WriteJob) {
@@ -1374,7 +1349,7 @@ fn write_snapshots() {
         // A superseded encoder used to hold every source pixel until the
         // entire PNG was compressed. Stop between strips, with no lock held
         // during compression, and recheck before the final atomic rename.
-        let saved = crate::gfx::write_snapshot(&tmp.to_string_lossy(), img, &|| {
+        let saved = crate::gfx::write_snapshot(&tmp.to_string_lossy(), img.view(), &|| {
             WRITES.lock().is_ok_and(|q| q.active == Some(job.key))
         });
         let old = if saved { snap_files(job.key) } else { Vec::new() };
@@ -1397,7 +1372,7 @@ fn write_snapshots() {
 #[test]
 fn snapshot_queue_cancels_stale_and_bounds_backlog() {
     let mut q = Writes { active: Some(1), ..Default::default() };
-    let img = Arc::new(Pixmap::new(1, 1).unwrap());
+    let img = Arc::new(Frame::from(Pixmap::new(1, 1).unwrap()));
     for key in [1, 2, 3, 4, 5, 3] {
         q.enqueue(WriteJob { key, pid: 1, file: String::new(), img: img.clone() });
     }
@@ -1405,7 +1380,7 @@ fn snapshot_queue_cancels_stale_and_bounds_backlog() {
     assert_eq!(q.pending.iter().map(|j| j.key).collect::<Vec<_>>(), [2, 4, 5, 3]);
     q.published.insert(5,Arc::downgrade(&img));
     assert!(q.durable(5,&img));
-    assert!(!q.durable(5,&Arc::new(img.as_ref().clone())));
+    assert!(!q.durable(5,&Arc::new(Frame::from(img.view().to_owned()))));
     q.cancel(5);
     assert!(!q.durable(5,&img));
     assert_eq!(q.pending.len(), 3);
@@ -1607,7 +1582,7 @@ struct Anim {
     initial_restore: bool,
     /// the windows animating together, back to front (the last one is the window in front)
     items: Vec<Item>,
-    looks:Vec<Look>,
+    batch: DrawBatch,
     icon: R,
     pour: Pour,
     restore: bool,
@@ -1628,11 +1603,19 @@ struct Anim {
     stats: Stats,
 }
 
+/// Lives only as long as the animation. Single-window draws use a
+/// stack mesh. Cascades reuse the same row storage through reversals
+/// and fades, without keeping any extra Arc or GPU handle alive.
+struct DrawBatch {
+    looks: Vec<Look>,
+    geometry: Vec<([(f64, f64, f64); ROWS + 1], Look)>,
+}
+
 /// One window in an animation: its snapshot, where it sits, and how long after the start it begins to move.
 struct Item {
     h: isize,
     pid:u32,
-    img: Arc<Pixmap>,
+    img: Arc<Frame>,
     // A small stand-in remains a preview if a switch interrupts decoding.
     // Only a matching full-size result may clear this flag.
     cold: bool,
@@ -1885,7 +1868,7 @@ impl Genie {
             return;
         }
         let img = slot.lock().ok().and_then(|mut g| g.take());
-        if let Some(img) = img.filter(|img| source::proportional(img,rect)) {
+        if let Some(img) = img.filter(|img| source::proportional(img.as_ref(),rect)) {
             self.store(h, img, rect);
         }
     }
@@ -1894,7 +1877,7 @@ impl Genie {
         if self.paused {
             return;
         }
-        self.snaps.insert(h, Snap { pid:shell::window_pid(hwnd_of(h)), cold:false, minimized:false, img: Arc::new(img), rect, at: Instant::now() });
+        self.snaps.insert(h, Snap { pid:shell::window_pid(hwnd_of(h)), cold:false, minimized:false, img: Arc::new(Frame::from(img)), rect, at: Instant::now() });
         self.stack.retain(|&key, _| unsafe { IsWindow(hwnd_of(key)).as_bool() });
         self.stores += 1;
         self.prune();
@@ -2025,22 +2008,36 @@ impl Genie {
 
     /// Draw several windows at their own progress, back to front, all faded by `alpha`. The CPU fallback only
     /// draws the last (front) one: its rasterizer owns whole lines.
-    fn draw_set(&mut self, set: &[(&Arc<Pixmap>, R, f64)], looks:&[Look], icon: R, alpha: f64, pour: Pour) -> (f64, f64) {
-        let Some(&(img, win, p)) = set.last() else { return (0.0, 0.0) };
-        let alpha = if set.len()==1 && is_contour(img) { alpha * (0.20 + 0.42*p) } else { alpha };
+    fn draw_set(
+        &mut self,
+        items: &[Item],
+        batch: &mut DrawBatch,
+        icon: R,
+        alpha: f64,
+        pour: Pour,
+        progress: impl Fn(&Item) -> f64,
+    ) -> (f64, f64) {
+        let Some(front) = items.last() else { return (0.0, 0.0) };
+        debug_assert_eq!(items.len(), batch.looks.len());
+        let (img, win, p) = (&front.img, front.win, progress(front));
+        let alpha = if items.len() == 1 && is_contour(img) { alpha * (0.20 + 0.42*p) } else { alpha };
         let mesh_for=if self.zoom_in_flight {zoom_toward}else{shape_toward};
         if let (Some(g), Some(a)) = (self.gpu.as_mut(), self.gpu_area) {
             let t0 = Instant::now();
-            let submitted = if set.len() == 1 {
-                let k = looks[0].with_contact(icon, p);
+            let submitted = if items.len() == 1 {
+                let k = batch.looks[0].with_contact(icon, p);
                 let mesh = mesh_for(win.grow(k.margin as f64), icon, p, pour);
                 g.draw_many(&[(img, mesh.as_slice(), k)], (a.x,a.y), alpha as f32, pour != Pour::Down)
             } else {
-                let looks: Vec<Look> = set.iter().zip(looks).map(|(&(_,_,p),k)| k.with_contact(icon, p)).collect();
-                let rows: Vec<_> =
-                    set.iter().zip(&looks).map(|(&(_, w, p), k)| mesh_for(w.grow(k.margin as f64), icon, p, pour)).collect();
-                let meshes: Vec<(&Arc<Pixmap>, &[(f64, f64, f64)], Look)> =
-                    set.iter().zip(&rows).zip(&looks).map(|((&(i, _, _), r), &k)| (i, r.as_slice(), k)).collect();
+                batch.geometry.clear();
+                batch.geometry.extend(items.iter().zip(&batch.looks).map(|(it, look)| {
+                    let at = progress(it);
+                    let k = look.with_contact(icon, at);
+                    (mesh_for(it.win.grow(k.margin as f64), icon, at, pour), k)
+                }));
+                let meshes: Vec<_> = items.iter().zip(&batch.geometry)
+                    .map(|(it, (rows, k))| (&it.img, rows.as_slice(), *k))
+                    .collect();
                 g.draw_many(&meshes, (a.x, a.y), alpha as f32, pour != Pour::Down)
             };
             match submitted {
@@ -2076,9 +2073,9 @@ impl Genie {
         let bytes = sf.bytes();
         let t0 = Instant::now();
         if start < bytes.len() && pour == Pour::Down {
-            raster(&mut bytes[start..], stride, area.x + x0 as f64, area.y + y0 as f64, bw as usize, bh as usize, &rows, img);
+            raster(&mut bytes[start..], stride, area.x + x0 as f64, area.y + y0 as f64, bw as usize, bh as usize, &rows, img.view());
         } else if start<bytes.len() {
-            raster_side(&mut bytes[start..],stride,area.x+x0 as f64,area.y+y0 as f64,bw as usize,bh as usize,&rows,img);
+            raster_side(&mut bytes[start..],stride,area.x+x0 as f64,area.y+y0 as f64,bw as usize,bh as usize,&rows,img.view());
         }
         if let Some(region) = bytes.get_mut(start..) {
             Contact::new(icon, p).apply(region, stride, (area.x + x0 as f64, area.y + y0 as f64), bw as usize, bh as usize);
@@ -2178,7 +2175,7 @@ impl Genie {
 
     /// One window; both rects in screen pixels. False if the overlay is busy.
     #[cfg(test)]
-    fn play(&mut self, key: isize, img: Arc<Pixmap>, win: R, icon: R, restore: bool, started: Then, done: Then, pour: Pour) -> bool {
+    fn play(&mut self, key: isize, img: Arc<Frame>, win: R, icon: R, restore: bool, started: Then, done: Then, pour: Pour) -> bool {
         self.play_set(vec![Item { h: key, pid:shell::window_pid(hwnd_of(key)), img, cold:false, win, delay: 0.0 }], icon, restore, started, done, pour)
     }
 
@@ -2220,11 +2217,10 @@ impl Genie {
         // A restore has no real window to cover. Its first image already
         // emerges from the icon. A minimize starts with one opaque cover.
         if restore {head.time=period.min(duration*0.12);}
-        let set:Vec<_>=items.iter().map(|it|{
-            let p=if restore{1.-((head.time-it.delay)/duration).clamp(0.,1.)}else{0.};
-            (&it.img,it.win,p)
-        }).collect();
-        self.draw_set(&set,&looks,icon,1.,pour);
+        let mut batch = DrawBatch { looks, geometry: Vec::new() };
+        self.draw_set(&items, &mut batch, icon, 1., pour, |it| {
+            if restore { 1. - ((head.time - it.delay) / duration).clamp(0., 1.) } else { 0. }
+        });
         crate::overlay::show_below_dock(self.overlay());
         self.anim = Some(Anim {
             head, initial_restore: restore, detail:None,
@@ -2237,7 +2233,7 @@ impl Genie {
                     _=>Vec::new()
                 },
             },
-            items, looks, icon, pour, restore, duration, frame: 0, landing:Default::default(),
+            items, batch, icon, pour, restore, duration, frame: 0, landing:Default::default(),
             start: Instant::now(), vsync: next_vblank().map(|(v,_)|(v,v)), started, done, finished: None, shown: None, stats: Stats::default(),
         });
         true
@@ -2413,8 +2409,8 @@ impl Genie {
                 return;
             }
             if fade > 0.0 {
-                let set: Vec<(&Arc<Pixmap>, R, f64)> = a.items.iter().map(|it| (&it.img, it.win, 0.0)).collect();
-                self.draw_set(&set, &a.looks, a.icon, 1.0 - smooth(fade / RESTORE_FADE), a.pour);
+                let alpha = 1.0 - smooth(fade / RESTORE_FADE);
+                self.draw_set(&a.items, &mut a.batch, a.icon, alpha, a.pour, |_| 0.0);
             }
             self.anim = Some(a);
             return;
@@ -2444,15 +2440,10 @@ impl Genie {
         let last = a.items.iter().map(|it| it.delay).fold(0.0, f64::max);
         let arrived = a.head.present(elapsed, a.duration + last);
         let elapsed = a.head.time;
-        let mut frames = a.items.iter().map(|it| {
-            let ti = ((elapsed-it.delay)/a.duration).clamp(0.,1.);
-            (&it.img,it.win,if a.initial_restore {1.-ti} else {ti})
+        let (rt, pt) = self.draw_set(&a.items, &mut a.batch, a.icon, 1., a.pour, |it| {
+            let ti = ((elapsed - it.delay) / a.duration).clamp(0., 1.);
+            if a.initial_restore { 1. - ti } else { ti }
         });
-        let (rt,pt) = if a.items.len() == 1 {
-            self.draw_set(&[frames.next().unwrap()],&a.looks,a.icon,1.,a.pour)
-        } else {
-            self.draw_set(&frames.collect::<Vec<_>>(),&a.looks,a.icon,1.,a.pour)
-        };
         if trace_motion() {
             let st = &mut a.stats;
             let now = Instant::now();
@@ -2506,36 +2497,27 @@ impl Genie {
         self.begin_minimize(h,wins,icon,pour,Vec::new());
     }
 
-    fn begin_minimize(&mut self,h:HWND,wins:Vec<HWND>,icon:R,pour:Pour,pictures:Vec<(isize,Pixmap,R)>){
-        let open: Vec<HWND> = wins.iter().copied().filter(|&w| unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() }).collect();
-        let others: Vec<isize> = open.iter().filter(|&&w| w != h).map(|w| w.0 as isize).collect();
-        let mut got: HashMap<isize, (Arc<Pixmap>, R)> = HashMap::new();
-        for (k,img,rect) in pictures{got.insert(k,(Arc::new(img),rect));}
-        // A cached frame is useful only as a short fallback, never as a
-        // replacement for an unrelated or much older foreground.
-        if !got.contains_key(&(h.0 as isize)) {
-            if let Some(s) = self.snaps.get(&(h.0 as isize)).filter(|s| source::reusable(s,h,true)) {
-                got.insert(h.0 as isize,(s.img.clone(),s.rect));
+    fn begin_minimize(&mut self,h:HWND,wins:Vec<HWND>,icon:R,pour:Pour,pictures:click::Pictures){
+        let mut open = wins;
+        open.retain(|&w| unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() });
+        let mut got = HashMap::with_capacity(pictures.len());
+        for (k, img, rect) in pictures {
+            got.insert(k, (Arc::new(img), rect));
+        }
+        // Never replace a fresh capture with an older one. The foreground
+        // can be missing from open, and must still be considered first.
+        for w in std::iter::once(h).chain(open.iter().copied().filter(|&w| w != h)) {
+            let key = w.0 as isize;
+            if let std::collections::hash_map::Entry::Vacant(slot) = got.entry(key) {
+                if let Some(s) = self.snaps.get(&key).filter(|s| source::reusable(s, w, w == h)) {
+                    slot.insert((s.img.clone(), s.rect));
+                }
             }
         }
-        // a window DWM could not give back (covered Chrome draws nothing): the snapshot from when it was last
-        // in front, if it has not moved since
-        for &k in &others {
-            if got.contains_key(&k) {
-                continue;
-            }
-            if let Some(s) = self.snaps.get(&k).filter(|s| source::reusable(s,hwnd_of(k),false)) {
-                got.insert(k, (s.img.clone(), s.rect));
-            }
-        }
-        // back to front, the window in front last
-        let z_order=front_first(&open);
-        let mut order = z_order.clone();
-        order.retain(|&w| w != h);
-        order.reverse();
-        order.push(h);
-        let mut items = Vec::new();
-        for w in order {
+        let z_order = front_first(&open);
+        let mut items = Vec::with_capacity(got.len());
+        // Back to front. Keep z_order intact for the stack sequence below.
+        for w in z_order.iter().rev().copied().filter(|&w| w != h).chain(std::iter::once(h)) {
             let k = w.0 as isize;
             if let Some((img, rect)) = got.remove(&k) {
                 let snap = Snap { pid:shell::window_pid(w), cold:false, minimized:false, img: img.clone(), rect, at: Instant::now() };
@@ -2719,8 +2701,8 @@ impl Genie {
                         if !writes.durable(key,&snap.img){continue;}
                         writes.published.remove(&key);
                         drop(writes);
-                        if let Some(img)=cold_frame(&snap.img) {
-                            snap.img=Arc::new(img);
+                        if let Some(img)=cold_frame(snap.img.view()) {
+                            snap.img=Arc::new(Frame::from(img));
                             snap.cold=true;
                         }
                         break;
@@ -2797,7 +2779,7 @@ mod shape_tests {
         sample("base");
         let mut pix = Pixmap::new(1920,978).unwrap();
         pix.fill(tiny_skia::Color::WHITE);
-        let img = Arc::new(pix);
+        let img = Arc::new(Frame::from(pix));
         let win = R{x:0.,y:0.,w:1920.,h:978.};
         let icon = R{x:1200.,y:1000.,w:50.,h:50.};
         sample("snapshot");
@@ -2846,7 +2828,7 @@ mod shape_tests {
             let icon=R{x:330.,y:470.,w:40.,h:40.};
             let mut image=Pixmap::new(260,190).unwrap();
             image.fill(tiny_skia::Color::from_rgba8(60,60,220,255));
-            let img=Arc::new(image);
+            let img=Arc::new(Frame::from(image));
             for pass in 0..2 {
                 assert!(g.play(0,img.clone(),win,icon,false,Then::Nothing,Then::Nothing,Pour::Down));
                 assert!(IsWindowVisible(g.overlay()).as_bool());
@@ -2915,7 +2897,7 @@ mod shape_tests {
             let win=R{x:50.,y:50.,w:300.,h:200.};
             let icon=R{x:250.,y:450.,w:44.,h:44.};
             g.store(key,Pixmap::new(300,200).unwrap(),win);
-            assert!(g.play(0,Arc::new(Pixmap::new(300,200).unwrap()),win,icon,false,Then::Nothing,Then::Nothing,Pour::Down));
+            assert!(g.play(0,Arc::new(Frame::from(Pixmap::new(300,200).unwrap())),win,icon,false,Then::Nothing,Then::Nothing,Pour::Down));
             for _ in 0..100 {g.restore(h,vec![h],icon,Pour::Down);}
             assert_eq!(g.restores.len(),1);
             assert!(g.snaps.contains_key(&key));
@@ -3134,9 +3116,9 @@ mod bench {
         for pour in [Pour::Left,Pour::Right]{
             let icon=R{x:if pour==Pour::Left{-80.}else{150.},y:53.,w:32.,h:32.};
             let mut buf=vec![0u8;w*h*4];
-            raster_side(&mut buf,w,win.x,win.y,w,h,&shape_toward(win,icon,0.,pour),&tex);
+            raster_side(&mut buf,w,win.x,win.y,w,h,&shape_toward(win,icon,0.,pour),tex.as_ref());
             assert!(buf==tex.data(),"{pour:?} flipped or rotated");
-            raster_side(&mut buf,w,win.x,win.y,w,h,&shape_toward(win,icon,1.,pour),&tex);
+            raster_side(&mut buf,w,win.x,win.y,w,h,&shape_toward(win,icon,1.,pour),tex.as_ref());
             assert!(buf.iter().all(|b|*b==0));
         }
     }
@@ -3157,7 +3139,7 @@ mod bench {
                 let p=i as f64/ROWS as f64;
                 *row=(-237.25+p*p*90.,width as f64-205.8-p*40.,(height as f64-1.5)*p-52.9);
             }
-            raster(&mut buf,stride,-230.25,-55.4,width,height,&rows,&tex);
+            raster(&mut buf,stride,-230.25,-55.4,width,height,&rows,tex.as_ref());
             assert!(buf.chunks_exact(stride*4).all(|row|row[width*4..].iter().all(|&b|b==71)));
             let sum=buf.iter().fold(14695981039346656037u64,|a,&b|(a^b as u64).wrapping_mul(1099511628211));
             assert_eq!(sum,if width==124{9752885224788129673}else{8299832210601330591});
@@ -3182,7 +3164,7 @@ mod bench {
             let p = f as f64 / (frames - 1) as f64;
             let rows = shape_toward(win, icon, p, Pour::Down);
             let s = Instant::now();
-            raster(&mut buf, w, area.x, area.y, w, h, &rows, &tex);
+            raster(&mut buf, w, area.x, area.y, w, h, &rows,tex.as_ref());
             Contact::new(icon, p).apply(&mut buf, w, (area.x, area.y), w, h);
             worst = worst.max(s.elapsed().as_secs_f64() * 1000.0);
         }
@@ -3264,9 +3246,9 @@ mod bench {
         let order: Vec<isize> = front_first(&wins).iter().rev().map(|h| h.0 as isize).collect();
         let owner = Arc::new(());
         let got = grab_windows(&order, &click::Request::new(&owner, Instant::now()));
-        let items: Vec<(Arc<Pixmap>, R)> = order
+        let items: Vec<(Arc<Frame>, R)> = order
             .iter()
-            .filter_map(|k| got.iter().find(|g| g.0 == *k).map(|g| (Arc::new(g.1.clone()), g.2)))
+            .filter_map(|k| got.iter().find(|g| g.0 == *k).map(|g| (Arc::new(Frame::from(g.1.clone())), g.2)))
             .collect();
         println!("{} windows grabbed", items.len());
         let icon = R { x: 900.0, y: 1000.0, w: 64.0, h: 64.0 };
@@ -3278,7 +3260,7 @@ mod bench {
         let looks: Vec<Look> = items.iter().map(|it| look_of(it.1)).collect();
         let rows: Vec<_> =
             items.iter().zip(&looks).enumerate().map(|(i, (it, k))| shape(it.1.grow(k.margin as f64), icon, ps[i % 3])).collect();
-        let meshes: Vec<(&Arc<Pixmap>, &[(f64, f64, f64)], Look)> =
+        let meshes: Vec<(&Arc<Frame>, &[(f64, f64, f64)], Look)> =
             items.iter().zip(&rows).zip(&looks).map(|((it, r), &k)| (&it.0, r.as_slice(), k)).collect();
         let t = Instant::now();
         while t.elapsed() < Duration::from_millis(400) {
@@ -3311,7 +3293,7 @@ mod bench {
                     d[i..i + 4].copy_from_slice(&[v, v, v, 255]);
                 }
             }
-            Arc::new(pm)
+            Arc::new(Frame::from(pm))
         };
         let win = R { x: 400.0, y: 200.0, w: 800.0, h: 500.0 };
         let icon = R { x: 760.0, y: 1000.0, w: 64.0, h: 64.0 };
@@ -3382,7 +3364,7 @@ mod bench {
                 crate::gfx::image_file(&f, 4096).unwrap()
             },
             Err(_) => tex,
-        });
+        }.into());
         let win = R { x: 0.0, y: 29.0, w: 2560.0, h: 1473.0 };
         let icon = R { x: 1100.0, y: 1500.0, w: 80.0, h: 80.0 };
         let area = win.union(&icon);
@@ -3419,7 +3401,7 @@ mod bench {
         let rows = shape(win, icon, 0.0);
         let (w, h) = (100usize, 80usize);
         let mut buf = vec![0u8; w * h * 4];
-        raster(&mut buf, w, 0.0, 0.0, w, h, &rows, &tex);
+        raster(&mut buf, w, 0.0, 0.0, w, h, &rows,tex.as_ref());
         for (x, y) in [(10usize, 20usize), (40, 30), (73, 51), (20, 45)] {
             let o = (y * w + x) * 4;
             let t = ((y - 20) * 64 + (x - 10)) * 4;

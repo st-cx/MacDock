@@ -33,7 +33,7 @@ fn alternating_sizes_keep_only_the_current_gesture() {
         for (i, pixel) in img.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *pixel = [i as u8, (i / 71) as u8, (turn * 7) as u8, 255];
         }
-        let image = Arc::new(img);
+        let image = Arc::new(Frame::from(img));
         let win = R {
             x: (2560 - w) as f64 / 2.,
             y: (1400 - h) as f64 / 2.,

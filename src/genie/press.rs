@@ -177,10 +177,10 @@ mod tests {
     };
     use windows::core::w;
     use windows::Win32::Graphics::Dwm::DwmFlush;
-    fn image() -> Arc<Pixmap> {
+    fn image() -> Arc<Frame> {
         let mut board = Pixmap::new(960, 540).unwrap();
         board.fill(tiny_skia::Color::from_rgba8(26, 95, 220, 255));
-        Arc::new(board)
+        Arc::new(Frame::from(board))
     }
     fn flight(g: &mut Genie, h: HWND, started: Then, restore: bool) -> bool {
         g.play(
@@ -385,7 +385,7 @@ mod tests {
         let mut g = Genie::new();
         let (source, minimized, target) = (layer(), layer(), layer());
         let rect = R { x: 0., y: 0., w: 1920., h: 1080. };
-        let img = Arc::new(Pixmap::new(1920, 1080).unwrap());
+        let img = Arc::new(Frame::from(Pixmap::new(1920, 1080).unwrap()));
         let pid = std::process::id();
         for h in [source, minimized, target] {
             g.snaps.insert(h.0 as isize, Snap {

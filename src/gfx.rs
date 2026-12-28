@@ -25,6 +25,7 @@ pub struct Surface {
     bmp: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u8,
+    allocation: (u32, u32),
     pub w: u32,
     pub h: u32,
 }
@@ -70,10 +71,13 @@ unsafe impl Send for CapturedDib {}
 
 impl CapturedDib {
     pub(crate) fn pixels(&self, w: u32, h: u32) -> Option<&[u8]> {
-        if (w,h) != self.size { return None; }
+        ((w,h) == self.size).then(|| self.bytes())
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        let (w,h) = self.size;
         // The original Surface checked the allocation size, and the bitmap
         // owns this storage for the entire lifetime of this borrow.
-        Some(unsafe {std::slice::from_raw_parts(self.pixels, (w * h * 4) as usize)})
+        unsafe {std::slice::from_raw_parts(self.pixels, (w * h * 4) as usize)}
     }
 }
 impl Drop for CapturedDib {
@@ -82,8 +86,15 @@ impl Drop for CapturedDib {
 
 impl Surface {
     pub(crate) fn into_capture(self) -> Option<CapturedDib> {
+        self.finish_capture(|_| {})
+    }
+
+    /// Edit a completed capture once, before it is visible to any consumer.
+    pub(crate) fn finish_capture(mut self, prepare: impl FnOnce(&mut [u8])) -> Option<CapturedDib> {
+        if self.allocation != (self.w,self.h) { return None; }
         unsafe {
             if !GdiFlush().as_bool() || SelectObject(self.dc,self.old).is_invalid() {return None;}
+            prepare(self.bytes());
             if !DeleteDC(self.dc).as_bool() {return None;}
             let sf = std::mem::ManuallyDrop::new(self);
             Some(CapturedDib {bitmap:sf.bmp, pixels:sf.bits, size:(sf.w,sf.h)})
@@ -117,14 +128,13 @@ impl Surface {
                 let _ = DeleteObject(bmp);
                 return None;
             }
-            Some(Surface { dc, bmp, old, bits: bits as *mut u8, w, h })
+            Some(Surface { dc, bmp, old, bits: bits as *mut u8, allocation: (w,h), w, h })
         }
     }
 
     pub fn pixmap(&mut self) -> PixmapMut<'_> {
-        let len = (self.w * self.h * 4) as usize;
-        let bytes = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
-        PixmapMut::from_bytes(bytes, self.w, self.h).unwrap()
+        let (w,h) = self.allocation;
+        PixmapMut::from_bytes(self.bytes(), w, h).unwrap()
     }
 
     /// Push the pixels to the layered window and move/resize it in the same call.
@@ -172,9 +182,15 @@ impl Surface {
 
     pub(crate) fn dc(&self) -> HDC { self.dc }
 
+    pub(crate) fn byte_len(&self) -> usize {
+        let (w,h) = self.allocation;
+        (w * h * 4) as usize
+    }
+
     pub fn bytes(&mut self) -> &mut [u8] {
-        let len = (self.w * self.h * 4) as usize;
-        unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
+        // Always use the original checked allocation, even if a caller
+        // adjusts the display dimensions.
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.byte_len()) }
     }
 }
 
@@ -1610,7 +1626,7 @@ pub fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) -> bool {
 
 /// Encode into a private staging file. The writer still owns the atomic
 /// publication check and discards a cancelled, possibly incomplete file.
-pub(crate) fn write_snapshot(path: &str, image: &Pixmap, current: &dyn Fn() -> bool) -> bool {
+pub(crate) fn write_snapshot(path: &str, image: tiny_skia::PixmapRef<'_>, current: &dyn Fn() -> bool) -> bool {
     current() && encode_png(path, image.width(), image.height(), image.data(), Some(current))
 }
 
@@ -1849,12 +1865,12 @@ mod tests {
             calls.set(calls.get() + 1);
             calls.get() < 5
         };
-        assert!(!write_snapshot(&temp, &pixels, &interrupted));
+        assert!(!write_snapshot(&temp, pixels.as_ref(), &interrupted));
         assert_eq!(calls.get(), 5);
         calls.set(0);
         assert!(read_snapshot(&path, 4096, usize::MAX, &interrupted).is_none());
         assert_eq!(calls.get(), 5);
-        assert!(write_snapshot(&temp, &pixels, &|| true));
+        assert!(write_snapshot(&temp, pixels.as_ref(), &|| true));
         let (roundtrip, scaled) = read_snapshot(&temp, 4096, usize::MAX, &|| true).unwrap();
         assert!(!scaled);
         assert_eq!(roundtrip.data(), original.data());

@@ -4,7 +4,7 @@
 use super::*;
 
 impl Genie {
-    pub(crate) fn burst_play(&mut self, img: &Arc<Pixmap>, restore: bool) -> bool {
+    pub(crate) fn burst_play(&mut self, img: &Arc<Frame>, restore: bool) -> bool {
         let win = R {
             x: 700.,
             y: 240.,
@@ -84,7 +84,7 @@ fn first_frames_on_private_desktop() {
             let mut clock = crate::frame_clock::FrameClock::new();
             let mut tile = Pixmap::new(1680, 960).unwrap();
             tile.fill(tiny_skia::Color::from_rgba8(71, 110, 222, 255));
-            let tile = Arc::new(tile);
+            let tile = Arc::new(Frame::from(tile));
             let cpu = std::env::var("MACDOCK_TEST_GENIE_CPU").as_deref() == Ok("1");
             let p95 = |samples: &mut [f64]| {
                 samples.sort_by(f64::total_cmp);
@@ -165,7 +165,7 @@ fn rapid_qhd_sources() {
         };
         let mut tile = Pixmap::new(w, h).unwrap();
         tile.fill(tiny_skia::Color::from_rgba8(17, turn * 10, 25, 255));
-        let tile = Arc::new(tile);
+        let tile = Arc::new(Frame::from(tile));
         let then = Instant::now();
         gpu_starts += usize::from(g.burst_play(&tile, turn % 2 == 0));
         start_ms.push(then.elapsed().as_secs_f64() * 1000.);
@@ -257,7 +257,7 @@ fn idle_single_window_restore_adopts_the_pressed_image() {
     for (i, p) in img.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
         *p = [i as u8, (i / 53) as u8, (i / 1920) as u8, 255];
     }
-    let small = Arc::new(cold_frame(&img).unwrap());
+    let small = Arc::new(Frame::from(cold_frame(img.as_ref()).unwrap()));
     // Arrival retires a restored window's PNG. Give each trial a new
     // window and its own file so deletion cannot race the next read.
     for hold in [0, 75, 35] {
