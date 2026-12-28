@@ -1,10 +1,22 @@
-# MacDock v50.4.4 改进汇总
+# MacDock v50.4.6 改进汇总
 
-基于 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 继续开发，沿用 Rust、Win32、tiny-skia 和 Direct3D 11。下面列出 v50.0.0 到 v50.4.4 的累计改动。系统原有的任务栏固定项、其他版本的个人配置和上游发布渠道彼此独立。
+基于 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 继续开发，沿用 Rust、Win32、tiny-skia 和 Direct3D 11。下面列出 v50.0.0 到 v50.4.6 的累计改动。系统原有的任务栏固定项、其他版本的个人配置和上游发布渠道彼此独立。
 
-[最新便携版与校验文件](https://github.com/st-cx/MacDock/releases/tag/v50.4.4) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4) · [中文离线操作指南](https://github.com/st-cx/MacDock/releases/download/v50.4.4/MacDock-V50.4.4-Guide-zh-CN.html) · [反馈与验证范围](QA.zh-CN.md)
+[最新便携版与校验文件](https://github.com/st-cx/MacDock/releases/tag/v50.4.6) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4) · [中文离线操作指南](https://github.com/st-cx/MacDock/releases/download/v50.4.6/MacDock-V50.4.6-Guide-zh-CN.html) · [反馈与验证范围](QA.zh-CN.md)
 
 ![程序坞与正在运行的应用，使用样例窗口和合成背景](preview/dock.png)
+
+## v50.4.6 恢复桌面和快速切换
+
+- 处理第二次点击「显示桌面」时程序坞上方的一条闪烁区域。后台只准备窗口边缘的窄条，匹配成功就与上方画面一起显示。Chrome 同类的合成窗口会额外验证透明度。
+- 若窄条来不及完成，按实际图标、音乐控件和按钮的轮廓补齐周围空白。静止后会释放绘图缓存，只留小块矩形的坐标。
+- 恢复时遇到短暂的空窗口列表，玻璃会等新画面或短暂超时。实际显示桌面时立即使用壁纸。
+- 修复壁纸缓存跨线程释放在 Windows 11 调试构建中引发的异常退出。
+
+- 再次点击「显示桌面」时，过渡画面避开程序坞和两侧按键。台前调度的窗口交接也使用相同边界。动画中途反向时，只有同一窗口已回到原位才复用画面。
+- 桌面切换期间只保留最后一次背景请求。窗口稳定后重新采样，迟到的旧背景不会盖住新材质。连续收到完全相同的背景像素时复用图像。
+- 连续切换大小不同的窗口时复用有上限的上传缓冲。取消冷快照读取或反向收回窗口后，继续保留可用原图。后排窗口截图超时则跳过多余的像素转换。
+- [查看同机新旧版测试与限制](performance-v50.4.6.zh-CN.md)。程序坞动画时长和原有预览样式保持不变。
 
 ## v50.4.4 统一关闭确认、桌面切换与三种窗口预览
 
@@ -139,4 +151,5 @@
 - [v50.3.0](https://github.com/st-cx/MacDock/releases/tag/v50.3.0)　顶部后台应用排序和台前调度操作练习。
 - [v50.4.2](https://github.com/st-cx/MacDock/releases/tag/v50.4.2)　Alt+Tab 快速往返、动效、内存和自动更新。
 - [v50.4.3](https://github.com/st-cx/MacDock/releases/tag/v50.4.3)　交替点击左侧卡片和程序坞时的画面衔接、大窗口缓存。
+- [v50.4.6](https://github.com/st-cx/MacDock/releases/tag/v50.4.6)　修复恢复桌面时程序坞重影，改善图像上传和快速反向切换。
 - [v50.4.4](https://github.com/st-cx/MacDock/releases/tag/v50.4.4)　统一关闭确认、显示桌面、三种悬停预览与动画内存管理。
