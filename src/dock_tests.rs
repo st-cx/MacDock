@@ -1329,6 +1329,43 @@ fn opening_step(d: &mut Dock, at: (f64, f64)) {
 #[path = "dock/pacing.rs"] mod pacing;
 
 #[test]
+#[ignore = "isolated desktop and synthetic idle Dock, no user input or display capture"]
+fn desktop_return_keeps_only_control_geometry_after_releasing_the_dib() {
+    with_dock_window(|hwnd| {
+        let mut d = opening_dock(hwnd, 1.25);
+        d.cfg.live_glass=false;
+        d.cfg.snow=false;
+        d.cfg.auto_hide=false;
+        d.cfg.magnify=1.;
+        d.hide=0.;
+        d.backdrop=None;
+        d.desktop_transition(true);
+        unsafe { let _=ShowWindow(hwnd,SW_SHOWNOACTIVATE); }
+        opening_step(&mut d, (-200.,-200.));
+        d.drawn.clear();
+        let bottom=d.win_h-d.bottom_gap();
+        d.render(bottom-d.plate_h(),bottom);
+        let before=footprint::Mask::read(&mut d).expect("visible alpha");
+        assert!(!before.holes.is_empty());
+        d.panels.beat_timer=false;
+        d.awake=false;
+        d.handle(DockEv::DiscardPress);
+        assert!(d.surface.is_none());
+        let retired=footprint::Mask::read(&mut d).expect("mask after DIB retirement");
+        assert_eq!(before,retired);
+        assert!(retired.holes.len()<=192);
+        d.handle(DockEv::DiscardPress);
+        assert_eq!(footprint::Mask::read(&mut d).unwrap(),before);
+        // A changed size or monitor origin must invalidate stale geometry.
+        d.retired_mask.as_mut().unwrap().bounds.left-=1;
+        assert!(footprint::Mask::read(&mut d).is_none());
+        d.retired_mask=Some(before);
+        d.clear_offscreen_surfaces();
+        assert!(footprint::Mask::read(&mut d).is_none());
+    });
+}
+
+#[test]
 #[ignore = "private desktop, synthetic glass and Dock controls"]
 fn desktop_slide_holds_one_plate_then_resumes_live_glass_without_a_stale_frame() {
     with_dock_window(|hwnd| {

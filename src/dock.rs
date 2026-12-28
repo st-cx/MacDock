@@ -38,6 +38,7 @@ use crate::{push, taskbar, tile, Ev};
 // Bottom plate at 38 DIP: 47 pitch, 61 high, 12 DIP end caps before
 // the transparent pixels of each icon. Leave space below for running dots.
 mod material;
+pub(crate) mod footprint;
 mod paging;
 mod order;
 const PAD: f64 = 9.0;
@@ -1191,6 +1192,7 @@ pub struct Dock {
     bd_due: (bool, bool), // backdrop events waiting for the next allowed repaint: (frames, layout)
     bd_last: f64,
     bd_timer: bool,
+    retired_mask: Option<footprint::Mask>,
     bd_slide: Option<RECT>, // during Show Desktop, only remember the last requested strip
     wall_strip: Option<(windows::Win32::Foundation::RECT, usize, Pixmap)>, // the wallpaper under the plate, scaled once
     over: Option<Pixmap>, // icons, rim, labels: everything drawn over the glass
@@ -1606,7 +1608,7 @@ impl Dock {
         let now = Instant::now();
         Dock {
             hwnd, cfg, display, profile:Profile::load(display),size_wheel:0, library_launch:None, arrivals:Default::default(), config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
-            win_w: 1.0, win_h: 1.0, items: Vec::new(), pages:Default::default(), drag_page:0, icons: HashMap::new(), surface: None, drawn: Vec::new(), next_frame: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop, backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, bd_slide: None, behind: None, reveal_glass: Default::default(), outlines: Default::default(), glass_layer: None, over: None, wall_strip: None,
+            win_w: 1.0, win_h: 1.0, items: Vec::new(), pages:Default::default(), drag_page:0, icons: HashMap::new(), surface: None, drawn: Vec::new(), next_frame: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop, backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, retired_mask: None, bd_slide: None, behind: None, reveal_glass: Default::default(), outlines: Default::default(), glass_layer: None, over: None, wall_strip: None,
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, resting_pointer:None, plate_left: 0.0, focus_shift: 0.0, focus_velocity: 0., sweep_from: None, tracking_time:0., label_hold:0., glint: None, glint_velocity:0., glint_power:0., corner: None,
             plate_w: 0.0, seps: Vec::new(), groups: Default::default(), running_now: HashMap::new(), clock: now, last_t: 0.0, last_paint: now, awake: false, rest_until:None, press_cache:None, badge_queue:Vec::new(), hidden: false,
             fullscreen: false, full_owner: None, covered:false, fs_edge_since: None,
@@ -2962,7 +2964,7 @@ impl Dock {
 
     fn release_idle_surfaces(&mut self) {
         if !self.panels.beat_timer && (!self.cfg.live_glass || !self.backdrop.as_ref().is_some_and(|b| b.has_pixels())) {
-            if self.press_cache.is_none() { self.surface=None; }
+            if self.press_cache.is_none() { self.retire_surface(); }
             self.over=None;
             self.outlines=Default::default();
             self.panels.release_resting();
@@ -3769,6 +3771,7 @@ impl Dock {
                 b.clear();
             }
         }
+        self.retired_mask = None;
         self.surface = None;
         self.over = None;
         self.outlines = Default::default();
@@ -3812,12 +3815,6 @@ impl Dock {
             self.backdrop_gen += 1;
             self.wake();
         }
-    }
-
-    /// The alpha channel marks which parts of the large layered window
-    /// actually contain the Dock. Used only on a Show Desktop return.
-    pub(crate) fn desktop_pixels(&mut self) -> Option<&mut Surface> {
-        self.surface.as_mut()
     }
 
     /// Take in what changed behind the plate; repaint only when the strip under it really changed.
@@ -4669,6 +4666,7 @@ impl Dock {
         let mut only_backdrop = self.over.is_some() && key.len() == self.drawn.len() && key[..key.len() - 6] == self.drawn[..key.len() - 6];
         let new_surface = self.surface.as_ref().map(|s| (s.w,s.h)) != Some((pw, ph));
         if new_surface {
+            self.retired_mask = None;
             self.surface=Surface::new(pw.max(1),ph.max(1));
             if self.surface.is_none(){self.drawn.clear();return;}
         }
@@ -5336,7 +5334,7 @@ impl Dock {
                         // A periodic refresh may have queued a wake without any pixel change.
                         // UpdateLayeredWindow retains the last frame independently of the DIB.
                         if self.last_paint.elapsed().as_millis() >= 1500 && !self.dragging && self.hovered.is_none() {
-                            self.surface=None;
+                            self.retire_surface();
                             self.over=None;
                             self.outlines=Default::default();
                             self.panels.release_resting();

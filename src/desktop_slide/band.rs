@@ -3,11 +3,11 @@
 //! transparent margins for magnification, shadows, tooltips and controls.
 use super::{covers, height, width, Hold, Image, Route};
 use crate::backdrop::card_sheet::edge::Request;
+pub(super) use crate::dock::footprint::Mask;
 use tiny_skia::Pixmap;
 use windows::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::*,
-    UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible},
 };
 
 fn overlap(a: RECT, b: RECT) -> bool {
@@ -38,78 +38,6 @@ fn missing(r: RECT, c: RECT) -> Option<RECT> {
         (false, false, true, false) => Some(RECT { left: c.right, ..r }),
         (false, false, false, true) => Some(RECT { top: c.bottom, ..r }),
         _ => None,
-    }
-}
-
-/// Only geometry survives this scan. No icon bytes, screen DC, device or
-/// full-size image are retained by a hidden desktop.
-pub(super) struct Mask {
-    hwnd: HWND,
-    bounds: RECT,
-    holes: Vec<RECT>,
-}
-
-impl Mask {
-    pub(super) fn read(dock: &mut crate::dock::Dock) -> Option<Self> {
-        let hwnd = dock.hwnd;
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            return None;
-        }
-        let mut bounds = RECT::default();
-        unsafe {
-            GetWindowRect(hwnd, &mut bounds).ok()?;
-        }
-        let surface = dock.desktop_pixels()?;
-        if (surface.w as i32, surface.h as i32) != (width(bounds), height(bounds)) {
-            return None;
-        }
-        Self::scan(hwnd, bounds, surface.bytes())
-    }
-
-    fn scan(hwnd: HWND, bounds: RECT, data: &[u8]) -> Option<Self> {
-        // Bound both total work and region complexity, including snow.
-        const TILE: usize = 12;
-        let w = usize::try_from(bounds.right.checked_sub(bounds.left)?).ok()?;
-        let h = usize::try_from(bounds.bottom.checked_sub(bounds.top)?).ok()?;
-        let pixels = w.checked_mul(h)?;
-        if pixels == 0 || pixels > 2_000_000 || data.len() != pixels * 4 {
-            return None;
-        }
-        let stride = w * 4;
-        let mut holes = Vec::new();
-        for (n, rows) in data.chunks(TILE * stride).enumerate() {
-            let y = n * TILE;
-            let mut start = None;
-            for x in (0..w).step_by(TILE).chain(std::iter::once(w)) {
-                let occupied = x < w
-                    && rows.chunks_exact(stride).any(|row| {
-                        row[4 * x..4 * (x + TILE).min(w)]
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .any(|p| p[3] != 0)
-                    });
-                if occupied {
-                    start.get_or_insert(x);
-                } else if let Some(left) = start.take() {
-                    if holes.len() >= 192 {
-                        return None;
-                    }
-                    // Cover antialiasing and a few pixels of compositor drift.
-                    holes.push(RECT {
-                        left: bounds.left + left.saturating_sub(3) as i32,
-                        right: bounds.left + (x + 3).min(w) as i32,
-                        top: bounds.top + y.saturating_sub(3) as i32,
-                        bottom: bounds.top + (y + TILE + 3).min(h) as i32,
-                    });
-                }
-            }
-        }
-        Some(Self {
-            hwnd,
-            bounds,
-            holes,
-        })
     }
 }
 
