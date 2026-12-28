@@ -641,6 +641,15 @@ fn stationary_hover_sleeps_after_dwell_and_wakes_on_leave(){
 #[test]
 #[ignore = "release comparison on an isolated non-input desktop"]
 fn dock_frame_burst() {
+    // GetGuiResources counts every window in this process. A previous
+    // fixture can still be retiring its layered windows while we sweep.
+    crate::desktop_tests::resource_test(
+        "dock::render_regression::dock_frame_burst",
+        measure_dock_frames,
+    );
+}
+
+fn measure_dock_frames() {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, GetGuiResources, GetThreadTimes, GR_GDIOBJECTS,
