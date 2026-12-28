@@ -697,8 +697,8 @@ struct Rail{
     icons:Vec<(Id,Option<tiny_skia::Pixmap>)>,page:usize,visible:usize,hot:Option<usize>,drag:Option<(Id,POINT)>,
     hover_point:Option<POINT>,
     probe:guard::Probe,
-    // Only a burst of interrupted gestures keeps an empty compositor window.
-    idle_motion:Option<Box<Flight>>,last_transfer:Option<Instant>,
+    // One empty motion host per rail, released after 750 ms without reuse.
+    idle_motion:Option<Box<Flight>>,
     peek:Option<Id>,open:bool,blocked:bool,engaged:bool,flight:Option<Flight>,follow:Option<Id>,
 }
 impl Drop for Rail{
@@ -747,7 +747,7 @@ impl Rail {
             RegisterClassW(&wc);
             let host=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_LAYERED,class,
                 w!("台前调度"),WS_POPUP,0,0,1,1,None,None,instance,None).ok()?;
-            let mut r=Self{idle_motion:None,last_transfer:None,direct:None,pair:None,pair_down:false,claimed:false,probe:guard::Probe::default(),shell:shell::Shell::default(),first:0,full_owner:None,expanded:false,spread:Spring::default(),scroll:Scroll::default(),host,overlay:None,badge_buf:None,screen:d.rect,area:d.rect,scale:(d.scale as f32).clamp(0.8,2.5),groups:vec![],
+            let mut r=Self{idle_motion:None,direct:None,pair:None,pair_down:false,claimed:false,probe:guard::Probe::default(),shell:shell::Shell::default(),first:0,full_owner:None,expanded:false,spread:Spring::default(),scroll:Scroll::default(),host,overlay:None,badge_buf:None,screen:d.rect,area:d.rect,scale:(d.scale as f32).clamp(0.8,2.5),groups:vec![],
                 spare:None,faces:vec![],thumbs:vec![],rows:RowMotion::default(),scratch:None,reveal:Spring::default(),lift:Default::default(),tick:frame_time(),closing:false,reveal_pending:false,icons:vec![],page:0,visible:0,hover_point:None,hot:None,drag:None,peek:None,open:false,blocked:false,engaged:false,flight:None,follow:None};
             r.collapse();
             Some(r)
@@ -901,7 +901,7 @@ impl Rail {
         if self.blocked==blocked{return;}
         self.cancel_direct();
         self.blocked=blocked;self.flight=None;self.follow=None;
-        self.idle_motion=None;self.last_transfer=None;cancel(self.host,RETIRE_HOST);
+        self.idle_motion=None;cancel(self.host,RETIRE_HOST);
         for t in [MOTION,FOLLOW,START,RETURN,SETTLE,pair::VERIFY]{cancel(self.host,t);}
         self.collapse();
         if !blocked{

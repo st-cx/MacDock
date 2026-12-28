@@ -386,14 +386,10 @@ impl Rail {
         })
     }
 
-    /// Keep one hidden NOREDIRECTIONBITMAP host only after a second rapid
-    /// interruption. Never retain a thumbnail, captured bitmap, or operation.
-    fn retire_interrupted(&mut self, mut old: Flight, now: Instant) {
-        if !self.last_transfer.replace(now).is_some_and(|t|
-            now.saturating_duration_since(t) < Duration::from_millis(900))
-        {
-            return;
-        }
+    /// Even a first interruption is a rail-to-Dock handoff. Reuse the
+    /// empty NOREDIRECTIONBITMAP host if another click follows immediately.
+    /// Never retain a thumbnail, captured bitmap, or operation.
+    fn retire_interrupted(&mut self, mut old: Flight) {
         unsafe {
             let _ = ShowWindow(old.host, SW_HIDE);
             if IsWindowVisible(old.host).as_bool() || SetTimer(self.host, RETIRE_HOST, 750, None) == 0 {
@@ -578,7 +574,7 @@ impl Rail {
                 self.apply(false);
                 self.sync_sidebar();
                 if let Some(old) = s.cover.take() {
-                    self.retire_interrupted(old, now);
+                    self.retire_interrupted(old);
                 }
                 return;
             }

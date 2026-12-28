@@ -1093,7 +1093,7 @@ fn user_alternates_rail_and_dock_without_parallel_overlays() {
                 }
             }
             let made = COUNTS.get()[0] - created;
-            assert_eq!(made, 2, "six gestures should create only two motion hosts");
+            assert_eq!(made, 1, "six quick handoffs should share the first motion host");
             let parked = r.idle_motion.as_deref().expect("interrupted host");
             let raw = parked.host;
             assert!(parked.tracks.is_empty() && parked.still.is_none() && parked.handoff.is_none());
