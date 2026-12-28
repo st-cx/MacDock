@@ -506,6 +506,24 @@ fn forget_trip(){
     FRONT.take();
 }
 
+// A reversal can reach the return endpoint on the very first confirmed
+// desktop frame. A single pass must perform both jobs for every monitor.
+pub(crate) fn moving_docks<'a>(
+    docks: impl Iterator<Item = &'a mut crate::dock::Dock>,
+    pause_pending: &mut bool,
+    arriving: bool,
+    mut remember: impl FnMut(band::Mask),
+) {
+    let pause = std::mem::take(pause_pending);
+    if !pause && !arriving { return; }
+    for d in docks {
+        if pause { d.desktop_covered(); }
+        if arriving {
+            if let Some(mask) = band::Mask::read(d) { remember(mask); }
+        }
+    }
+}
+
 pub fn frame<'a>(interrupted:bool,docks:impl Iterator<Item=&'a mut crate::dock::Dock>){
     let Some(mut f)=FLIGHT.take() else{return};
     if interrupted {forget_trip();return;}
@@ -544,23 +562,18 @@ pub fn frame<'a>(interrupted:bool,docks:impl Iterator<Item=&'a mut crate::dock::
             }else{
                 // Prime can still be cancelled. Only a confirmed desktop
                 // retires WGC, once per outward trip even on rapid reversals.
-                let mut docks = docks;
-                if std::mem::take(&mut f.pause_pending) {
-                    for d in docks.by_ref() { d.desktop_covered(); }
-                }
                 let dt=now.saturating_duration_since(f.last).as_secs_f32().min(0.045);
                 f.last=now;
                 f.pos=(f.pos+if f.outward {dt/0.365}else{-dt/0.345}).clamp(0.,1.);
                 for p in &f.planes {p.paint(f.pos);}
-                if f.outward && f.pos>=1. {return;}
-                if !f.outward && f.pos<=0. {
-                    for d in docks {
-                        if let Some(m)=band::Mask::read(d) {
-                            if let Some(p)=f.planes.iter_mut().find(|p|p.edge.matches(&m)) {
-                                p.edge.remember(m);
-                            }
-                        }
+                let arriving = !f.outward && f.pos <= 0.;
+                moving_docks(docks, &mut f.pause_pending, arriving, |mask| {
+                    if let Some(p) = f.planes.iter_mut().find(|p| p.edge.matches(&mask)) {
+                        p.edge.remember(mask);
                     }
+                });
+                if f.outward && f.pos>=1. {return;}
+                if arriving {
                     f.phase=Phase::Endpoint(Submission::mark());
                 }
             }
@@ -622,7 +635,7 @@ pub fn frame<'a>(interrupted:bool,docks:impl Iterator<Item=&'a mut crate::dock::
                         // an inactive tick. Re-arm a previously resumed Dock.
                         drop(f);
                         toggle();
-                        if active(){for d in docks {d.desktop_transition(true);}}
+                        if active(){for d in docks {d.desktop_restart();}}
                     }
                     return;
                 }

@@ -1541,6 +1541,73 @@ fn desktop_slide_reversal_keeps_the_displayed_material_even_with_queued_pixels()
 }
 
 #[test]
+#[ignore = "private desktop, synthetic window and old surface only"]
+fn desktop_slide_first_covered_frame_can_also_be_the_return_endpoint() {
+    with_dock_window(|hwnd| {
+        let mut d = opening_dock(hwnd, 1.25);
+        d.cfg.snow = false;
+        d.cfg.auto_hide = false;
+        d.hide = 0.;
+        d.desktop_transition(true);
+        unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+        opening_step(&mut d, (-200., -200.));
+        let bottom = d.win_h - d.bottom_gap();
+        d.render(bottom - d.plate_h(), bottom);
+        let visible = footprint::Mask::read(&mut d).expect("visible controls");
+        d.retire_surface();
+        let mut pending = true;
+        let mut result = Vec::new();
+        // Reversal between sending the shortcut and Explorer covering
+        // the foreground. The first confirmed frame is already at pos 0.
+        crate::desktop_slide::moving_docks(std::iter::once(&mut d), &mut pending, true, |m| result.push(m));
+        assert!(!pending);
+        assert_eq!(result.len(), 1, "retiring capture lost the return mask");
+        assert!(result[0] == visible);
+        crate::desktop_slide::moving_docks(std::iter::once(&mut d), &mut pending, false, |_| panic!("extra mask"));
+        d.desktop_transition(false);
+    });
+}
+
+#[test]
+#[ignore = "private desktop and two synthetic return bands only"]
+fn desktop_slide_queued_trip_accepts_a_new_underlay_without_an_idle_tick() {
+    with_dock_window(|hwnd| {
+        let mut d = opening_dock(hwnd, 1.25);
+        d.cfg.auto_hide = false;
+        d.cfg.snow = false;
+        d.desktop_transition(true);
+        opening_step(&mut d, (-200., -200.));
+        d.hide = 0.;
+        let region = d.behind.as_ref().unwrap().0;
+        let mut image = Pixmap::new((region.right - region.left) as u32, (region.bottom - region.top) as u32).unwrap();
+        image.fill(Color::from_rgba8(215, 66, 31, 255));
+        d.desktop_underlay(region, &image, &[]);
+        assert!(d.bd_slide.as_ref().unwrap().seeded);
+        let first = d.behind.as_ref().unwrap().3.clone();
+        for _ in 0..4 { d.reveal_glass.advance(1. / 120., Some(&first)); }
+        let shown = d.reveal_glass.scene(&first).data().as_ptr();
+        // Repeated notices in the same trip stay idempotent.
+        d.desktop_transition(true);
+        assert!(d.bd_slide.as_ref().unwrap().seeded);
+        // A queued trip starts before Explorer can deliver a normal end.
+        d.desktop_restart();
+        assert_eq!(d.bd_slide.as_ref().unwrap().region, region, "lost the visible strip");
+        assert!(!d.bd_slide.as_ref().unwrap().seeded, "reused the last trip's seed");
+        assert_eq!(d.behind.as_ref().unwrap().3.data().as_ptr(), shown);
+        image.fill(Color::from_rgba8(31, 66, 215, 255));
+        d.desktop_underlay(region, &image, &[]);
+        assert!(d.bd_slide.as_ref().unwrap().seeded);
+        let second = &d.behind.as_ref().unwrap().3;
+        assert!(first.data() != second.data(), "ignored a different cover");
+        assert_eq!(d.reveal_glass.scene(second).data().as_ptr(), shown);
+        d.desktop_restoring();
+        d.desktop_restart();
+        assert!(!d.bd_slide.as_ref().unwrap().seeded);
+        d.desktop_transition(false);
+    });
+}
+
+#[test]
 #[ignore = "private desktop and synthetic colour bands, no live captures"]
 fn desktop_slide_verified_cover_matches_live_colour_and_hands_off_once() {
     with_dock_window(|hwnd| {

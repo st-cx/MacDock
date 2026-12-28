@@ -3804,6 +3804,22 @@ impl Dock {
         self.finish_desktop_transition(false);
     }
 
+    /// A queued return can start the next trip without an inactive
+    /// frame. Keep the visible mix and forget the old cover, without
+    /// restarting capture between trips. A repeated start *within* one
+    /// trip still leaves its seed untouched.
+    pub(crate) fn desktop_restart(&mut self) {
+        if let Some(slide) = &mut self.bd_slide {
+            // The visible strip can have moved while capture was paused.
+            // Preserve its latest region, not the worker's old bounds.
+            let frozen = self.reveal_glass.freeze_for_slide(self.behind.as_mut(), self.backdrop_gen);
+            slide.interrupted |= frozen || slide.seeded;
+            slide.seeded = false;
+        } else {
+            self.desktop_transition(true);
+        }
+    }
+
     /// Explorer has actually covered the windows. Keep the displayed
     /// material and the last source strip, but stop acquiring full frames.
     pub(crate) fn desktop_covered(&mut self) {
