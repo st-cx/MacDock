@@ -397,6 +397,50 @@ impl Shell {
         Self::default().collect_windows(false, all_spaces, None)
     }
 
+    // The desktop already remembers the original Z order. Validate just that
+    // set on return, without enumerating unrelated windows or copying titles.
+    pub(crate) fn desktop_restore_target(h: HWND, expected_pid: u32) -> bool {
+        Self::restorable(h, expected_pid, std::process::id())
+    }
+
+    fn restorable(h: HWND, expected_pid: u32, me: u32) -> bool {
+        expected_pid != 0 && unsafe { IsIconic(h) }.as_bool()
+            && Self::candidate(h, me, Some(expected_pid), false).is_some()
+            && unsafe { GetWindowTextLengthW(h) } > 0 && Self::app_class(h).is_some()
+    }
+
+    fn candidate(h: HWND, me: u32, only: Option<u32>, all_spaces: bool) -> Option<u32> {
+        unsafe {
+            if !IsWindowVisible(h).as_bool() { return None; }
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_APPWINDOW.0 == 0 && (ex & WS_EX_TOOLWINDOW.0 != 0
+                || GetWindow(h, GW_OWNER).is_ok_and(|owner| !owner.is_invalid())) {
+                return None;
+            }
+            let pid = window_pid(h);
+            if pid == 0 || pid == me || only.is_some_and(|target| pid != target) { return None; }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok()
+                && cloaked != 0 && !(all_spaces && cloaked == 2) {
+                return None;
+            }
+            Some(pid)
+        }
+    }
+
+    /// None for shell surfaces. Otherwise return whether the process hosts
+    /// an application frame requiring packaged-app identity resolution.
+    fn app_class(h: HWND) -> Option<bool> {
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+        let is = |name: &str| n == name.len() && buf[..n].iter().copied().eq(name.encode_utf16());
+        if n == 0 || is("Progman") || is("WorkerW") || is("Shell_TrayWnd")
+            || is("Shell_SecondaryTrayWnd") || is("Windows.UI.Core.CoreWindow") {
+            return None;
+        }
+        Some(is("ApplicationFrameWindow"))
+    }
+
     /// Destructive menu actions need a fresh identity, including a browser
     /// profile assigned just after launch. Avoid querying unrelated apps.
     pub fn windows_for_quit(pid: u32) -> Vec<AppWindow> {
@@ -416,35 +460,16 @@ impl Shell {
         }
         let me = unsafe { GetCurrentProcessId() };
         let mut out = Vec::new();
-        let mut cls = [0u16; 256];
         for h in all {
             unsafe {
-                if !IsWindowVisible(h).as_bool() {
-                    continue;
-                }
-                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-                let app_win = ex & WS_EX_APPWINDOW.0 != 0;
-                let owned = GetWindow(h, GW_OWNER).map(|o| !o.is_invalid()).unwrap_or(false);
-                if !app_win && (ex & WS_EX_TOOLWINDOW.0 != 0 || owned) {
-                    continue;
-                }
-                let pid = window_pid(h);
-                if pid == 0 || pid == me || only.is_some_and(|target| pid != target) { continue; }
-                let mut cloaked = 0u32;
-                if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok() && cloaked != 0 && !(all_spaces && cloaked==2) {
-                    continue;
-                }
+                let Some(pid) = Self::candidate(h, me, only, all_spaces) else { continue };
                 let mut tb = [0u16; 512];
                 let tn = GetWindowTextW(h, &mut tb);
                 if tn <= 0 {
                     continue;
                 }
+                let Some(frame) = Self::app_class(h) else { continue };
                 let title = String::from_utf16_lossy(&tb[..tn as usize]);
-                let n = GetClassNameW(h, &mut cls) as usize;
-                let class = String::from_utf16_lossy(&cls[..n]);
-                if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow") {
-                    continue;
-                }
                 if !identity {
                     out.push(AppWindow { hwnd:h, pid,title,exe:None,aumid:None,window_aumid:None,
                         profile_directory:None,relaunch:None });
@@ -452,7 +477,6 @@ impl Shell {
                 }
                 let (mut exe, paumid) = self.process_info(pid);
                 if exe.as_deref().is_some_and(crate::apps::dock_test_binary) {continue;}
-                let frame = class == "ApplicationFrameWindow";
                 let (waumid, window_relaunch) = self.identity(h, pid, now);
                 let mut aumid = waumid.clone().or(paumid);
                 if frame {
@@ -1108,6 +1132,46 @@ fn identity_scan_benchmark() {
         println!("identity_scan lookups={count} elapsed_us={elapsed}");
         for h in wins { DestroyWindow(h).unwrap(); }
         CoUninitialize();
+    }
+}
+
+#[test]
+#[ignore = "synthetic minimized clients on a non-input desktop"]
+fn desktop_return_validates_only_named_iconic_app_windows() {
+    use windows::core::w;
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    let pid = std::process::id();
+    // The synthetic clients run here. A different caller ID lets the test
+    // distinguish genuine application windows from our own helper surfaces.
+    let included = |h| Shell::restorable(h, pid, 0);
+    unsafe {
+        let create = |ex, owner| {
+            CreateWindowExW(ex | WS_EX_NOACTIVATE, w!("STATIC"), w!("fixture"),
+                WS_OVERLAPPEDWINDOW, 40, 50, 300, 260, owner, None, None, None).unwrap()
+        };
+        let h = create(WINDOW_EX_STYLE::default(), HWND::default());
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        assert!(!included(h));
+        let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+        assert!(included(h));
+        assert!(!Shell::desktop_restore_target(h, pid));
+        assert!(!Shell::restorable(h, pid.wrapping_add(1), 0));
+        assert!(!Shell::restorable(h, 0, 0));
+        for (ex, want) in [(WS_EX_TOOLWINDOW, false), (WINDOW_EX_STYLE::default(), false),
+            (WS_EX_APPWINDOW, true)] {
+            let owned = create(ex, h);
+            let _ = ShowWindow(owned, SW_SHOWMINNOACTIVE);
+            assert_eq!(included(owned), want);
+            DestroyWindow(owned).unwrap();
+        }
+        SetWindowTextW(h, w!("")).unwrap();
+        assert!(!included(h));
+        SetWindowTextW(h, w!("新窗口")).unwrap();
+        assert!(included(h));
+        let _ = ShowWindow(h, SW_HIDE);
+        assert!(!included(h));
+        DestroyWindow(h).unwrap();
+        assert!(!included(h));
     }
 }
 

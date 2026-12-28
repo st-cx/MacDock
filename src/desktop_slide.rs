@@ -430,9 +430,7 @@ pub fn toggle(){
         return;
     }
     let all=if returning {
-        let current=shell::Shell::overview_windows(false);
-        saved.into_iter().filter(|r|current.iter().any(|a|a.pid==r.pid && a.hwnd==r.hwnd)
-            && unsafe{IsIconic(r.hwnd).as_bool()}).collect()
+        saved.into_iter().filter(|r| shell::Shell::desktop_restore_target(r.hwnd, r.pid)).collect()
     }else{routes()};
     if !returning {
         FRONT.set(Client::read(foreground).filter(|c|c.present(&all)));
