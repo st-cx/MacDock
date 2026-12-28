@@ -425,70 +425,106 @@ pub fn wallpaper_sig() -> u64 {
     h.finish()
 }
 
-/// The last desktop render, reused for a moment: one wallpaper change sends several windows asking at once
-/// (dock, menu bar, widgets, each in two sizes), and a render of a big screen takes ~40 ms.
-static DESKTOP_SHOT: std::sync::Mutex<Option<(std::time::Instant, SendBitmap, RECT)>> = std::sync::Mutex::new(None);
+// One wallpaper change can request several crops in the same UI turn.
+// Keep the WIC object in its creating COM apartment. A short-lived worker
+// defaults to no retention and can opt in to a single synchronous probe.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WallMode { Off, Ui, Probe }
 
-struct SendBitmap(IWICBitmap);
-// WIC bitmaps are free-threaded
-unsafe impl Send for SendBitmap {}
-
-/// Drop the shared render: the desktop is changing (a new wallpaper fades in over about a second).
-pub fn forget_desktop() {
-    if let Ok(mut c) = DESKTOP_SHOT.lock() {
-        *c = None;
-    }
+struct DesktopShot {
+    at: std::time::Instant,
+    epoch: u64,
+    pixels: IWICBitmap,
+    screen: RECT,
+    timer: usize,
 }
 
-// Scheduled checks visit every display in one UI turn. Only retain their
-// large WIC bitmap for this burst; leave unrelated wallpaper loads alone.
-thread_local! {
-    static PROBE_SHOT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
-}
-pub fn wallpaper_probe(run: impl FnOnce()) {
-    struct Probe;
-    impl Drop for Probe {
-        fn drop(&mut self) {
-            if let Some(at) = PROBE_SHOT.take() {
-                if let Ok(mut c) = DESKTOP_SHOT.lock() {
-                    if c.as_ref().is_some_and(|v| v.0 == at) { *c=None; }
-                }
-            }
+impl Drop for DesktopShot {
+    fn drop(&mut self) {
+        if self.timer != 0 {
+            unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(None, self.timer); }
         }
     }
-    if PROBE_SHOT.get().is_some() { return run(); }
-    PROBE_SHOT.set(Some(std::time::Instant::now()));
-    let _probe=Probe;
+}
+
+thread_local! {
+    static WALL_MODE: std::cell::Cell<WallMode> = const { std::cell::Cell::new(WallMode::Off) };
+    static DESKTOP_SHOT: std::cell::RefCell<Option<DesktopShot>> = const { std::cell::RefCell::new(None) };
+}
+static WALL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const WALL_BURST: std::time::Duration = std::time::Duration::from_millis(850);
+
+fn discard_shot(remove: impl FnOnce(&DesktopShot) -> bool) {
+    let retired = DESKTOP_SHOT.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        slot.take_if(|value| remove(value))
+    });
+    drop(retired); // COM Release may pump messages. Do not hold a borrow.
+}
+
+unsafe extern "system" fn expire_shot(_: HWND, _: u32, id: usize, _: u32) {
+    // A cancelled WM_TIMER can already be in the queue, even after id reuse.
+    discard_shot(|shot| shot.timer == id && shot.at.elapsed() >= WALL_BURST);
+}
+
+pub fn forget_desktop() {
+    WALL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    discard_shot(|_| true);
+}
+
+pub(crate) struct WallpaperScope(WallMode, std::marker::PhantomData<std::rc::Rc<()>>);
+impl Drop for WallpaperScope {
+    fn drop(&mut self) {
+        WALL_MODE.set(self.0);
+        discard_shot(|s| self.0 == WallMode::Off || s.timer == 0);
+    }
+}
+
+/// Only a thread pumping Windows messages may retain images between turns.
+pub(crate) fn wallpaper_ui() -> WallpaperScope {
+    WallpaperScope(WALL_MODE.replace(WallMode::Ui), std::marker::PhantomData)
+}
+
+pub fn wallpaper_probe(run: impl FnOnce()) {
+    if WALL_MODE.get() == WallMode::Probe { return run(); }
+    let _scope = WallpaperScope(WALL_MODE.replace(WallMode::Probe), std::marker::PhantomData);
     run();
 }
 
-/// The desktop window (the wallpaper and anything drawn on it) as WIC pixels, and where it sits on screen.
 fn desktop_shot() -> Option<(IWICBitmapSource, RECT)> {
-    let mut cache = DESKTOP_SHOT.lock().ok()?;
-    if let Some((t, b, r)) = cache.as_ref() {
-        if t.elapsed() < std::time::Duration::from_millis(850) {
-            return Some((b.0.cast().ok()?, *r));
+    desktop_shot_with(render_desktop)
+}
+
+fn desktop_shot_with(render: impl FnOnce() -> Option<(IWICBitmap, RECT)>) -> Option<(IWICBitmapSource, RECT)> {
+    let epoch = WALL_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let mode = WALL_MODE.get();
+    if mode != WallMode::Off {
+        let hit = DESKTOP_SHOT.with(|cell| {
+            let slot = cell.try_borrow().ok()?;
+            let s = slot.as_ref().filter(|s| s.epoch == epoch && s.at.elapsed() < WALL_BURST)?;
+            Some((s.pixels.clone(), s.screen))
+        });
+        if let Some((bitmap, screen)) = hit { return Some((bitmap.cast().ok()?, screen)); }
+        discard_shot(|_| true);
+    }
+    // PrintWindow is synchronous and can re-enter. Never keep a borrow
+    // across rendering or publish pixels invalidated by a wallpaper change.
+    let (pixels, screen) = render()?;
+    let source = pixels.cast().ok()?;
+    if mode != WallMode::Off && WALL_EPOCH.load(std::sync::atomic::Ordering::Relaxed) == epoch {
+        let timer = if mode == WallMode::Ui {
+            unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(None, 0, 900, Some(expire_shot)) }
+        } else { 0 };
+        if timer != 0 || mode == WallMode::Probe {
+            let shot = DesktopShot { at: std::time::Instant::now(), epoch, pixels, screen, timer };
+            DESKTOP_SHOT.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if slot.is_none() { *slot = Some(shot); }
+                }
+            });
         }
     }
-    let (bmp, r) = render_desktop()?;
-    let at = std::time::Instant::now();
-    *cache = Some((at, SendBitmap(bmp.clone()), r));
-    if PROBE_SHOT.get().is_some() {
-        PROBE_SHOT.set(Some(at));
-        return Some((bmp.cast().ok()?, r));
-    }
-    // only the burst of asks after one wallpaper change shares it, so it need not stay (16-28 MB on a big screen)
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(900));
-        let initialized = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok() };
-        if let Ok(mut c) = DESKTOP_SHOT.lock() {
-            if c.as_ref().is_some_and(|(t, ..)| *t == at) {
-                *c = None;
-            }
-        }
-        if initialized { unsafe { windows::Win32::System::Com::CoUninitialize() }; }
-    });
-    Some((bmp.cast().ok()?, r))
+    Some((source, screen))
 }
 
 /// The window the wallpaper is drawn in: Progman, or with an older live-wallpaper layout the bottom-most
@@ -540,22 +576,28 @@ fn render_desktop() -> Option<(IWICBitmap, RECT)> {
     if unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(host) }.as_bool() {
         return None;
     }
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let (w, h) = (r.right.checked_sub(r.left)?, r.bottom.checked_sub(r.top)?);
+    if w <= 0 || h <= 0 { return None; }
+    let bytes = w.checked_mul(h)?.checked_mul(4)? as usize;
     unsafe {
         let sdc = GetDC(None);
+        if sdc.is_invalid() { return None; }
         let dc = CreateCompatibleDC(sdc);
+        if dc.is_invalid() { ReleaseDC(None, sdc); return None; }
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
         let out = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|bm| {
+            if bits.is_null() { let _ = DeleteObject(bm); return None; }
             let old = SelectObject(dc, bm);
+            if old.is_invalid() { let _ = DeleteObject(bm); return None; }
             // PW_RENDERFULLCONTENT: what DWM shows, DirectComposition content and child windows included
             let ok = PrintWindow(host, dc, PRINT_WINDOW_FLAGS(2)).as_bool();
             let _ = GdiFlush();
-            let px = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
             let res = ok.then(|| {
+                let px = std::slice::from_raw_parts_mut(bits as *mut u8, bytes);
                 // the desktop is opaque; GDI leaves alpha at 0
                 let (w,h)=if half_wall(r) {
                     // Compact in place before WIC copies the DIB. Each source
@@ -1722,9 +1764,82 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_cache_releases_on_its_owner_and_rejects_late_timers() {
+        let _apartment = ImagingApartment::enter();
+        let active = || DESKTOP_SHOT.with(|s| s.borrow().as_ref().map(|p| p.timer));
+        let make = || unsafe {
+            let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            Some((f.CreateBitmapFromMemory(2, 2, &GUID_WICPixelFormat32bppBGRA, 8, &[255; 16]).ok()?,
+                RECT { left: 0, top: 0, right: 2, bottom: 2 }))
+        };
+        // Short-lived image workers must never leave an object to be released
+        // later by a different apartment, even if no message pump is running.
+        desktop_shot_with(make).unwrap();
+        assert_eq!(active(), None);
+        wallpaper_probe(|| {
+            desktop_shot_with(make).unwrap();
+            assert_eq!(active(), Some(0));
+            wallpaper_probe(|| { desktop_shot_with(|| panic!("missed probe")).unwrap(); });
+            assert_eq!(active(), Some(0));
+        });
+        assert_eq!(active(), None);
+        {
+            let _ui = wallpaper_ui();
+            desktop_shot_with(make).unwrap();
+            let id = active().unwrap();
+            assert_ne!(id, 0);
+            unsafe { expire_shot(HWND::default(), 0, id, 0); }
+            desktop_shot_with(|| panic!("early timer")).unwrap();
+            DESKTOP_SHOT.with(|s| s.borrow_mut().as_mut().unwrap().at -= WALL_BURST);
+            unsafe { expire_shot(HWND::default(), 0, id.wrapping_add(1), 0); }
+            assert_eq!(active(), Some(id));
+            unsafe { expire_shot(HWND::default(), 0, id, 0); }
+            assert_eq!(active(), None);
+            desktop_shot_with(make).unwrap();
+            forget_desktop();
+            assert_eq!(active(), None);
+            desktop_shot_with(|| { forget_desktop(); make() }).unwrap();
+            assert_eq!(active(), None);
+            desktop_shot_with(make).unwrap();
+        }
+        assert_eq!(active(), None);
+    }
+
+    #[test]
     fn wallpaper_loads_here() {
-        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let _sta = ImagingApartment(unsafe {
+            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).is_ok()
+        });
         assert!(super::wallpaper(64, 36).is_some());
+        assert!(DESKTOP_SHOT.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    #[ignore = "message timer on this test thread, synthetic WIC pixels"]
+    fn wallpaper_timer_releases_on_the_message_thread() {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, MSG, PM_REMOVE, WM_TIMER};
+        let _apartment = ImagingApartment::enter();
+        let _ui = wallpaper_ui();
+        let make = || unsafe {
+            let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            Some((f.CreateBitmapFromMemory(2, 2, &GUID_WICPixelFormat32bppBGRA, 8, &[127; 16]).ok()?,
+                RECT { left: 0, top: 0, right: 2, bottom: 2 }))
+        };
+        let id = || DESKTOP_SHOT.with(|s| s.borrow().as_ref().map(|s| s.timer));
+        desktop_shot_with(make).unwrap();
+        let timer = id().unwrap();
+        let start = std::time::Instant::now();
+        while id().is_some() && start.elapsed().as_secs() < 4 {
+            let mut msg = MSG::default();
+            if unsafe { PeekMessageW(&mut msg, HWND::default(), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
+                assert_eq!(msg.wParam.0, timer);
+                unsafe { DispatchMessageW(&msg); }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(id(), None);
+        assert!(start.elapsed() >= WALL_BURST);
     }
 
     #[test]

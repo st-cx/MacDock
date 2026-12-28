@@ -1507,6 +1507,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = windows::Win32::System::Ole::OleInitialize(None); // drag and drop onto the dock
     }
+    let _wallpaper_scope = gfx::wallpaper_ui();
     close::configure(cfg.confirm_close);
     switcher::configure(&cfg);
     taskbar::set_guard(cfg.taskbar_guard && cfg.hide_taskbar);
@@ -1720,6 +1721,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         }
         for d in &mut app.secondary { destroy_dock(d); }
         app.dock.shutdown();
+        gfx::forget_desktop();
         dropfiles::unregister(hwnd);
         taskbar::restore(false);
         let _ = DestroyWindow(hwnd);

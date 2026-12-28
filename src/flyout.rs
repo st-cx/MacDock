@@ -147,7 +147,7 @@ pub fn forget_backdrop() {
 /// Build the backdrop on a worker (decoding and blurring the wallpaper takes ~150 ms) so the Launchpad's first frame doesn't wait.
 pub fn warm_backdrop() {
     std::thread::spawn(|| unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        let _apartment = crate::fly_wifi::mta();
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         if sw > 0 && sh > 0 {
             let _ = blurred_seed((sw as u32/8).max(8)+16,(sh as u32/8).max(8)+16);
