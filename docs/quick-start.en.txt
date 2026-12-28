@@ -1,4 +1,4 @@
-MacDock v50.4.7  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.4.8  ·  Windows x64  ·  st-cx/MacDock
 
 Start here
 
@@ -21,6 +21,7 @@ Make it yours
 • Dragging a pin far away from the Dock still unpins it. Dragging an unpinned tile out cancels the move.
 • Auto-hide and full-screen edge reveal are independent. The defaults keep the Dock visible with ordinary and maximized apps. Upgrades keep your choices. Show or hide the left music controls and right shortcuts separately.
 • Menu Bar offers the Windows logo, Apple or a custom image, optional background icons and a top-edge auto-hide mode that overlays windows. The background apps panel can also show the Windows notification area for about 20 seconds. The network panel shows adapter counters and the local IP. Only clicking the public IP item contacts ipify.org.
+• Settings → Menu Bar → Menu appearance → Menu background offers Original, Frosted glass, Sheer and Solid. Frosted glass uses wallpaper colours. Sheer reveals the window underneath. Turn off Solid bar over maximized windows to keep the selected material when an app is maximized.
 • Clock & input controls the input method indicator, volume, network speed, battery percentage and time format. Try yyyy-MM-dd ddd HH:mm:ss and press Enter to apply or Esc to cancel.
 • Motion has separate minimize and restore sliders from 0.15 to 1.50 seconds. Reduce Motion takes precedence. Choose continuous bouncing here if desired.
 • Material offers Glass, Frosted and Solid. Opacity leaves icons legible.

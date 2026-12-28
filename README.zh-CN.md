@@ -1,16 +1,16 @@
-# MacDock for Windows · v50.4.7
+# MacDock for Windows · v50.4.8
 
 **简体中文** | [English](./README.md)
 
 把常用应用、正在运行的窗口和音乐控制放进一个 **Windows 玻璃程序坞**。拖动图标就能重新排序，点按图标可以收起或恢复窗口。即使桌面上一直显示程序坞，玩全屏游戏时也能让它保持隐藏。
 
-**[下载 Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.4.7/MacDock-V50.4.7-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.4.7/MacDock-V50.4.7-Windows-x64.zip.sha256) · [6 秒拖动演示](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
+**[下载 Windows x64 便携版](https://github.com/st-cx/MacDock/releases/download/v50.4.8/MacDock-V50.4.8-Windows-x64.zip)** · [SHA-256](https://github.com/st-cx/MacDock/releases/download/v50.4.8/MacDock-V50.4.8-Windows-x64.zip.sha256) · [6 秒拖动演示](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Drag.mp4) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4)
 
 ![MacDock 图标悬停放大、左侧音乐控制与右侧快捷按钮，使用真实渲染器和示例应用](docs/preview/dock.png)
 
-[快速上手](docs/quick-start.zh-CN.txt) · [English guide](docs/quick-start.en.txt) · [改进汇总](docs/changes.zh-CN.md) · [发布说明](docs/release-v50.4.7.md) · [验证记录与已知限制](docs/QA.zh-CN.md)
+[快速上手](docs/quick-start.zh-CN.txt) · [English guide](docs/quick-start.en.txt) · [改进汇总](docs/changes.zh-CN.md) · [发布说明](docs/release-v50.4.8.md) · [验证记录与已知限制](docs/QA.zh-CN.md)
 
-**v50.4.7 更新** · 再点「显示桌面」时，按真实轮廓填充圆角周围的空隙。玻璃底板两端支持渐变，部分窗口恢复时仍有亮度波动和延迟。[验证与限制](docs/performance-v50.4.7.zh-CN.md)
+**v50.4.8 更新** · 「显示桌面」中途反向时，底板从当前亮度开始过渡。不同尺寸的窗口共用一组按需分配的上传缓冲，保留原分辨率和动画时长。[性能对照与限制](docs/performance-v50.4.8.zh-CN.md)
 
 ## 第一次运行
 
@@ -23,6 +23,10 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 **退出并恢复任务栏**　打开左上角菜单，或右键程序坞空隙，选择「退出程序坞」。异常退出后任务栏仍未恢复时，先退出所有版本，再在解压目录的 PowerShell 中运行 `.\macdock.exe --restore`。
 
 ## 把常用图标排到前面
+
+**顶栏材质**　在「设置 → 菜单栏 → 菜单外观 → 背景材质」选择原样、磨砂玻璃、轻透或纯色，立即生效。磨砂取壁纸的柔和色彩，轻透可看到后方窗口，纯色跟随系统主题。若希望最大化后也沿用所选样式，关闭「窗口最大化时使用实色菜单栏」。升级默认保留原样。
+
+![顶栏在浅色和深色示例壁纸上的四种材质](docs/preview/menu-materials.png)
 
 **顶部菜单栏。** 打开「后台应用」，按住图标拖到蓝框位置，跨行也可以。松手即保存，面板保持打开。按 Esc 或在面板外松手可取消。单击仍然打开应用，右键仍然显示菜单。
 
@@ -60,7 +64,7 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 | 轻量模式 | 「动效」可选简洁缩放、跟随 Windows 或减弱动态效果。「程序坞」可单独启用遮挡隐藏，开启后优先于非全屏自动隐藏。 |
 | 避免误拖 | 「拖放」可以开启图标分页和按住 Shift 才能拖出取消固定。误删后可在右键菜单撤销。 |
 
-[桌面恢复与帧耗时](docs/performance-v50.4.7.zh-CN.md) · [关闭策略与性能测试](docs/performance-v50.4.4.zh-CN.md) · [连续切换与内存测试](docs/performance-v50.4.3.zh-CN.md) · [与上游 v49.8 对比](docs/performance-v50.4.2.zh-CN.md) · [离线图解与练习](https://github.com/st-cx/MacDock/releases/download/v50.4.7/MacDock-V50.4.7-Guide-zh-CN.html)
+[桌面恢复与帧耗时](docs/performance-v50.4.8.zh-CN.md) · [关闭策略与性能测试](docs/performance-v50.4.4.zh-CN.md) · [连续切换与内存测试](docs/performance-v50.4.3.zh-CN.md) · [与上游 v49.8 对比](docs/performance-v50.4.2.zh-CN.md) · [离线图解与练习](https://github.com/st-cx/MacDock/releases/download/v50.4.8/MacDock-V50.4.8-Guide-zh-CN.html)
 
 <details>
 <summary>查看拖放、窗口切换和后台应用的设置截图</summary>
@@ -133,9 +137,9 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 - **收起或恢复整组。** 单击一块露出的空白壁纸，再点一次即可恢复。请避开图标和小组件。
 - **合并或拆分。** 按住 Shift 点击另一组，或将缩略图向右拖出侧栏，即可合并。右键多窗口组的缩略图可拆出一个窗口。
 
-[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.4.7/MacDock-V50.4.7-Guide-zh-CN.html)，在浏览器打开后选择「练习台前调度」。你可以在示例桌面上练习分组、收起和恢复，不影响自己的窗口。
+[下载离线练习指南](https://github.com/st-cx/MacDock/releases/download/v50.4.8/MacDock-V50.4.8-Guide-zh-CN.html)，在浏览器打开后选择「练习台前调度」。你可以在示例桌面上练习分组、收起和恢复，不影响自己的窗口。
 
-[![点击下载交互练习，右侧白点标出可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.4.7/MacDock-V50.4.7-Guide-zh-CN.html)
+[![点击下载交互练习，右侧白点标出可单击的桌面空白处](docs/preview/stage-guide.png)](https://github.com/st-cx/MacDock/releases/download/v50.4.8/MacDock-V50.4.8-Guide-zh-CN.html)
 
 ### 实时预览异常时如何恢复
 
@@ -209,7 +213,7 @@ Windows 11 x64 已在隔离桌面做过窗口与绘制测试。Windows 10 22H2 x
 - **打开新窗口**　展开动画直接用 Windows 合成器的缩略图，省去一张透明底图。
 - **切换与预览**　Alt+Tab 复用玻璃背景缓冲，超时或切换结束后通知后台任务停止。横向预览换到另一应用时先释放旧背景，尺寸相同可复用画布。
 
-窗口分辨率、显卡驱动和同时运行动画的数量都会影响内存峰值。[查看测试场景、测量口径与限制](docs/performance-v50.4.7.zh-CN.md)。
+窗口分辨率、显卡驱动和同时运行动画的数量都会影响内存峰值。[查看测试场景、测量口径与限制](docs/performance-v50.4.8.zh-CN.md)。
 
 ## 升级、数据与隐私
 

@@ -1,10 +1,22 @@
-# MacDock v50.4.7 改进汇总
+# MacDock v50.4.8 改进汇总
 
-基于 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 继续开发，沿用 Rust、Win32、tiny-skia 和 Direct3D 11。下面列出 v50.0.0 到 v50.4.7 的累计改动。系统原有的任务栏固定项、其他版本的个人配置和上游发布渠道彼此独立。
+基于 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 继续开发，沿用 Rust、Win32、tiny-skia 和 Direct3D 11。下面列出 v50.0.0 到 v50.4.8 的累计改动。系统原有的任务栏固定项、其他版本的个人配置和上游发布渠道彼此独立。
 
-[最新便携版与校验文件](https://github.com/st-cx/MacDock/releases/tag/v50.4.7) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4) · [中文离线操作指南](https://github.com/st-cx/MacDock/releases/download/v50.4.7/MacDock-V50.4.7-Guide-zh-CN.html) · [反馈与验证范围](QA.zh-CN.md)
+[最新便携版与校验文件](https://github.com/st-cx/MacDock/releases/tag/v50.4.8) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4) · [中文离线操作指南](https://github.com/st-cx/MacDock/releases/download/v50.4.8/MacDock-V50.4.8-Guide-zh-CN.html) · [反馈与验证范围](QA.zh-CN.md)
 
 ![程序坞与正在运行的应用，使用样例窗口和合成背景](preview/dock.png)
+
+## v50.4.8 顶栏材质、桌面恢复与动画内存
+
+- 在「设置 → 菜单栏 → 菜单外观 → 背景材质」立即切换原样、磨砂玻璃、轻透或纯色。保留最大化实色和自动隐藏偏好。[查看深浅色示例](preview/menu-materials.png)
+- 再次按「显示桌面」时，停止旧目标的渐变。优先取恢复画面中已验证的底色，尽量让玻璃与窗口同时过渡。空白帧和过期帧不会立即替换现有底色。
+- 已到达桌面时释放旧窗口的采集池。不同大小的窗口可以共享一组 D3D11 上传页。原分辨率、吸入曲线、图标位置和动画时长不变。
+- 有新图需要读取时，由已有后台线程先释放一张已过期的大图。仍在最小化、已最小化或快速切回需要的预览继续保留。
+- 程序坞和小组件只请求需要的壁纸区域。切换窗口、快速调度或呼出程序坞时推迟定时壁纸检查。
+- 连点「显示桌面」中途反向时，沿用当前轮廓和亮度。退出全屏时，程序坞在露出前就开始准备第一帧底色。
+- 大窗口抓图完成后，绘制、上传和预览存档共享同一份只读像素。单窗口开场和淡出省去临时列表，多窗口动画复用网格内存。
+- 从台前调度切到底部图标后，交接结束立即隐藏动画窗口、移除画面和缩略图。短时间内再次点按可以复用空窗口，空闲 750 毫秒后定时释放。
+- [内存、帧耗时与验证范围](performance-v50.4.8.zh-CN.md)
 
 ## v50.4.7 程序坞圆角和玻璃底板
 
@@ -159,6 +171,7 @@
 - [v50.3.0](https://github.com/st-cx/MacDock/releases/tag/v50.3.0)　顶部后台应用排序和台前调度操作练习。
 - [v50.4.2](https://github.com/st-cx/MacDock/releases/tag/v50.4.2)　Alt+Tab 快速往返、动效、内存和自动更新。
 - [v50.4.3](https://github.com/st-cx/MacDock/releases/tag/v50.4.3)　交替点击左侧卡片和程序坞时的画面衔接、大窗口缓存。
+- [v50.4.8](https://github.com/st-cx/MacDock/releases/tag/v50.4.8)　调整桌面恢复时的底色过渡，复用窗口动画内存，增加四种顶栏样式。
 - [v50.4.7](https://github.com/st-cx/MacDock/releases/tag/v50.4.7)　改善恢复桌面时圆角闪动与底板变色，处理重叠窗口的窄条画面。
 - [v50.4.6](https://github.com/st-cx/MacDock/releases/tag/v50.4.6)　修复恢复桌面时程序坞重影，改善图像上传和快速反向切换。
 - [v50.4.4](https://github.com/st-cx/MacDock/releases/tag/v50.4.4)　统一关闭确认、显示桌面、三种悬停预览与动画内存管理。
