@@ -4,8 +4,8 @@
 //! a monitor, or the source application.
 use super::*;
 mod stack;
-pub(crate) use stack::{Patch, MAX_CLIENTS};
 use stack::Plan;
+pub(crate) use stack::{Patch, MAX_CLIENTS};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -541,16 +541,27 @@ mod tests {
     }
 
     fn offscreen_host() {
+        use windows::Win32::System::Com::{
+            CoDecrementMTAUsage, CoIncrementMTAUsage, CO_MTA_USAGE_COOKIE,
+        };
         use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
-        // Model the app's persistent OLE STA. If the last apartment disappears
-        // between fixtures, WGC can unload while its callbacks are returning.
+        // Model the persistent OLE UI and the capture apartment. Keep the
+        // latter alive between workers and through OLE teardown. No capture
+        // sessions, graphics devices or module handles are held by this guard.
+        struct Usage(CO_MTA_USAGE_COOKIE);
+        impl Drop for Usage {
+            fn drop(&mut self) {
+                unsafe { CoDecrementMTAUsage(self.0).unwrap() };
+            }
+        }
         struct Host;
         impl Drop for Host {
             fn drop(&mut self) {
                 unsafe { OleUninitialize() };
             }
         }
+        let _usage = Usage(unsafe { CoIncrementMTAUsage().unwrap() });
         unsafe { OleInitialize(None).unwrap() };
         let _host = Host;
         // A second complete cycle also exercises delayed destruction and
@@ -563,6 +574,8 @@ mod tests {
             std::thread::spawn(redirected_client).join().unwrap();
             assert!(!BUSY.load(Ordering::Acquire));
         }
+        // Submit the final thumbnail removals before dropping the host.
+        unsafe { DwmFlush().unwrap() };
     }
 
     fn redirected_client() {
