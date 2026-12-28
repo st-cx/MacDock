@@ -251,6 +251,7 @@ struct Renderer {
     blend: ID3D11BlendState,
     size: (u32, u32),   // logical viewport and window size
     extent: (u32, u32), // backing store may be slightly larger
+    recent: (u32, u32), // dimensions only, never a second swap chain
     target: Option<ID3D11RenderTargetView>,
     // Only tests which inspect shader output request a staging copy.
     #[cfg(test)]
@@ -308,6 +309,19 @@ pub(crate) struct Pipeline {
 }
 
 impl Pipeline {
+    /// A real press can arrive while this worker is still creating the
+    /// device. Size the hidden swap chain here, before attaching any HWND.
+    /// set_area always checks the actual bounds again on the UI thread.
+    pub(crate) fn prepare_extent(&mut self, (w, h): (u32, u32)) -> bool {
+        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h)
+            || u64::from(w) * u64::from(h) * 4 * u64::from(BACK_BUFFERS) > MAX_WARM_SWAP
+            || self.renderer.warm_budget() < WARM_BYTES
+        {
+            return false;
+        }
+        self.renderer.set_extent(w, h).is_ok()
+    }
+
     pub(crate) fn prepare() -> windows::core::Result<Self> {
         let (dev, ctx) =
             crate::gfx::d3d().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
@@ -439,6 +453,7 @@ impl Pipeline {
                 blend: blend.unwrap(),
                 size: (8, 8),
                 extent: (8, 8),
+                recent: (0, 0),
                 target: None,
                 tex: Vec::new(),
                 upload: None,
@@ -623,10 +638,25 @@ impl Renderer {
         let Some(crop) = self.crop.clone() else {
             return self.resize(size);
         };
-        let padded = (self.extent.0.max(size.0), self.extent.1.max(size.1));
+        let mut padded = (self.extent.0.max(size.0), self.extent.1.max(size.1));
         let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
         if area(padded) * 8 > area(size) * 9 {
-            return self.resize(size);
+            // A small chat window between two similarly sized clients still
+            // gets its own exact (small) buffers. Keep only the previous size.
+            let old = self.extent;
+            self.resize(size)?;
+            if area(old) * 4 * u64::from(BACK_BUFFERS) <= WARM_BYTES / 2 {
+                self.recent = old;
+            }
+            return Ok(());
+        }
+        // When growing again, reuse that geometry if it also fits the
+        // existing 12.5% crop limit. Never grow a working surface just for
+        // this hint. Large surfaces stay exact to avoid a costly DWM copy.
+        if padded != self.extent && self.recent.0 >= padded.0 && self.recent.1 >= padded.1
+            && area(self.recent) * 8 <= area(size) * 9
+        {
+            padded = std::mem::take(&mut self.recent);
         }
         if self.extent != padded {
             // A normal growth uses one exact resize. A small cross-axis
@@ -998,6 +1028,7 @@ impl Renderer {
     fn release_under(&mut self, budget: u64) {
         if budget < WARM_BYTES {
             self.upload = None;
+            self.recent = (0, 0);
         }
         let image_bytes = self.tex.iter().map(|t| mip_bytes(t.size)).sum();
         match retention(self.extent, image_bytes, budget) {
@@ -1018,6 +1049,7 @@ impl Renderer {
     /// the device and compiled pipeline to the existing cool-down timer.
     pub fn trim_idle(&mut self) {
         self.upload = None;
+        self.recent = (0, 0);
         if self.extent == (1, 1) && self.target.is_none() && self.tex.is_empty() {
             return;
         }
@@ -1570,6 +1602,7 @@ mod tests {
             (320, 200),
             (224, 128),
             (320, 200),
+            (324, 200),
         ] {
             g.set_area(-330, 25, w, h).unwrap();
             assert!(!unsafe { IsWindowVisible(g.hwnd) }.as_bool());
@@ -1609,21 +1642,48 @@ mod tests {
                 }
             }
         }
-        assert_eq!(exact.renderer.counts.resizes, 8);
+        assert_eq!(exact.renderer.counts.resizes, 9);
         assert_eq!(g.renderer.counts.allocations, 1);
         assert_eq!(g.renderer.counts.uploads, 1);
         if g.renderer.crop.is_some() {
             assert_eq!(g.renderer.counts.resizes, 4);
+            g.set_area(0, 0, 180, 100).unwrap();
+            assert_eq!(g.renderer.recent, (324, 200));
+            g.renderer.release_under(0);
+            assert_eq!(g.renderer.recent, (0, 0));
         }
         let n = g.renderer.counts;
         assert!(g.set_area(0, 0, 0, 180).is_err());
         assert!(g.set_area(0, 0, u32::MAX, 1).is_err());
         assert_eq!(g.renderer.counts, n);
         println!(
-            "8 viewport changes, DXGI 1.3 crop {}, {:?}",
+            "9 viewport changes, DXGI 1.3 crop {}, {:?}",
             g.renderer.crop.is_some(),
             g.renderer.counts
         );
+    }
+
+    #[test]
+    #[ignore = "private desktop, one hidden pre-sized swap chain"]
+    fn warm_extent_stays_bounded_and_final_geometry_wins() {
+        let _desktop = crate::desktop_tests::Desktop::isolated();
+        let mut p = Pipeline::prepare().unwrap();
+        assert!(!p.prepare_extent((0, 30)));
+        assert!(!p.prepare_extent((u32::MAX, u32::MAX)));
+        assert!(!p.prepare_extent((3840, 2160)));
+        assert_eq!(p.renderer.counts.resizes, 0);
+        let ready = p.prepare_extent((960, 576));
+        let mut g = Gpu::attach(p).unwrap();
+        assert!(!unsafe { IsWindowVisible(g.hwnd) }.as_bool());
+        if ready {
+            assert_eq!(g.renderer.extent, (960, 576));
+            g.set_area(-500, 12, 960, 576).unwrap();
+            assert_eq!(g.renderer.counts.resizes, 1);
+        }
+        g.set_area(-500, 12, 697, 425).unwrap();
+        assert_eq!(g.renderer.size, (697, 425));
+        assert!(!unsafe { IsWindowVisible(g.hwnd) }.as_bool());
+        println!("pre-sized before attaching={ready}");
     }
 
     #[test]

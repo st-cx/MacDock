@@ -13,7 +13,22 @@ impl Drop for Reserved {
     }
 }
 
-pub(super) type Prepared = Receiver<Option<Pipeline>>;
+pub(super) struct Prepared {
+    result: Receiver<Option<Pipeline>>,
+    extent: Arc<Mutex<Option<(u32, u32)>>>,
+}
+
+impl Prepared {
+    fn new(result: Receiver<Option<Pipeline>>) -> Self {
+        Self { result, extent: Arc::default() }
+    }
+
+    fn hint(&self, size: Option<(u32, u32)>) {
+        if let Ok(mut extent) = self.extent.try_lock() {
+            *extent = size;
+        }
+    }
+}
 
 impl Genie {
     pub(crate) fn warm_device(&mut self) {
@@ -25,14 +40,23 @@ impl Genie {
         }
         let permit = Reserved;
         let (tx, rx) = sync_channel(1);
+        let prepared = Prepared::new(rx);
+        let extent = Arc::downgrade(&prepared.extent);
         let spawned = std::thread::Builder::new()
             .name("genie-device".into())
             .spawn(move || {
                 let _reserved = permit;
-                let _ = tx.send(Pipeline::prepare().ok());
+                let mut pipeline = Pipeline::prepare().ok();
+                // Only the worker owns this context. No mutex is held across
+                // a driver call, and a cancelled press cannot retain a swap.
+                let size = extent.upgrade().and_then(|e| e.try_lock().ok().and_then(|v| *v));
+                if let (Some(p), Some(size)) = (&mut pipeline, size) {
+                    p.prepare_extent(size);
+                }
+                let _ = tx.send(pipeline);
             });
         if spawned.is_ok() {
-            self.warm = Some(rx);
+            self.warm = Some(prepared);
             unsafe {
                 SetTimer(self.hwnd, TIMER_WARM, 3500, None);
             }
@@ -43,7 +67,7 @@ impl Genie {
         if self.gpu_tried {
             return;
         }
-        let result = match self.warm.as_ref().map(Receiver::try_recv) {
+        let result = match self.warm.as_ref().map(|ready| ready.result.try_recv()) {
             Some(Ok(Some(p))) => Gpu::attach(p),
             Some(Ok(None) | Err(TryRecvError::Disconnected)) => {
                 self.clear_warm();
@@ -57,7 +81,10 @@ impl Genie {
             None => Gpu::new(),
             #[cfg(not(test))]
             None => return,
-            Some(Err(TryRecvError::Empty)) => return,
+            Some(Err(TryRecvError::Empty)) => {
+                if let Some(ready) = &self.warm { ready.hint(None); }
+                return;
+            }
         };
         self.clear_warm();
         self.gpu_tried = true;
@@ -103,6 +130,12 @@ impl Genie {
                 if self.read_ahead.is_some() && unsafe { SetTimer(self.hwnd, TIMER_PRESS, 175, None) == 0 } {
                     self.read_ahead = None;
                 }
+                if self.read_ahead.is_some() {
+                    if let (Some(ready), Some(s)) = (&self.warm, self.snaps.get(&(h.0 as isize))) {
+                        let area = frame_bounds(icon, std::iter::once((s.rect, look_of(s.rect).margin)));
+                        ready.hint(Some(super::surface_size(area.grow(2.))));
+                    }
+                }
             }
             return;
         }
@@ -124,6 +157,7 @@ impl Genie {
 
     pub(crate) fn cancel_press(&mut self) {
         let restore = self.read_ahead.take().is_some();
+        if restore { self.clear_warm(); }
         if self.press.take().is_some() || restore {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_PRESS);
@@ -196,7 +230,7 @@ mod tests {
             let _ = ShowWindow(app, SW_SHOWNOACTIVATE);
             // Deliberately keep the channel empty. Waiting on it would hang.
             let (_tx, rx) = sync_channel(1);
-            g.warm = Some(rx);
+            g.warm = Some(Prepared::new(rx));
             let mut msg = MSG::default();
             let mut minimize =
                 || PeekMessageW(&mut msg, app, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE).as_bool();
@@ -243,13 +277,14 @@ mod tests {
             .warm
             .as_ref()
             .unwrap()
+            .result
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
             .unwrap();
         let created = start.elapsed();
         let (tx, rx) = sync_channel(1);
         tx.send(Some(p)).unwrap();
-        g.warm = Some(rx);
+        g.warm = Some(Prepared::new(rx));
         let dock = layer();
         unsafe {
             let _ = ShowWindow(dock, SW_SHOWNOACTIVATE);

@@ -314,6 +314,10 @@ fn frame_bounds(icon:R, windows:impl Iterator<Item=(R,f32)>)->R {
     windows.fold(icon.grow((icon.w*1.35).clamp(40.,240.)),|area,(win,margin)| area.union(&win.grow(margin as f64)))
 }
 
+fn surface_size(area: R) -> (u32, u32) {
+    ((area.w.ceil() + 2.0) as u32, (area.h.ceil() + 2.0) as u32)
+}
+
 /// Windows 11 rounds window corners (build 22000 on); Windows 10 does not.
 fn rounded_corners() -> bool {
     crate::platform::features().rounded
@@ -1968,6 +1972,8 @@ impl Genie {
     /// Make sure the surface covers `area` (screen pixels).
     fn ensure_surface(&mut self, area: R) {
         let area = area.grow(2.0); // real shadow extents are already included
+        let (w,h) = surface_size(area);
+        let a = R { x: area.x.floor(), y: area.y.floor(), w: f64::from(w), h: f64::from(h) };
         self.prepare_renderer();
         if let Some(g) = self.gpu.as_mut() {
             if let Some(r) = &self.gpu_area {
@@ -1975,8 +1981,7 @@ impl Genie {
                     return;
                 }
             }
-            let a = R { x: area.x.floor(), y: area.y.floor(), w: area.w.ceil() + 2.0, h: area.h.ceil() + 2.0 };
-            match g.set_area(a.x as i32, a.y as i32, a.w as u32, a.h as u32) {
+            match g.set_area(a.x as i32, a.y as i32, w, h) {
                 Ok(()) => {
                     self.gpu_area = Some(a);
                     return;
@@ -1989,8 +1994,7 @@ impl Genie {
                 return;
             }
         }
-        let a = R { x: area.x.floor(), y: area.y.floor(), w: area.w.ceil() + 2.0, h: area.h.ceil() + 2.0 };
-        self.surface = Surface::new(a.w as u32, a.h as u32).map(|s| (s, a));
+        self.surface = Surface::new(w,h).map(|s| (s, a));
     }
 
     /// Render the mesh at progress p and push only its bounding box to the overlay.
