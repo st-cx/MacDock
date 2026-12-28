@@ -1497,6 +1497,11 @@ fn desktop_slide_reversal_keeps_the_displayed_material_even_with_queued_pixels()
         // A late first trip starts fading to a dark wallpaper. The second
         // click lands mid-fade, after another delivery but before its paint.
         d.desktop_transition(true);
+        let region = d.backdrop.as_ref().unwrap().region();
+        d.desktop_covered();
+        assert_eq!(d.backdrop.as_ref().unwrap().region(), region);
+        assert!(d.backdrop.as_ref().unwrap().has_pixels());
+        assert_eq!(d.behind.as_ref().unwrap().3.data()[0], 228);
         d.desktop_transition(false);
         publish(&mut d, |_| 12);
         paint(&mut d);

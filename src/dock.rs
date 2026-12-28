@@ -3808,6 +3808,16 @@ impl Dock {
         self.finish_desktop_transition(false);
     }
 
+    /// Explorer has actually covered the windows. Keep the displayed
+    /// material and the last source strip, but stop acquiring full frames.
+    pub(crate) fn desktop_covered(&mut self) {
+        if self.bd_slide.is_some() {
+            if let Some(b) = self.backdrop.as_mut().filter(|b| b.region() != RECT::default()) {
+                b.pause_capture();
+            }
+        }
+    }
+
     /// A valid return cover can supply the exact pixels behind this Dock
     /// before Explorer has even restored the app. Borrow it once, never
     /// capture the screen (which now includes our own glass).

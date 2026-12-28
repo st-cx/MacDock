@@ -119,7 +119,7 @@ impl Drop for Plane {
 }
 struct Flight {
     planes:Vec<Plane>, pos:f32, outward:bool, last:Instant, began:Instant,
-    phase: Phase, outgoing_start:bool, again:bool, input:Option<u32>,
+    phase: Phase, outgoing_start:bool, pause_pending:bool, again:bool, input:Option<u32>,
 }
 enum Phase {
     Waiting(HWND,u32),
@@ -450,7 +450,7 @@ pub fn toggle(){
         let now=Instant::now();
         FLIGHT.set(Some(Flight{
             planes:Vec::new(),pos:0.,outward:true,last:now,began:now,phase:Phase::Waiting(h,pid),
-            outgoing_start:true,again:false,input:None,
+            outgoing_start:true,pause_pending:true,again:false,input:None,
         }));
         return;
     }
@@ -499,7 +499,7 @@ pub fn toggle(){
     }else if returning {Phase::Moving}else{Phase::Prime(Submission::mark(),foreground)};
     let now=Instant::now();
     FLIGHT.set(Some(Flight{planes,pos,outward:!returning,last:now,began:now,phase,
-        outgoing_start:!returning,again:false,input:input_stamp()}));
+        outgoing_start:!returning,pause_pending:!returning,again:false,input:input_stamp()}));
 }
 fn forget_trip(){
     RETURN.take();
@@ -542,6 +542,12 @@ pub fn frame<'a>(interrupted:bool,docks:impl Iterator<Item=&'a mut crate::dock::
                 }
                 f.last=now;
             }else{
+                // Prime can still be cancelled. Only a confirmed desktop
+                // retires WGC, once per outward trip even on rapid reversals.
+                let mut docks = docks;
+                if std::mem::take(&mut f.pause_pending) {
+                    for d in docks.by_ref() { d.desktop_covered(); }
+                }
                 let dt=now.saturating_duration_since(f.last).as_secs_f32().min(0.045);
                 f.last=now;
                 f.pos=(f.pos+if f.outward {dt/0.365}else{-dt/0.345}).clamp(0.,1.);
@@ -728,7 +734,7 @@ fn rapid_desktop_clicks_cancel_or_reverse_without_double_dispatch(){
     let now=Instant::now();
     let make=|phase|Flight{
         planes:vec![],pos:0.42,outward:true,last:now,began:now,phase,
-        outgoing_start:true,again:false,input:None,
+        outgoing_start:true,pause_pending:true,again:false,input:None,
     };
     FLIGHT.set(Some(make(Phase::Prime(Submission::mark(),HWND::default()))));
     toggle();

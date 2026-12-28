@@ -1148,16 +1148,23 @@ impl Backdrop {
         }
     }
 
-    /// Stop every capture (dock hidden, or no glass wanted).
-    pub fn clear(&mut self) {
+    /// Invalidate outstanding callbacks and retire the old frame pools
+    /// off the UI thread. Keep the tiny published strips and their physical
+    /// coordinates when the desktop animation still needs them.
+    pub(crate) fn pause_capture(&mut self) {
         self.restoring = false;
         self.opening = Opening { last: self.region, ..Opening::default() };
         self.epoch=self.epoch.wrapping_add(1);
-        self.strips.clear();
         if let Ok(mut out)=self.shared.out.try_lock(){*out=None;}
         self.pending.store(false,Ordering::Release);
-        self.region = RECT::default(); // start again on the next render
         self.send(Job::Clear);
+    }
+
+    /// Stop every capture (dock hidden, or no glass wanted).
+    pub fn clear(&mut self) {
+        self.pause_capture();
+        self.strips.clear();
+        self.region = RECT::default(); // start again on the next render
     }
 
     /// Called only by the existing hidden-edge timer. No repeated grabs when
@@ -1466,6 +1473,36 @@ mod reveal_tests {
         for t in 301..485 {assert!(!black.send(t,true,false,true));}
         assert!(black.send(485,false,false,true));
         assert!(black.has_pixels && !black.restoring);
+    }
+
+    #[test]
+    fn pause_retires_the_pool_before_return_without_blank_or_stale_pixels() {
+        let mut b = Backdrop::test_source();
+        let (tx, rx) = channel();
+        b.jobs = Some(tx);
+        b.test_new_window_after_desktop(REGION);
+        let old = b.epoch;
+        let shown = b.covering(REGION).unwrap().data().as_ptr();
+        b.publish_test_rows(|_| 44);
+        b.pause_capture();
+        assert!(matches!(rx.try_recv(), Ok(Job::Clear)));
+        assert!(rx.try_recv().is_err());
+        assert_ne!(old, b.epoch);
+        assert_eq!(b.region(), REGION);
+        assert_eq!(b.covering(REGION).unwrap().data().as_ptr(), shown);
+        b.shared.publish(0, old, Vec::new());
+        assert!(!b.take(), "a late callback from the retired pool cannot clear the strip");
+        assert_eq!(b.covering(REGION).unwrap().data()[0], 255);
+        assert!(!b.resume_restoring(REGION));
+        let Job::Update { epoch, restoring:true, had_pixels:true, .. } = rx.try_recv().unwrap() else { panic!() };
+        assert_ne!(epoch, old);
+        b.publish_test_rows(|_| 88);
+        assert!(b.take());
+        assert_eq!(b.covering(REGION).unwrap().data()[0], 88);
+        b.clear();
+        assert_eq!(b.region(), RECT::default());
+        assert!(!b.has_pixels());
+        assert!(matches!(rx.try_recv(), Ok(Job::Clear)) && rx.try_recv().is_err());
     }
 
     #[test]
