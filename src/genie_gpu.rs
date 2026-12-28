@@ -34,7 +34,28 @@ const WARM_BYTES: u64 = 50 * MIB;
 const MAX_WARM_SWAP: u64 = 32 * MIB;
 const UNKNOWN_BUDGET: u64 = 40 * MIB;
 const MAX_WARM_IMAGE: u64 = 24 * MIB;
+// A single CPU-writable transfer surface, separate from the swap and
+// mip-chain budget. Never retain one per window or keep it through idle.
+const MAX_UPLOAD: u64 = 16 * MIB;
 type Mesh<'a> = (&'a Arc<Pixmap>, &'a [(f64, f64, f64)], Look);
+
+fn upload_extent((w, h): (u32, u32)) -> Option<(u32, u32)> {
+    if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+        return None;
+    }
+    // Small images take the direct path. Round only the upload scratch,
+    // never the sampled texture, viewport, mesh or snapshot.
+    let bytes = u64::from(w) * u64::from(h) * 4;
+    if !(MIB..=MAX_UPLOAD).contains(&bytes) {
+        return None;
+    }
+    // Fit nearby client sizes on either side of a toolbar-height change
+    // (for example 1400 and 1410 rows) without reallocating.
+    let padded = (w.next_multiple_of(128), h.next_multiple_of(256));
+    let padded_bytes = u64::from(padded.0) * u64::from(padded.1) * 4;
+    // A thin panel or multi-monitor strip must not grow many-fold.
+    Some(if padded_bytes <= MAX_UPLOAD.min(bytes + bytes / 2) { padded } else { (w, h) })
+}
 
 fn mip_bytes((mut w, mut h): (u32, u32)) -> u64 {
     let mut bytes = 0u64;
@@ -77,6 +98,74 @@ struct Snapshot {
     view: ID3D11ShaderResourceView,
 }
 
+struct Upload {
+    extent: (u32, u32),
+    texture: ID3D11Texture2D,
+}
+
+impl Upload {
+    fn new(dev: &ID3D11Device, extent: (u32, u32), initial: Option<&Pixmap>) -> Option<Self> {
+        // On the cold path the driver can populate all the rows as part
+        // of allocation. It must never read padding from the Pixmap.
+        let extent = initial.map_or(extent, |p| (p.width(), p.height()));
+        let data = initial.map(|p| D3D11_SUBRESOURCE_DATA {
+            pSysMem: p.data().as_ptr().cast(),
+            SysMemPitch: p.width() * 4,
+            SysMemSlicePitch: 0,
+        });
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: extent.0,
+            Height: extent.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: FMT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        let ptr = data.as_ref().map(std::ptr::from_ref);
+        unsafe { dev.CreateTexture2D(&desc, ptr, Some(&mut texture)) }.ok()?;
+        Some(Self { extent, texture: texture? })
+    }
+
+    // Never wait for a previous transfer. The normal UpdateSubresource
+    // path is still available when the driver cannot map this right now.
+    fn write(&self, ctx: &ID3D11DeviceContext, img: &Pixmap) -> bool {
+        let (w, h) = (img.width(), img.height());
+        if self.extent.0 < w || self.extent.1 < h {
+            return false;
+        }
+        let stride = w as usize * 4;
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            let flags = D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32;
+            if ctx.Map(&self.texture, 0, D3D11_MAP_WRITE, flags, Some(&mut map)).is_err() {
+                return false;
+            }
+            let pitch = map.RowPitch as usize;
+            let out = map.pData.cast::<u8>();
+            if out.is_null() || pitch < stride {
+                ctx.Unmap(&self.texture, 0);
+                return false;
+            }
+            // A Pixmap has tightly packed rows. D3D can pad them further.
+            // Only write into the mapped surface, never read it or copy its
+            // padding to the destination. No fallible calls while mapped.
+            if pitch == stride {
+                std::ptr::copy_nonoverlapping(img.data().as_ptr(), out, img.data().len());
+            } else {
+                for (y, row) in img.data().chunks_exact(stride).enumerate() {
+                    std::ptr::copy_nonoverlapping(row.as_ptr(), out.add(y * pitch), stride);
+                }
+            }
+            ctx.Unmap(&self.texture, 0);
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Counts {
@@ -84,6 +173,8 @@ struct Counts {
     targets: u32,
     allocations: u32,
     uploads: u32,
+    staged: u32,
+    upload_buffers: u32,
 }
 
 // Each mesh is the window plus a margin around it (uv runs past 0..1 there). In window pixels the pixel
@@ -165,8 +256,11 @@ struct Renderer {
     #[cfg(test)]
     readback: bool,
     #[cfg(test)]
+    direct_upload: bool,
+    #[cfg(test)]
     staging: Option<ID3D11Texture2D>,
     tex: Vec<Snapshot>,
+    upload: Option<Upload>,
     frame: Vec<ID3D11ShaderResourceView>,
     #[cfg(test)]
     counts: Counts,
@@ -347,11 +441,14 @@ impl Pipeline {
                 extent: (8, 8),
                 target: None,
                 tex: Vec::new(),
+                upload: None,
                 frame: Vec::new(),
                 #[cfg(test)]
                 counts: Counts::default(),
                 #[cfg(test)]
                 readback: false,
+                #[cfg(test)]
+                direct_upload: false,
                 #[cfg(test)]
                 staging: None,
             };
@@ -564,6 +661,9 @@ impl Renderer {
             return Err(windows::Win32::Foundation::E_INVALIDARG.into());
         }
         if self.size != (w, h) {
+            if u64::from(w) * u64::from(h) * 4 * u64::from(BACK_BUFFERS) > MAX_WARM_SWAP {
+                self.upload = None;
+            }
             // Retire a dead source before DXGI allocates the next backing
             // store. A live mesh (including a reversal) owns a strong Arc.
             // Identical extents can reuse even a dead source's allocation.
@@ -586,6 +686,43 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+
+    // Whole-image UpdateSubresource can leave a series of differently
+    // sized command buffers resident after a burst. Reuse one staging
+    // texture for the common single-window case instead.
+    fn stage_upload(&mut self, dst: &ID3D11Texture2D, img: &Pixmap) -> bool {
+        let Some(extent) = upload_extent((img.width(), img.height())) else {
+            self.upload = None;
+            return false;
+        };
+        #[cfg(test)]
+        if self.direct_upload {
+            return false;
+        }
+        let fits = |u: &Upload| u.extent.0 >= img.width() && u.extent.1 >= img.height();
+        let cold = self.upload.is_none();
+        if !self.upload.as_ref().is_some_and(fits) {
+            self.upload = None;
+            self.upload = Upload::new(&self.dev, extent, cold.then_some(img));
+            #[cfg(test)]
+            if self.upload.is_some() {
+                self.counts.upload_buffers += 1;
+            }
+        }
+        let Some(upload) = &self.upload else {
+            return false;
+        };
+        if !cold && !upload.write(&self.ctx, img) {
+            return false;
+        }
+        let rect = D3D11_BOX {
+            left: 0, top: 0, front: 0, right: img.width(), bottom: img.height(), back: 1,
+        };
+        unsafe {
+            self.ctx.CopySubresourceRegion(dst, 0, 0, 0, 0, &upload.texture, 0, Some(&rect));
+        }
+        true
     }
 
     /// A live Arc owns immutable pixels. A different source can reuse the
@@ -647,8 +784,15 @@ impl Renderer {
                 }
                 (texture, view.ok_or(windows::Win32::Foundation::E_FAIL)?)
             };
-            self.ctx
-                .UpdateSubresource(&texture, 0, None, img.data().as_ptr() as _, size.0 * 4, 0);
+            if meshes.len() != 1 || !self.stage_upload(&texture, img) {
+                self.ctx
+                    .UpdateSubresource(&texture, 0, None, img.data().as_ptr() as _, size.0 * 4, 0);
+            } else {
+                #[cfg(test)]
+                {
+                    self.counts.staged += 1;
+                }
+            }
             self.ctx.GenerateMips(&view);
             #[cfg(test)]
             {
@@ -684,6 +828,9 @@ impl Renderer {
         }
         if self.target.is_none() {
             return Ok(());
+        }
+        if meshes.len() != 1 {
+            self.upload = None;
         }
         // Generate mips before binding the pipeline. Keep only a reusable
         // list of COM handles, drained (also on draw failure) every frame.
@@ -849,12 +996,16 @@ impl Renderer {
     }
 
     fn release_under(&mut self, budget: u64) {
+        if budget < WARM_BYTES {
+            self.upload = None;
+        }
         let image_bytes = self.tex.iter().map(|t| mip_bytes(t.size)).sum();
         match retention(self.extent, image_bytes, budget) {
             Warm::Full => unsafe {
                 self.ctx.OMSetRenderTargets(None, None);
             },
             Warm::Swap => unsafe {
+                self.upload = None;
                 self.ctx.OMSetRenderTargets(None, None);
                 self.ctx.PSSetShaderResources(0, Some(&[None]));
                 self.tex.clear();
@@ -866,6 +1017,7 @@ impl Renderer {
     /// Idle timeout or memory pressure. Release large resources but leave
     /// the device and compiled pipeline to the existing cool-down timer.
     pub fn trim_idle(&mut self) {
+        self.upload = None;
         if self.extent == (1, 1) && self.target.is_none() && self.tex.is_empty() {
             return;
         }
@@ -1213,6 +1365,139 @@ mod tests {
     }
 
     #[test]
+    fn upload_storage_is_bounded_and_never_changes_the_image_size() {
+        for size in [(8, 8), (511, 512), (3840, 2160), (0, 900), (u32::MAX, u32::MAX)] {
+            assert_eq!(upload_extent(size), None);
+        }
+        assert_eq!(upload_extent((512, 512)), Some((512, 512)));
+        assert_eq!(upload_extent((2466, 1364)), Some((2560, 1536)));
+        assert_eq!(upload_extent((2560, 1400)), Some((2560, 1536)));
+        assert_eq!(upload_extent((2500, 1410)), Some((2560, 1536)));
+        assert_eq!(upload_extent((8192, 32)), Some((8192, 32)));
+        // Exact extent when aligning either axis would exceed 16 MiB.
+        assert_eq!(upload_extent((2640, 1580)), Some((2640, 1580)));
+        for w in (64..=16384).step_by(57) {
+            for h in (1..=4096).step_by(43) {
+                if let Some((x, y)) = upload_extent((w, h)) {
+                    let bytes = u64::from(x) * u64::from(y) * 4;
+                    assert!(x >= w && y >= h && bytes <= MAX_UPLOAD);
+                    assert!(bytes <= u64::from(w) * u64::from(h) * 6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "private desktop, direct and staged D3D11 pixel readback"]
+    fn staged_upload_preserves_odd_rows_mips_and_releases_on_idle() {
+        let _desktop = crate::desktop_tests::Desktop::isolated();
+        let mut g = probe();
+        let mut direct = probe();
+        direct.renderer.direct_upload = true;
+        for gpu in [&mut g, &mut direct] {
+            gpu.set_area(0, 0, 690, 530).unwrap();
+        }
+        for (w, h, seed) in [
+            (631, 487, 4), (640, 512, 177), (631, 487, 122), (573, 501, 67),
+        ] {
+            let mut img = Pixmap::new(w, h).unwrap();
+            for (i, px) in img.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i % w as usize, i / w as usize);
+                *px = [(x + seed) as u8, (y + seed) as u8, (x ^ y) as u8, 255];
+            }
+            let img = Arc::new(img);
+            let look = Look::flat(w as f64, h as f64);
+            for scale in [1., 0.277] {
+                let right = w as f64 * scale;
+                let rows = [(0., right, 0.), (0., right, h as f64 * scale)];
+                g.draw_many(&[(&img, &rows, look)], (0., 0.), 1., false).unwrap();
+                direct.draw_many(&[(&img, &rows, look)], (0., 0.), 1., false).unwrap();
+                let (actual, reference) = unsafe { (pixels(&g), pixels(&direct)) };
+                assert_eq!(actual.iter().zip(&reference).position(|(a, b)| a != b), None);
+                assert_eq!(actual[529 * 690 + 689], [0; 4]);
+            }
+            g.release_texture();
+            g.renderer.release_under(WARM_BYTES);
+        }
+        assert_eq!(g.renderer.counts.uploads, 4);
+        assert_eq!(g.renderer.counts.staged, 4);
+        // The first allocation takes the original image directly. One
+        // growth is enough to accommodate all subsequent row pitches.
+        assert_eq!(g.renderer.counts.upload_buffers, 2);
+        assert_eq!(direct.renderer.counts.staged, 0);
+        assert_eq!(g.renderer.upload.as_ref().unwrap().extent, (640, 512));
+        g.trim_idle();
+        assert!(g.renderer.upload.is_none());
+    }
+
+    // Run in separate processes with and without MACDOCK_TEST_DIRECT_UPLOAD.
+    // This changes only the upload, including in the release test profile.
+    // Never pin a readback texture in this benchmark.
+    #[test]
+    #[ignore = "private desktop, synthetic D3D11 upload costs and process counters"]
+    fn mixed_size_upload_costs() {
+        crate::desktop_tests::resource_test("genie_gpu::tests::mixed_size_upload_costs", || {
+            use crate::desktop_tests::{footprint, Desktop};
+            use std::time::Instant;
+            use windows::Win32::Graphics::Dwm::DwmFlush;
+
+            let _desktop = Desktop::isolated();
+            let repeated = [(2560, 1400)];
+            let compact = [(522, 987), (974, 966), (2053, 1187), (2122, 1222)];
+            let mixed = [
+                (574, 1072), (1144, 1050), (1144, 1050), (570, 1078),
+                (2466, 1364), (2560, 1400), (2560, 1400), (550, 1074),
+                (2560, 1400), (570, 1074), (2560, 1400), (2560, 1400),
+            ];
+            let sizes: &[(u32, u32)] = match std::env::var("MACDOCK_TEST_UPLOAD_CASE").as_deref() {
+                Ok("qhd") => &repeated,
+                Ok("compact") => &compact,
+                _ => &mixed,
+            };
+            let mut gpu = Gpu::new().unwrap();
+            gpu.renderer.direct_upload = std::env::var_os("MACDOCK_TEST_DIRECT_UPLOAD").is_some();
+            let mut setup = Vec::new();
+            let mut later = Vec::new();
+            let mut peak = (0, 0, 0);
+            for (round, &(w, h)) in sizes.iter().cycle().take(24).enumerate() {
+                let mut image = Pixmap::new(w, h).unwrap();
+                image.fill(tiny_skia::Color::from_rgba8(25, (round * 6) as u8, 244, 255));
+                let img = Arc::new(image);
+                let win = R { x: 0., y: 0., w: w as f64, h: h as f64 };
+                let icon = R { x: win.w / 2., y: win.h + 45., w: 44., h: 44. };
+                let start = Instant::now();
+                gpu.set_area(0, 0, w + 94, h + 126).unwrap();
+                for i in 0..8 {
+                    let t = Instant::now();
+                    let p = i as f64 / 8.;
+                    let rows = shape_toward(win, icon, p, Pour::Down);
+                    let look = Look::flat(win.w, win.h).with_contact(icon, p);
+                    gpu.draw_many(&[(&img, &rows, look)], (0., 0.), 1., false).unwrap();
+                    if i == 0 {
+                        setup.push(start.elapsed().as_micros());
+                        unsafe { let _ = ShowWindow(gpu.hwnd, SW_SHOWNOACTIVATE); }
+                    } else {
+                        later.push(t.elapsed().as_micros());
+                    }
+                    let m = footprint();
+                    peak = (peak.0.max(m.0), peak.1.max(m.1), peak.2.max(m.2));
+                    unsafe { DwmFlush().unwrap(); }
+                }
+                unsafe { let _ = ShowWindow(gpu.hwnd, SW_HIDE); }
+                gpu.release_texture();
+                gpu.release_buffers();
+            }
+            let first = setup[0];
+            let counts = gpu.renderer.counts;
+            println!("direct={} first_us={} setup_us={:?} later_us={:?} peak_ws_commit_pws_kib={peak:?} {counts:?}",
+                gpu.renderer.direct_upload, first, latency(setup), latency(later));
+            assert_eq!(counts.uploads, 24);
+            gpu.trim_idle();
+            assert!(gpu.renderer.upload.is_none());
+        });
+    }
+
+    #[test]
     #[ignore = "private desktop, changing QHD sources with exact GPU readback"]
     fn qhd_burst_reuses_one_texture_and_releases_it_on_pressure() {
         let _desktop = crate::desktop_tests::Desktop::isolated();
@@ -1235,7 +1520,12 @@ mod tests {
         }
         assert_eq!(g.renderer.counts.allocations, 1);
         assert_eq!(g.renderer.counts.uploads, 4);
+        assert_eq!(g.renderer.counts.upload_buffers, 1);
+        assert_eq!(g.renderer.counts.staged, 4);
         assert_eq!(g.renderer.counts.resizes, 1);
+        assert!(g.renderer.upload.is_some());
+        g.renderer.release_under(WARM_BYTES - 1);
+        assert!(g.renderer.upload.is_none() && g.renderer.tex.len() == 1);
         // A different gesture must not carry an expired image through
         // the next large swap chain allocation.
         g.set_area(0, 0, 2120, 1348).unwrap();
@@ -1248,7 +1538,7 @@ mod tests {
         assert_eq!(g.renderer.tex.len(), 1, "keep a live reversal");
         g.renderer.release_under(0);
         assert_eq!(g.renderer.extent, (1, 1));
-        assert!(g.renderer.tex.is_empty() && g.renderer.target.is_none());
+        assert!(g.renderer.tex.is_empty() && g.renderer.target.is_none() && g.renderer.upload.is_none());
     }
 
     #[test]
