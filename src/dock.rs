@@ -2182,7 +2182,7 @@ impl Dock {
         self.refresh(false);
         self.wake();
         // draw it where it is now before showing it: the window still holds the picture it was hidden with
-        self.frame();
+        self.draw_frame(true);
         if self.hidden {
             return; // the frame put it away again (nothing kept it up)
         }
@@ -4095,6 +4095,10 @@ impl Dock {
     // -------------------------------------------------------------- frame
 
     pub fn frame(&mut self) {
+        self.draw_frame(false);
+    }
+
+    fn draw_frame(&mut self, before_show: bool) {
         if self.hidden {
             self.awake = false;
             return;
@@ -4178,10 +4182,17 @@ impl Dock {
         }
         if was_hidden!=(self.hide>=1.) {
             self.arm_hidden_edge();
-            if was_hidden && self.bitmap_clear && !self.fullscreen && self.backdrop.is_some() && material::capture(&self.cfg) {
-                if reduce {self.reveal_glass.start_immediate(now,glass_owner());}
-                else {self.reveal_glass.start(now,glass_owner());}
-            }
+        }
+        // Leaving fullscreen may go straight to hide=0. The hidden HWND
+        // still owns its previous bitmap, so never mark it transparent.
+        // Pass the permission only to this draw, not a later visible frame.
+        let opening = (before_show || (was_hidden && self.bitmap_clear))
+            && self.hide < 1. && !self.fullscreen && self.bd_slide.is_none()
+            && self.backdrop.is_some() && material::capture(&self.cfg)
+            && (!before_show || !unsafe { IsWindowVisible(self.hwnd) }.as_bool());
+        if opening {
+            if reduce { self.reveal_glass.start_immediate(now, glass_owner()); }
+            else { self.reveal_glass.start(now, glass_owner()); }
         }
         self.reveal_glass.advance(dt,self.behind.as_ref().map(|s|&s.3));
 
@@ -4409,7 +4420,7 @@ impl Dock {
                 self.clear_offscreen_surfaces();
             }
         } else {
-            self.render(plate_top, plate_bottom);
+            self.render_plate(plate_top, plate_bottom, opening);
             self.bitmap_clear=false;
             settled &= !self.reveal_glass.active();
         }
@@ -4674,7 +4685,12 @@ impl Dock {
         else {self.hovered.filter(|_|self.label_hold==0.)}
     }
 
+    #[cfg(test)]
     fn render(&mut self, plate_top: f64, plate_bottom: f64) {
+        self.render_plate(plate_top, plate_bottom, false);
+    }
+
+    fn render_plate(&mut self, plate_top: f64, plate_bottom: f64, opening: bool) {
         let dpi = self.dpi;
         let (pw, ph) = ((self.win_w * dpi).round() as u32, (self.win_h * dpi).round() as u32);
         // Allocate the staging surface only if a changed frame needs painting.
@@ -4833,7 +4849,7 @@ impl Dock {
                 let mut image = None;
                 if let Some(b) = source.as_deref_mut() {
                     if self.bd_slide.is_none() {
-                        if self.bitmap_clear && !self.fullscreen { self.reveal_glass.prime(b, region); }
+                        if opening { self.reveal_glass.prime(b, region); }
                         if region != b.region() { b.update(region); }
                     }
                     image = self.reveal_glass.take_open().or_else(|| b.covering(region).cloned());

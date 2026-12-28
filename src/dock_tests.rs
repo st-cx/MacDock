@@ -1329,6 +1329,75 @@ fn opening_step(d: &mut Dock, at: (f64, f64)) {
 #[path = "dock/pacing.rs"] mod pacing;
 
 #[test]
+#[ignore = "private desktop, injected pre-show colours and synthetic pointer"]
+fn fullscreen_exit_samples_only_a_hidden_window_before_its_first_visible_frame() {
+    with_dock_window(|hwnd| {
+        for (auto, at_edge, reduced) in [
+            (false, false, false), (true, true, false), (false, false, true), (true, false, false),
+        ] {
+            let mut d = opening_dock(hwnd, 1.25);
+            d.cfg.auto_hide = auto;
+            d.cfg.reduce_motion = reduced;
+            d.cfg.snow = false;
+            d.hide = 0.;
+            d.bitmap_clear = false;
+            unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+            d.set_fullscreen(true);
+            assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool() && d.hidden && !d.bitmap_clear);
+            d.backdrop.as_mut().unwrap().test_open_rows(|_| 27);
+            // Supply the already-refreshed synthetic inventory. Mirror
+            // set_fullscreen(false) without enumerating any real windows.
+            d.fullscreen = false;
+            d.hidden = false;
+            if !auto { d.hide = 0.; }
+            let at = if at_edge { (d.win_w * 0.5, d.win_h - 1. / d.dpi) } else { (-200., -200.) };
+            POINTER.set(Some(at));
+            d.wake();
+            d.draw_frame(true);
+            if auto && !at_edge {
+                assert!(d.bitmap_clear && d.behind.is_none());
+                assert!(d.surface.is_none());
+                continue;
+            }
+            assert!(d.hide < 1. && !d.bitmap_clear);
+            let first = &d.behind.as_ref().unwrap().3;
+            assert_eq!(first.data()[0], 27, "wallpaper appeared on exit: auto={auto}, reduced={reduced}");
+            assert!(!d.reveal_glass.active());
+            let addr = first.data().as_ptr();
+            unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+            opening_step(&mut d, at);
+            assert_eq!(d.behind.as_ref().unwrap().3.data().as_ptr(), addr);
+        }
+    });
+}
+
+#[test]
+#[ignore = "private desktop, injected strip must not be consumed"]
+fn fullscreen_exit_never_probes_a_visible_or_protected_frame() {
+    with_dock_window(|hwnd| {
+        for (visible, fullscreen, sliding) in [
+            (true, false, false), (false, true, false), (false, false, true),
+        ] {
+            let mut d = opening_dock(hwnd, 1.25);
+            d.cfg.snow = false;
+            d.cfg.auto_hide = false;
+            d.cfg.fullscreen_reveal = true;
+            d.fullscreen = fullscreen;
+            d.hide = 0.;
+            d.bitmap_clear = false;
+            if sliding { d.desktop_transition(true); }
+            d.backdrop.as_mut().unwrap().test_open_rows(|_| 27);
+            unsafe { let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }); }
+            POINTER.set(Some((d.win_w * 0.5, d.win_h - 1. / d.dpi)));
+            d.wake();
+            d.draw_frame(true);
+            assert_ne!(d.behind.as_ref().unwrap().3.data()[0], 27);
+            assert!(!d.reveal_glass.needs_scene());
+        }
+    });
+}
+
+#[test]
 #[ignore = "isolated desktop and synthetic idle Dock, no user input or display capture"]
 fn desktop_return_keeps_only_control_geometry_after_releasing_the_dib() {
     with_dock_window(|hwnd| {
