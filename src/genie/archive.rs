@@ -113,13 +113,18 @@ impl Record {
         }
     }
 
-    fn read(&self) -> Option<Arc<Pixmap>> {
+    fn read(&self, current: &dyn Fn() -> bool) -> Option<Decoded> {
         if self.rect.blocked() || shell::window_pid(hwnd_of(self.key)) != self.pid {
             return None;
         }
-        crate::gfx::bounded_image_file(&self.path.to_string_lossy(), 4096, self.limit)
-            .filter(|image| source::proportional(image, self.rect))
-            .map(Arc::new)
+        let (image, scaled) =
+            crate::gfx::read_snapshot(&self.path.to_string_lossy(), 4096, self.limit, current)?;
+        source::proportional(&image, self.rect).then(|| Decoded {
+            key: self.key,
+            pid: self.pid,
+            img: Arc::new(image),
+            scaled,
+        })
     }
 }
 
@@ -163,8 +168,15 @@ impl ReadAhead {
     }
 }
 
+struct Decoded {
+    key: isize,
+    pid: u32,
+    img: Arc<Pixmap>,
+    scaled: bool,
+}
+
 pub(super) struct Detail {
-    images: Receiver<(isize, u32, Arc<Pixmap>)>,
+    images: Receiver<Decoded>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -203,8 +215,8 @@ impl Detail {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Some(img) = record.read() {
-                        if tx.send((record.key, record.pid, img)).is_err() {
+                    if let Some(decoded) = record.read(&|| !stop.load(Ordering::Acquire)) {
+                        if tx.send(decoded).is_err() {
                             break;
                         }
                     }
@@ -218,12 +230,19 @@ impl Detail {
     }
 
     pub(super) fn update(&self, items: &mut [Item]) {
-        while let Ok((key, pid, img)) = self.images.try_recv() {
+        while let Ok(Decoded {
+            key,
+            pid,
+            img,
+            scaled,
+        }) = self.images.try_recv()
+        {
             if shell::window_pid(hwnd_of(key)) != pid {
                 continue;
             }
             if let Some(it) = items.iter_mut().find(|it| it.h == key && it.pid == pid) {
                 if !it.win.blocked() && source::proportional(&img, it.win) {
+                    it.cold = scaled;
                     it.img = img;
                 }
             }
@@ -335,6 +354,7 @@ fn disk_restore_is_bounded_and_checks_pid() {
         h: key,
         pid,
         img: cold.img.clone(),
+        cold: true,
         win: cold.rect,
         delay: 0.,
     }];
@@ -352,6 +372,7 @@ fn disk_restore_is_bounded_and_checks_pid() {
         h: key,
         pid,
         img: s.img,
+        cold: true,
         win: s.rect,
         delay: 0.,
     }];
@@ -390,7 +411,13 @@ fn disk_restore_is_bounded_and_checks_pid() {
     drop(pending);
     assert!(flag.load(Ordering::Acquire));
     let saved = start_read(&cold).accept(h, &cold).unwrap();
-    let (k, owner, frame) = saved.images.recv_timeout(Duration::from_secs(2)).unwrap();
+    let Decoded {
+        key: k,
+        pid: owner,
+        img: frame,
+        scaled,
+    } = saved.images.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!scaled);
     assert_eq!(
         (k, owner, frame.width(), frame.height()),
         (key, pid, 320, 200)
@@ -400,8 +427,183 @@ fn disk_restore_is_bounded_and_checks_pid() {
     unsafe {
         DestroyWindow(h).unwrap();
     }
-    assert!(stale.read().is_none());
+    assert!(stale.read(&|| true).is_none());
     for path in [make(pid), make(pid + 1)] {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+// Simulate a held button with a read that either finished on mouse-down
+// or is still in progress when a restore is interrupted. There is no input,
+// foreground activation, capture or decoding of a real application's pixels.
+#[cfg(test)]
+mod handoff {
+    use super::*;
+
+    const RECTANGLE: R = R {
+        x: 50.,
+        y: 50.,
+        w: 800.,
+        h: 500.,
+    };
+    const ICON: R = R {
+        x: 330.,
+        y: 605.,
+        w: 56.,
+        h: 56.,
+    };
+
+    fn drain_writer() {
+        let now = Instant::now();
+        while WRITES.lock().unwrap().running {
+            assert!(now.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn fixture(loaded: bool, run: impl FnOnce(&mut Genie, HWND, &str, &Arc<Pixmap>)) {
+        let _desk = crate::desktop_tests::Desktop::isolated();
+        let h = unsafe {
+            let h = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("snapshot reversal"),
+                WS_POPUP,
+                50,
+                50,
+                800,
+                500,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+            h
+        };
+        let key = h.0 as isize;
+        let pid = std::process::id();
+        let mut g = Genie::new();
+        g.gpu_tried = true;
+        let mut full = Pixmap::new(800, 500).unwrap();
+        full.fill(tiny_skia::Color::WHITE);
+        let full = Arc::new(full);
+        let preview = Arc::new(cold_frame(&full).unwrap());
+        let path = snapshot_path(key, pid, RECTANGLE);
+        std::fs::create_dir_all(snap_dir()).unwrap();
+        assert!(crate::gfx::save_png(
+            &path,
+            full.width(),
+            full.height(),
+            full.data()
+        ));
+        let (tx, rx) = mpsc::sync_channel(1);
+        if loaded {
+            tx.send(Decoded {
+                key,
+                pid,
+                img: full.clone(),
+                scaled: false,
+            })
+            .unwrap();
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        g.read_ahead = Some(ReadAhead {
+            key,
+            pid,
+            at: Instant::now(),
+            preview: Arc::downgrade(&preview),
+            detail: Detail {
+                images: rx,
+                cancelled: cancelled.clone(),
+            },
+        });
+        g.snaps.insert(
+            key,
+            Snap {
+                pid,
+                rect: RECTANGLE,
+                minimized: true,
+                cold: true,
+                img: preview,
+                at: Instant::now(),
+            },
+        );
+        g.restore(h, vec![h], ICON, Pour::Down);
+        let a = g.anim.as_mut().unwrap();
+        a.done = Then::Nothing;
+        run(&mut g, h, &path, &full);
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(unsafe { IsIconic(h) }.as_bool());
+        g.snaps.clear();
+        g.burst_close();
+        unsafe {
+            DestroyWindow(h).unwrap();
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    #[ignore = "private desktop with synthetic staged restore"]
+    fn cancelled_read_does_not_promote_a_thumbnail() {
+        fixture(false, |g, h, _, _| {
+            g.yield_to_stage();
+            let snap = &g.snaps[&(h.0 as isize)];
+            assert!(snap.minimized && snap.cold);
+            assert!(Record::lookup(h, usize::MAX, Some(snap)).is_some());
+        });
+    }
+
+    #[test]
+    #[ignore = "private desktop with synthetic reversal, test directory only"]
+    fn quick_reversal_never_overwrites_the_full_png() {
+        fixture(false, |g, h, path, full| {
+            assert!(g.reverse_click(&[h]));
+            let mut a = g.anim.take().unwrap();
+            assert!(a.initial_restore && !a.restore);
+            g.arrive(&mut a);
+            g.hide_overlay();
+            drain_writer();
+            let saved = crate::gfx::image_file(path, 4096).unwrap();
+            assert_eq!(saved.width(), full.width());
+            assert_eq!(saved.data(), full.data());
+            assert!(g.snaps[&(h.0 as isize)].cold);
+        });
+    }
+
+    #[test]
+    #[ignore = "private desktop with queued synthetic pixels"]
+    fn finished_press_uses_the_full_frame_on_first_submission() {
+        fixture(true, |g, _, _, full| {
+            assert!(Arc::ptr_eq(&g.anim.as_ref().unwrap().items[0].img, full));
+            g.yield_to_stage();
+        });
+    }
+
+    #[test]
+    #[ignore = "private desktop, no real window activation or input"]
+    fn retire_a_restore_file_only_when_the_window_is_visible() {
+        for shown in [false, true] {
+            fixture(false, |g, h, path, _| {
+                let mut a = g.anim.take().unwrap();
+                g.arrive(&mut a);
+                g.anim = Some(a);
+                if shown {
+                    unsafe {
+                        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                    }
+                }
+                assert_eq!(unsafe { IsIconic(h) }.as_bool(), !shown);
+                g.finish_dissolve(None);
+                drain_writer();
+                assert_eq!(std::path::Path::new(path).is_file(), !shown);
+                if shown {
+                    unsafe {
+                        let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+                    }
+                }
+            });
+        }
     }
 }

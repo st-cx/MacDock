@@ -1369,12 +1369,31 @@ pub(crate) fn fit_pixels(w:u32,h:u32,limit:usize)->(u32,u32) {
 }
 
 pub fn bounded_image_file(path:&str,max_px:u32,limit:usize)->Option<Pixmap>{
+    read_image_file(path, max_px, limit, None).map(|(image, _)| image)
+}
+
+// Only the animation workers request cancellation. Keep ordinary icons,
+// previews and artwork on their existing single-call WIC path.
+const SNAPSHOT_ROWS: usize = 32;
+
+/// The flag reports whether the returned image is smaller than the file.
+/// A group may decode a rear window small, then restore it alone at full size.
+pub(crate) fn read_snapshot(
+    path: &str, max_px: u32, limit: usize, current: &dyn Fn() -> bool,
+) -> Option<(Pixmap, bool)> {
+    if !current() { return None; }
+    read_image_file(path, max_px, limit, Some(current))
+}
+
+fn read_image_file(
+    path: &str, max_px: u32, limit: usize, current: Option<&dyn Fn() -> bool>,
+) -> Option<(Pixmap, bool)> {
     let _com=ImagingApartment::enter();
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wp = wide(path);
         let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-        decode(&f, &dec, max_px,limit)
+        decode(&f, &dec, max_px, limit, current)
     }
 }
 
@@ -1386,14 +1405,18 @@ pub fn image_bytes(bytes: &[u8], max_px: u32) -> Option<Pixmap> {
         let st = f.CreateStream().ok()?;
         st.InitializeFromMemory(bytes).ok()?;
         let dec = f.CreateDecoderFromStream(&st, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-        decode(&f, &dec, max_px,usize::MAX)
+        decode(&f, &dec, max_px, usize::MAX, None).map(|(image, _)| image)
     }
 }
 
-unsafe fn decode(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, max_px: u32,limit:usize) -> Option<Pixmap> {
+unsafe fn decode(
+    f: &IWICImagingFactory, dec: &IWICBitmapDecoder, max_px: u32, limit: usize,
+    current: Option<&dyn Fn() -> bool>,
+) -> Option<(Pixmap, bool)> {
     {
         let mut frame = dec.GetFrame(0).ok()?;
-        if dec.GetContainerFormat().ok() == Some(GUID_ContainerFormatIco) {
+        let format = dec.GetContainerFormat().ok();
+        if format == Some(GUID_ContainerFormatIco) {
             // ICO frames are alternative sizes; other multi-frame images keep their first frame.
             let rank = |edge: u32| (edge < max_px, edge.abs_diff(max_px));
             let mut best = None;
@@ -1416,15 +1439,36 @@ unsafe fn decode(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, max_px: u32,li
         let s = (max_px as f64 / w.max(h) as f64).min(1.0);
         let (dw, dh) = (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1));
         let (dw,dh)=fit_pixels(dw,dh,limit);
-        let sc = f.CreateBitmapScaler().ok()?;
-        sc.Initialize(&frame, dw, dh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
-        let cv = f.CreateFormatConverter().ok()?;
-        cv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let pixels=dw.checked_mul(dh)?;
-        if pixels>64*1024*1024 {return None;}
+        if pixels>64*1024*1024 || current.is_some_and(|valid| !valid()) {return None;}
+        let scaled = (dw, dh) != (w, h);
+        let cv = f.CreateFormatConverter().ok()?;
+        // A scaler can revisit source rows on each request. Stream only an
+        // unscaled PNG and retain the premultiplied BGRA converter for alpha.
+        let stream = current.filter(|_| !scaled && format == Some(GUID_ContainerFormatPng));
+        if stream.is_some() {
+            cv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        } else {
+            let sc = f.CreateBitmapScaler().ok()?;
+            sc.Initialize(&frame, dw, dh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+            cv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        }
         let mut v = vec![0u8; pixels as usize * 4];
-        cv.CopyPixels(std::ptr::null(), dw * 4, &mut v).ok()?;
-        Pixmap::from_vec(v, IntSize::from_wh(dw, dh)?)
+        if let Some(valid) = stream {
+            let stride = dw as usize * 4;
+            let mut y = 0;
+            for rows in v.chunks_mut(stride * SNAPSHOT_ROWS) {
+                if !valid() { return None; }
+                let height = (rows.len() / stride) as i32;
+                let rect = WICRect { X: 0, Y: y, Width: dw as i32, Height: height };
+                cv.CopyPixels(&rect, dw * 4, rows).ok()?;
+                y += height;
+            }
+        } else {
+            cv.CopyPixels(std::ptr::null(), dw * 4, &mut v).ok()?;
+        }
+        if current.is_some_and(|valid| !valid()) { return None; }
+        Some((Pixmap::from_vec(v, IntSize::from_wh(dw, dh)?)?, scaled))
     }
 }
 
@@ -1531,6 +1575,16 @@ fn png_logo_keeps_translucent_edges_on_a_fresh_thread() {
 
 /// Write straight BGRA pixels as a PNG with WIC. Callable from any thread (initializes COM for it).
 pub fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) -> bool {
+    encode_png(path, w, h, bgra, None)
+}
+
+/// Encode into a private staging file. The writer still owns the atomic
+/// publication check and discards a cancelled, possibly incomplete file.
+pub(crate) fn write_snapshot(path: &str, image: &Pixmap, current: &dyn Fn() -> bool) -> bool {
+    current() && encode_png(path, image.width(), image.height(), image.data(), Some(current))
+}
+
+fn encode_png(path: &str, w: u32, h: u32, bgra: &[u8], current: Option<&dyn Fn() -> bool>) -> bool {
     if w==0 || h==0 || w.checked_mul(h).and_then(|n|n.checked_mul(4)).map(|n|n as usize)!=Some(bgra.len()) { return false; }
     let _com=ImagingApartment::enter();
     unsafe {
@@ -1554,7 +1608,16 @@ pub fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) -> bool {
             if fmt != GUID_WICPixelFormat32bppBGRA {
                 return Err(windows::core::Error::empty());
             }
-            frame.WritePixels(h, w * 4, bgra)?;
+            if let Some(valid) = current {
+                let stride = w as usize * 4;
+                for rows in bgra.chunks(stride * SNAPSHOT_ROWS) {
+                    if !valid() { return Err(windows::core::Error::empty()); }
+                    frame.WritePixels((rows.len() / stride) as u32, w * 4, rows)?;
+                }
+                if !valid() { return Err(windows::core::Error::empty()); }
+            } else {
+                frame.WritePixels(h, w * 4, bgra)?;
+            }
             frame.Commit()?;
             enc.Commit()?;
             Ok(())
@@ -1662,6 +1725,42 @@ mod tests {
     fn wallpaper_loads_here() {
         unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
         assert!(super::wallpaper(64, 36).is_some());
+    }
+
+    #[test]
+    fn snapshot_strips_match_ordinary_decode_and_cancel_before_commit() {
+        // Partial last strip, translucent edges, and an opaque center.
+        let mut pixels = Pixmap::new(231, 193).unwrap();
+        for (i, p) in pixels.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = [i as u8, (i / 97) as u8, (i / 231) as u8, if i % 7 == 0 { 139 } else { 255 }];
+        }
+        let dir = std::env::temp_dir().join(format!("macdock-strips-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("saved.png");
+        let part = dir.join("pending.part");
+        let (path, temp) = (png.to_string_lossy(), part.to_string_lossy());
+        assert!(save_png(&path, pixels.width(), pixels.height(), pixels.data()));
+        let original = image_file(&path, 4096).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let interrupted = || {
+            calls.set(calls.get() + 1);
+            calls.get() < 5
+        };
+        assert!(!write_snapshot(&temp, &pixels, &interrupted));
+        assert_eq!(calls.get(), 5);
+        calls.set(0);
+        assert!(read_snapshot(&path, 4096, usize::MAX, &interrupted).is_none());
+        assert_eq!(calls.get(), 5);
+        assert!(write_snapshot(&temp, &pixels, &|| true));
+        let (roundtrip, scaled) = read_snapshot(&temp, 4096, usize::MAX, &|| true).unwrap();
+        assert!(!scaled);
+        assert_eq!(roundtrip.data(), original.data());
+        let (rear, scaled) = read_snapshot(&path, 4096, 1800, &|| true).unwrap();
+        assert!(scaled && rear.data().len() <= 1800 * 4);
+        assert_eq!(rear.data(), bounded_image_file(&path, 4096, 1800).unwrap().data());
+        std::fs::remove_file(png).unwrap();
+        std::fs::remove_file(part).unwrap();
+        let _ = std::fs::remove_dir(dir);
     }
 
     /// A snapshot written to disk must come back with the same pixels (it used to come back striped).

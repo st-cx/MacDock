@@ -31,6 +31,8 @@ mod switch;
 #[cfg(test)]
 mod burst_tests;
 #[cfg(test)]
+mod varied_tests;
+#[cfg(test)]
 mod comparison;
 use timeline::Playhead;
 pub(crate) use contact::Contact;
@@ -1034,6 +1036,34 @@ fn nine_window_preview_buffers() {
     assert!(rear_bytes<=16<<20 && rear_bytes>15<<20);
 }
 
+#[test]
+#[ignore = "private desktop, late synthetic rear-window print, no screen capture"]
+fn timed_out_rear_print_discards_its_dib_before_conversion() {
+    let _desktop = crate::desktop_tests::Desktop::isolated();
+    unsafe {
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"),
+            w!("Delayed rear print"), WS_POPUP, 0, 0, 2560, 1440, None, None, None, None).unwrap();
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).unwrap();
+        for count in [1, 4] {
+            let end = Instant::now() + Duration::from_millis(100);
+            let mut printed = false;
+            let result = picture_from(h, r, Picture::Rear(count, end), |dc| {
+                assert!(PatBlt(dc, 0, 0, 2560, 1440, WHITENESS).as_bool());
+                printed = true;
+                while Instant::now() < end {
+                    std::thread::sleep(end.saturating_duration_since(Instant::now()));
+                }
+                true
+            });
+            assert!(printed);
+            assert!(result.is_none(), "late print produced {} unused bytes",
+                result.map_or(0, |p| p.data().len()));
+        }
+        DestroyWindow(h).unwrap();
+    }
+}
+
 fn print_scaled(h: HWND, r: RECT, limit: i32) -> Option<Pixmap> {
     print_picture(h,r,Picture::Background(limit))
 }
@@ -1061,10 +1091,13 @@ fn picture_from(h: HWND, r: RECT, kind: Picture, paint: impl FnOnce(HDC) -> bool
         };
         let mut src = Surface::new(ow as u32,oh as u32)?;
         if !paint(src.dc()) { return None; }
+        // A foreign PrintWindow can return after the group receiver timed
+        // out. Drain GDI but never allocate or copy an already unusable image.
+        let expired = || matches!(kind, Picture::Rear(_, end) if Instant::now() >= end);
         if w == dw && height == dh {
             // PrintWindow already produced the final resolution. Crop straight
             // into the owned frame, avoiding a second full-size GDI bitmap.
-            if !GdiFlush().as_bool() { return None; }
+            if !GdiFlush().as_bool() || expired() { return None; }
             let mut image = Pixmap::new(dw as u32,dh as u32)?;
             let mut lit = 0usize;
             for (to,from) in image.data_mut().chunks_exact_mut(dw as usize*4)
@@ -1077,11 +1110,12 @@ fn picture_from(h: HWND, r: RECT, kind: Picture, paint: impl FnOnce(HDC) -> bool
             }
             return (lit*100 > dw as usize*dh as usize).then_some(image);
         }
+        if expired() { let _ = GdiFlush(); return None; }
         let mut dst = Surface::new(dw as u32,dh as u32)?;
         SetStretchBltMode(dst.dc(),HALFTONE);
         let _ = SetBrushOrgEx(dst.dc(),0,0,None);
         if !StretchBlt(dst.dc(),0,0,dw,dh,src.dc(),x,y,w,height,SRCCOPY).as_bool() { return None; }
-        if !GdiFlush().as_bool() { return None; }
+        if !GdiFlush().as_bool() || expired() { return None; }
         drop(src);
         let mut lit=0usize;
         for p in dst.bytes().chunks_exact_mut(4) {
@@ -1332,8 +1366,13 @@ fn write_snapshots() {
             j
         };
         let img = &job.img;
-        let saved = crate::gfx::save_png(&tmp.to_string_lossy(), img.width(), img.height(), img.data());
-        let old = snap_files(job.key);
+        // A superseded encoder used to hold every source pixel until the
+        // entire PNG was compressed. Stop between strips, with no lock held
+        // during compression, and recheck before the final atomic rename.
+        let saved = crate::gfx::write_snapshot(&tmp.to_string_lossy(), img, &|| {
+            WRITES.lock().is_ok_and(|q| q.active == Some(job.key))
+        });
+        let old = if saved { snap_files(job.key) } else { Vec::new() };
         let Ok(mut q) = WRITES.lock() else { return };
         let valid = q.active.take() == Some(job.key) && shell::window_pid(hwnd_of(job.key)) == job.pid;
         if saved && valid && std::fs::rename(&tmp, &job.file).is_ok() {
@@ -1589,6 +1628,9 @@ struct Item {
     h: isize,
     pid:u32,
     img: Arc<Pixmap>,
+    // A small stand-in remains a preview if a switch interrupts decoding.
+    // Only a matching full-size result may clear this flag.
+    cold: bool,
     win: R,
     delay: f64,
 }
@@ -2045,9 +2087,6 @@ impl Genie {
         a.detail=None;
         a.finished = Some(Instant::now());
         if a.restore {
-            for it in &a.items{
-                if it.pid!=0 && shell::window_pid(hwnd_of(it.h))==it.pid {forget(it.h);}
-            }
             if !a.initial_restore {
                 a.prepare_undo();
             }
@@ -2057,8 +2096,13 @@ impl Genie {
             // quick reversal neither encodes a PNG nor contends with the UI.
             for it in &a.items {
                 if it.pid==0 || shell::window_pid(hwnd_of(it.h))!=it.pid {continue;}
-                let snap = Snap { pid:it.pid, cold:false, minimized:true, img: it.img.clone(), rect: it.win, at: Instant::now() };
-                self.persist(hwnd_of(it.h), &snap);
+                let snap = Snap { pid:it.pid, cold:it.cold, minimized:true, img: it.img.clone(), rect: it.win, at: Instant::now() };
+                // Reversing a restore never sampled a new window. Its original
+                // PNG (or active encoder) is still authoritative, even when a
+                // rear mesh was decoded at a smaller size for a group.
+                if !a.initial_restore && !it.cold {
+                    self.persist(hwnd_of(it.h), &snap);
+                }
                 self.snaps.insert(it.h, snap);
             }
             self.prune();
@@ -2129,7 +2173,7 @@ impl Genie {
     /// One window; both rects in screen pixels. False if the overlay is busy.
     #[cfg(test)]
     fn play(&mut self, key: isize, img: Arc<Pixmap>, win: R, icon: R, restore: bool, started: Then, done: Then, pour: Pour) -> bool {
-        self.play_set(vec![Item { h: key, pid:shell::window_pid(hwnd_of(key)), img, win, delay: 0.0 }], icon, restore, started, done, pour)
+        self.play_set(vec![Item { h: key, pid:shell::window_pid(hwnd_of(key)), img, cold:false, win, delay: 0.0 }], icon, restore, started, done, pour)
     }
 
     /// Several windows, back to front. Minimizing, the front one leaves first; restoring, it arrives last, so
@@ -2194,21 +2238,28 @@ impl Genie {
     }
 
     fn finish_dissolve(&mut self, target: Option<isize>) {
-        let Some(a) = self.anim.take() else { return };
+        let Some(mut a) = self.anim.take() else { return };
+        a.detail = None;
         // A cancelled restore may still be holding the only valid image of an
         // iconic HWND. Return its existing Arc to the bounded minimized cache.
         // No replay, PNG write, resample or foreground request on this path.
         let mut keep_front = a.restore;
         for it in a.items.into_iter().rev() {
             let h = hwnd_of(it.h);
-            if it.pid == 0 || shell::window_pid(h) != it.pid || is_contour(&it.img) { continue; }
+            if it.pid == 0 || shell::window_pid(h) != it.pid { continue; }
             let minimized = unsafe { IsIconic(h).as_bool() };
+            // The renderer can finish before a slow owner accepts Restore.
+            // Preserve its saved pixels until the real window is out of the Dock.
+            if a.restore && a.finished.is_some() && !minimized && unsafe { IsWindowVisible(h).as_bool() } {
+                forget(it.h);
+            }
+            if is_contour(&it.img) { continue; }
             if !minimized {
                 if !keep_front || target.is_some_and(|k| k != it.h) { continue; }
                 keep_front = false;
             }
             self.snaps.insert(it.h, Snap {
-                pid: it.pid, cold: false, minimized, img: it.img, rect: it.win, at: Instant::now(),
+                pid: it.pid, cold: it.cold, minimized, img: it.img, rect: it.win, at: Instant::now(),
             });
         }
         if self.cover.is_none() { self.hide_overlay(); }
@@ -2484,7 +2535,7 @@ impl Genie {
                 let snap = Snap { pid:shell::window_pid(w), cold:false, minimized:false, img: img.clone(), rect, at: Instant::now() };
                 let pid=snap.pid;
                 self.snaps.insert(k, snap);
-                items.push(Item { h: k, pid, img, win: rect, delay: 0.0 });
+                items.push(Item { h: k, pid, img, cold:false, win: rect, delay: 0.0 });
             } else {
                 // An invalid old source must not come back on the next restore.
                 self.snaps.remove(&k);
@@ -2578,12 +2629,12 @@ impl Genie {
                 }
             }
             if let Some(s)=snap{
-                items.push(Item{h:key,pid:s.pid,img:s.img,win:s.rect,delay:0.});
+                items.push(Item{h:key,pid:s.pid,img:s.img,cold:s.cold,win:s.rect,delay:0.});
             }
         }
         if items.is_empty() && !self.paused {
             if let Some(s) = window_contour(front) {
-                items.push(Item { h:front.0 as isize, pid:s.pid, img:s.img, win:s.rect, delay:0.0 });
+                items.push(Item { h:front.0 as isize, pid:s.pid, img:s.img, cold:s.cold, win:s.rect, delay:0.0 });
             }
         }
         if self.paused || items.is_empty() || (crate::game::active() && items.iter().any(|i| i.win.crosses(icon))) {
@@ -2592,6 +2643,9 @@ impl Genie {
         }
         // Overlap PNG decode with surface setup and the first tiny frame.
         // A rejected transition drops the receiver and cancels pending reads.
+        // A completed press already has the pixels. Avoid allocating and
+        // uploading a temporary texture for just the first presentation.
+        if let Some(detail) = &ready { detail.update(&mut items); }
         let detail = ready.or_else(|| archive::Detail::start(jobs));
         if !self.play_set(items, icon, true, Then::Nothing, then.clone(), pour) {
             log("restore could not start after admission");
