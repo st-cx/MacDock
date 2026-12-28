@@ -457,20 +457,44 @@ struct Handoff {
     last_cut: Option<Instant>,
     live: Option<bool>,
     extended: bool,
+    desktop_pending: bool,
 }
 
 impl Handoff {
     fn begin(&mut self, now: Instant, old: &Pixmap, new: &Pixmap, live: bool, active: bool) -> bool {
         let changed_source = self.live.replace(live).is_some_and(|prev| prev != live);
         let foreground = self.foreground.is_some_and(|t| now.saturating_duration_since(t) < SEED_TTL);
+        if self.desktop_pending {
+            // A resumed capture can first republish the identical cached
+            // image. Keep the permit for the real handoff, even if only a
+            // one-pixel rim changed. No extra image or render pass is needed.
+            if foreground && old.data() == new.data() { return false; }
+            self.desktop_pending = false;
+            if foreground {
+                self.foreground = None;
+                self.last_cut = Some(now);
+                self.extended = false;
+                return true;
+            }
+        }
         // Both images are already blurred. Compare at most 96 distributed
         // pixels. Ignore alpha, conversion noise, cursors and small updates.
         let a = old.data().as_chunks::<4>().0;
         let b = new.data().as_chunks::<4>().0;
         let n = a.len().min(96);
+        let (w, h) = (old.width() as usize, old.height() as usize);
         let mut delta = 0;
         for i in 0..n {
-            let j = (2 * i + 1) * a.len() / (2 * n);
+            // A 96-pixel-high strip used to test only its centre column.
+            // Spread activation samples over both axes (37 and 96 are
+            // coprime). Leave the steady-state video detector unchanged.
+            let j = if (foreground || changed_source) && n < a.len() {
+                let x = (2 * i + 1) * w / (2 * n);
+                let y = (2 * (i * 37 % n) + 1) * h / (2 * n);
+                y * w + x
+            } else {
+                (2 * i + 1) * a.len() / (2 * n)
+            };
             delta += usize::from(a[j][0].abs_diff(b[j][0])
                 .max(a[j][1].abs_diff(b[j][1])).max(a[j][2].abs_diff(b[j][2])));
         }
@@ -566,7 +590,27 @@ impl Reveal {
     }
 
     pub fn foreground(&mut self, now: Instant) {
-        self.handoff.get_or_insert_with(Handoff::default).foreground = Some(now);
+        let h = self.handoff.get_or_insert_with(Handoff::default);
+        // Explorer may announce several members of the restored group.
+        // Do not extend the exact-comparison window on every announcement.
+        if h.desktop_pending && h.foreground.is_some_and(|t| now.saturating_duration_since(t) < SEED_TTL) {
+            return;
+        }
+        h.desktop_pending = false;
+        h.foreground = Some(now);
+    }
+
+    /// The Dock remained visible while Explorer replaced the background.
+    /// Discard opening-only colour calibration but keep a fade in progress:
+    /// its current pixels are exactly what the user is looking at.
+    pub fn resume_after_slide(&mut self, now: Instant) {
+        self.waiting = None;
+        self.continuity = None;
+        self.started = None;
+        self.swatch = None;
+        let h = self.handoff.get_or_insert_with(Handoff::default);
+        h.foreground = Some(now);
+        h.desktop_pending = true;
     }
 
     pub fn retains_strip(&self, scene: Option<&Scene>, motion: bool) -> bool {
@@ -664,7 +708,10 @@ impl Reveal {
         let aligned = old.as_ref().is_some_and(|s| s.0 == new.0 && same_size(&s.3, &new.3));
         if !aligned || new.3.data().len() > MAX_FADE_BYTES {
             self.from = None;
-            if let Some(h) = self.handoff.as_mut() { h.live = Some(live); }
+            if let Some(h) = self.handoff.as_mut() {
+                h.live = Some(live);
+                h.desktop_pending = false;
+            }
         } else if let (Some(h), Some(previous)) = (self.handoff.as_mut(), old.as_ref()) {
             // Compare after HDR correction. Reuse the strip already on screen
             // (including a partially blended frame), never queue old targets.
@@ -745,6 +792,107 @@ mod reveal_tests {
         let mut pm=Pixmap::new(125,35).unwrap();
         pm.fill(tiny_skia::Color::from_rgba8(color,color,color,255));
         (RECT{left:-125,top:-35,right:0,bottom:0},0,99,pm)
+    }
+
+    fn dark_strip(w: u32, h: u32) -> Scene {
+        let mut pm = Pixmap::new(w, h).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(20, 20, 20, 255));
+        (RECT { left: -(w as i32), top: 40, right: 0, bottom: 40 + h as i32 }, 1, 99, pm)
+    }
+
+    #[test]
+    fn activation_samples_both_axes_on_96_pixel_strips() {
+        for (w, h) in [(1920, 96), (96, 1920)] {
+            let now = Instant::now();
+            let mut state = Reveal::default();
+            let old = dark_strip(w, h);
+            let mut new = old.clone();
+            // The original linear sampling grid missed both of these changes.
+            for row in new.3.data_mut().chunks_exact_mut(w as usize * 4) {
+                for pixel in row.as_chunks_mut::<4>().0.iter_mut().rev().take(w as usize / 8) {
+                    *pixel = [235, 235, 235, 255];
+                }
+            }
+            state.foreground(now);
+            state.replace(now, Some(old), &mut new, None, true);
+            assert!(state.active(), "{w} x {h}");
+            assert_eq!(state.scene(&new.3).data()[w as usize * 4 - 4], 20);
+        }
+    }
+
+    #[test]
+    fn desktop_resume_blends_a_single_rim_pixel_after_an_identical_replay() {
+        let now = Instant::now();
+        for (w, h) in [(1920, 96), (96, 1920), (757, 76), (91, 907), (621, 61)] {
+            let mut state = Reveal::default();
+            let old = dark_strip(w, h);
+            let mut replay = old.clone();
+            state.resume_after_slide(now);
+            state.replace(now, Some(old), &mut replay, None, true);
+            assert!(!state.active());
+            let original = replay.3.data().as_ptr();
+            let mut next = replay.clone();
+            let last = next.3.data().len() - 4;
+            next.3.data_mut()[last] = 235;
+            state.replace(now + Duration::from_millis(240), Some(replay), &mut next, None, true);
+            assert!(state.active());
+            assert_eq!(state.scene(&next.3).data().as_ptr(), original);
+            let mut previous = 20;
+            for _ in 0..8 {
+                state.advance(1. / 60., Some(&next.3));
+                let pixel = state.scene(&next.3).data()[last];
+                assert!(pixel >= previous && pixel - previous <= 33);
+                previous = pixel;
+            }
+            assert_eq!(previous, 235);
+            assert!(!state.active());
+            let mut video = dark_strip(w, h);
+            state.replace(now + Duration::from_millis(390), Some(next), &mut video, None, true);
+            assert!(!state.active(), "the one-shot fade must not restart for video");
+        }
+    }
+
+    #[test]
+    fn desktop_resume_preserves_an_interrupted_fade_and_resets_opening_calibration() {
+        let owner = (13, 7);
+        let (mut state, shown) = open_screen(owner, 20);
+        let now = Instant::now();
+        let mut first = scene(235);
+        state.resume_after_slide(now);
+        state.replace_for(now, Some(shown), &mut first, true, || owner);
+        assert_eq!(first.3.data()[0], 235);
+        assert!(state.active() && state.continuity.is_none());
+        for _ in 0..6 { state.advance(1. / 120., Some(&first.3)); }
+        let pixel = state.scene(&first.3).data()[0];
+        let ptr = state.scene(&first.3).data().as_ptr();
+        assert!((90..135).contains(&pixel));
+        let again = now + Duration::from_millis(50);
+        let mut next = scene(235);
+        next.3.data_mut()[0] = 20;
+        state.resume_after_slide(again);
+        state.replace_for(again, Some(first), &mut next, true, || owner);
+        assert_eq!(state.scene(&next.3).data().as_ptr(), ptr);
+        assert_eq!(state.scene(&next.3).data()[0], pixel);
+        state.advance(1. / 120., Some(&next.3));
+        assert!(state.scene(&next.3).data()[0] < pixel);
+    }
+
+    #[test]
+    fn desktop_resume_honours_expiry_reduced_motion_and_display_scale_changes() {
+        let now = Instant::now();
+        let mut state = Reveal::default();
+        state.resume_after_slide(now);
+        state.foreground(now + Duration::from_millis(400));
+        let mut small = scene(20);
+        small.3.data_mut()[0] = 235;
+        state.replace(now + SEED_TTL, Some(scene(20)), &mut small, None, true);
+        assert!(!state.active());
+        state.resume_after_slide(now);
+        state.replace(now, Some(scene(20)), &mut scene(235), None, false);
+        assert!(!state.active() && state.handoff.is_none());
+        state.resume_after_slide(now);
+        state.replace(now, Some(dark_strip(640, 64)), &mut dark_strip(800, 80), None, true);
+        assert!(!state.active(), "no stretching the old strip after a DPI change");
     }
 
     #[test]

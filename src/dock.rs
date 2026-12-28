@@ -3755,7 +3755,7 @@ impl Dock {
     // A normal auto-hide leaves the edge window alive so it can slide back.
     // Unlike full-screen concealment it used to keep sampling covered windows.
     fn clear_offscreen_surfaces(&mut self) {
-        if !self.hidden && !self.fullscreen && !self.cfg.motion_reduced()
+        if self.bd_slide.is_none() && !self.hidden && !self.fullscreen && !self.cfg.motion_reduced()
             && self.backdrop.as_ref().is_some_and(|b|b.has_pixels()) {
             if let Some(scene)=&self.behind {
                 self.reveal_glass.remember(Instant::now(),glass_owner(),scene);
@@ -3811,6 +3811,9 @@ impl Dock {
         // normal rendering, Backdrop::update still excludes protected games.
         if self.fullscreen && !self.cfg.fullscreen_reveal { return; }
         self.bd_last = self.clock.elapsed().as_secs_f64();
+        if !self.cfg.motion_reduced() && self.behind.is_some() {
+            self.reveal_glass.resume_after_slide(Instant::now());
+        }
         if b.resume_after_slide(region) {
             self.backdrop_gen += 1;
             self.wake();
