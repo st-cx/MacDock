@@ -1,4 +1,4 @@
-MacDock v50.4.5  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.4.6  ·  Windows x64  ·  st-cx/MacDock
 
 Start here
 
@@ -10,6 +10,7 @@ Start here
 
 Make it yours
 
+• Click Show Desktop at the right end of the Dock to clear your workspace. Click again to bring the windows back. You can move the pointer away during the animation.
 • Drag icons between rows in Background apps. Drop on the blue outline to save. Press Esc or release outside to cancel. Identifiable icons keep their order across restarts.
 • To drag files with Stage Manager enabled, open the source and Shift-click the destination group in the left strip. Release Shift, arrange the windows side by side and drag.
 • Only an explicit Dock icon click triggers MacDock’s minimize animation. Games losing focus, Alt+Tab and native minimization are excluded. When a window folds into the Dock, only the area near its icon softens. Click again to restore it.
