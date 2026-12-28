@@ -527,12 +527,22 @@ mod tests {
     #[test]
     #[ignore = "opt-in only, synthetic off-screen DirectComposition and redirected clients"]
     fn offscreen_minimized_physical_edge() {
-        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-
         assert_eq!(
             std::env::var("MACDOCK_TEST_OFFSCREEN_EDGE").as_deref(),
             Ok("1")
         );
+        // Keep the lifetime of the host and the process coupled, just like
+        // the UI executable. A later, unrelated GPU test must never become
+        // the first COM apartment in a process with retired WGC callbacks.
+        crate::desktop_tests::resource_test(
+            "backdrop::card_sheet::edge::tests::offscreen_minimized_physical_edge",
+            offscreen_host,
+        );
+    }
+
+    fn offscreen_host() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+
         // Model the app's persistent OLE STA. If the last apartment disappears
         // between fixtures, WGC can unload while its callbacks are returning.
         struct Host;
@@ -543,10 +553,16 @@ mod tests {
         }
         unsafe { OleInitialize(None).unwrap() };
         let _host = Host;
-        std::thread::spawn(super::composition::offscreen_no_redirect)
-            .join()
-            .unwrap();
-        std::thread::spawn(redirected_client).join().unwrap();
+        // A second complete cycle also exercises delayed destruction and
+        // reuse across separate D3D devices without sleeping out a timeout.
+        for pass in 1..=2 {
+            println!("offscreen edge pass {pass}");
+            std::thread::spawn(super::composition::offscreen_no_redirect)
+                .join()
+                .unwrap();
+            std::thread::spawn(redirected_client).join().unwrap();
+            assert!(!BUSY.load(Ordering::Acquire));
+        }
     }
 
     fn redirected_client() {
@@ -622,7 +638,7 @@ mod tests {
                     let expected = (rgb << 8 | 255).to_be_bytes();
                     bad += usize::from(*px != expected);
                 }
-                eprintln!(
+                println!(
                     "QHD {n} {w}x{height}, start {launch:?}, frame {elapsed:?}, different {bad}"
                 );
                 assert_eq!(bad, 0);

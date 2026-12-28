@@ -164,7 +164,7 @@ pub(super) fn offscreen_no_redirect() {
                 SetWindowDisplayAffinity(hnd, WDA_EXCLUDEFROMCAPTURE).unwrap();
                 assert!(Request::start(hnd, pid, bounds, band).is_none());
                 assert!(Request::stack(&[(hnd, pid, bounds)], band).is_none());
-                eprintln!("protected rejected");
+                println!("protected rejected");
                 continue;
             }
             let start = Instant::now();
@@ -192,13 +192,13 @@ pub(super) fn offscreen_no_redirect() {
                     .filter(|(a, b)| a != b)
                     .count();
                 let sample = &p.data().as_chunks::<4>().0[((STRIP - 20) * W + 244) as usize];
-                eprintln!("case={mode}, launch={enqueue:?}, frame={elapsed:?}, mismatches={diff}, sample={sample:?}");
+                println!("case={mode}, launch={enqueue:?}, frame={elapsed:?}, mismatches={diff}, sample={sample:?}");
                 ok = mode == "opaque"
                     && diff == 0
                     && p.width() == W as u32
                     && p.height() == STRIP as u32;
             } else {
-                eprintln!("case={mode}, launch={enqueue:?}, fallback={elapsed:?}");
+                println!("case={mode}, launch={enqueue:?}, fallback={elapsed:?}");
             }
             samples.push((mode, ok));
             while BUSY.load(Ordering::Acquire) {
@@ -302,7 +302,7 @@ unsafe fn verify_rim(top: HWND, bounds: RECT, band: RECT) {
             if *pixel != expected {
                 diff += 1;
                 if diff < 3 {
-                    eprintln!("{case} at {x},{y}: {pixel:?} expected {expected:?}");
+                    println!("{case} at {x},{y}: {pixel:?} expected {expected:?}");
                 }
                 maxerror = maxerror.max(
                     (0..4)
@@ -312,7 +312,7 @@ unsafe fn verify_rim(top: HWND, bounds: RECT, band: RECT) {
                 );
             }
         }
-        eprintln!(
+        println!(
             "case={case} {frame:?} gaps={} dropped={dropped} different={diff} max_error={maxerror}",
             patch.holes.len()
         );
