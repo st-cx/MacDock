@@ -140,7 +140,7 @@ pub(super) struct ReadAhead {
 }
 
 impl ReadAhead {
-    pub(super) fn start(h: HWND, s: &Snap) -> Option<Self> {
+    pub(super) fn start(h: HWND, s: &Snap, retire: impl FnOnce() -> Option<Snap>) -> Option<Self> {
         if !s.minimized || !s.cold || is_contour(&s.img) || !unsafe { IsIconic(h) }.as_bool() {
             return None;
         }
@@ -150,7 +150,7 @@ impl ReadAhead {
             pid: record.pid,
             at: Instant::now(),
             preview: Arc::downgrade(&s.img),
-            detail: Detail::start(vec![record])?,
+            detail: Detail::start(vec![record], retire)?,
         })
     }
 
@@ -194,7 +194,7 @@ impl Drop for Permit {
 }
 
 impl Detail {
-    pub(super) fn start(jobs: Vec<Record>) -> Option<Self> {
+    pub(super) fn start(jobs: Vec<Record>, retire: impl FnOnce() -> Option<Snap>) -> Option<Self> {
         if jobs.is_empty() {
             return None;
         }
@@ -204,6 +204,9 @@ impl Detail {
             })
             .ok()?;
         let permit = Permit;
+        // No eviction on a rejected read. An admitted worker releases
+        // the old image before WIC allocates storage for its replacement.
+        let retired = retire();
         let (tx, rx) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
@@ -211,6 +214,7 @@ impl Detail {
             .name("restore-detail".into())
             .spawn(move || {
                 let _permit = permit;
+                drop(retired);
                 for record in jobs.into_iter().rev() {
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -345,7 +349,7 @@ fn disk_restore_is_bounded_and_checks_pid() {
     };
     let missing = Record::lookup(h, usize::MAX, Some(&cold)).unwrap();
     assert_eq!(missing.path, PathBuf::from(make(pid)));
-    let detail = Detail::start(vec![missing]).unwrap();
+    let detail = Detail::start(vec![missing], || None).unwrap();
     assert!(matches!(
         detail.images.recv_timeout(Duration::from_secs(2)),
         Err(mpsc::RecvTimeoutError::Disconnected)
@@ -376,7 +380,7 @@ fn disk_restore_is_bounded_and_checks_pid() {
         win: s.rect,
         delay: 0.,
     }];
-    let detail = Detail::start(vec![record]).unwrap();
+    let detail = Detail::start(vec![record], || None).unwrap();
     let start = Instant::now();
     while is_contour(&items[0].img) && start.elapsed() < Duration::from_secs(2) {
         detail.update(&mut items);
@@ -385,14 +389,14 @@ fn disk_restore_is_bounded_and_checks_pid() {
     assert_eq!(items[0].img.width(), 320);
     // A press never restores a real client. Only the matching generation
     // can adopt the decoder. Timeouts and cancelled drags drop it.
-    assert!(ReadAhead::start(h, &cold).is_none());
+    assert!(ReadAhead::start(h, &cold, || None).is_none());
     unsafe {
         let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
     }
     let start_read = |s: &Snap| {
         let t = Instant::now();
         loop {
-            if let Some(a) = ReadAhead::start(h, s) {
+            if let Some(a) = ReadAhead::start(h, s, || None) {
                 return a;
             }
             assert!(t.elapsed() < Duration::from_secs(2));
@@ -606,4 +610,9 @@ mod handoff {
             });
         }
     }
+}
+
+#[test]
+fn an_empty_decode_queue_cannot_retire_a_cached_image() {
+    assert!(Detail::start(vec![], || panic!("no admitted worker")).is_none());
 }

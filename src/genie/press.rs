@@ -125,8 +125,10 @@ impl Genie {
             // A down event can hide most of the PNG latency after a long
             // idle. No work on mere hover or when the target is ambiguous.
             if single && !under_memory_pressure() {
-                self.read_ahead = self.snaps.get(&(h.0 as isize))
-                    .and_then(|s| archive::ReadAhead::start(h, s));
+                let preview = self.snaps.get(&(h.0 as isize)).cloned();
+                self.read_ahead = preview.as_ref().and_then(|s| {
+                    archive::ReadAhead::start(h, s, || self.retire_before_pixels(Instant::now(), None))
+                });
                 if self.read_ahead.is_some() && unsafe { SetTimer(self.hwnd, TIMER_PRESS, 175, None) == 0 } {
                     self.read_ahead = None;
                 }

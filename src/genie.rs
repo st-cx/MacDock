@@ -731,6 +731,7 @@ fn lerp2(a: u32, b: u32, f: u32) -> u32 {
 
 // ------------------------------------------------------------------ snapshots
 
+#[derive(Clone)]
 struct Snap {
     pid: u32,
     cold: bool,
@@ -1839,7 +1840,7 @@ impl Genie {
         if self.snaps.get(&(h.0 as isize)).is_some_and(|s|
             s.pid==pid && !s.cold && (s.rect.x,s.rect.y,s.rect.w,s.rect.h)==(rect.x,rect.y,rect.w,rect.h)
                 && s.at.elapsed()<source::REAR_LIMIT) {return;}
-        self.retire_before_capture(h, pid, Instant::now(), source::REAR_LIMIT);
+        let retired = self.retire_before_capture(h, pid, Instant::now(), source::REAR_LIMIT);
         let slot = Arc::new(Mutex::new(None));
         let out = Arc::downgrade(&slot);
         self.capture_id = self.capture_id.wrapping_add(1);
@@ -1852,6 +1853,7 @@ impl Genie {
         if std::thread::Builder::new()
             .name("snapshot".into())
             .spawn(move || {
+                drop(retired);
                 // Only the background fallback is bounded by area. Dock
                 // captures still use the full SNAP_W budget.
                 let limit = fallback_limit(rr.2 - rr.0, rr.3 - rr.1);
@@ -2650,7 +2652,9 @@ impl Genie {
         // A completed press already has the pixels. Avoid allocating and
         // uploading a temporary texture for just the first presentation.
         if let Some(detail) = &ready { detail.update(&mut items); }
-        let detail = ready.or_else(|| archive::Detail::start(jobs));
+        let detail = ready.or_else(|| {
+            archive::Detail::start(jobs, || self.retire_before_pixels(Instant::now(), None))
+        });
         if !self.play_set(items, icon, true, Then::Nothing, then.clone(), pour) {
             log("restore could not start after admission");
             then.run(self.intent);

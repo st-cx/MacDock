@@ -62,17 +62,36 @@ impl Genie {
         pid: u32,
         now: Instant,
         limit: Duration,
-    ) {
-        let key = h.0 as isize;
-        let Some(s) = self.snaps.get(&key) else {
-            return;
+    ) -> Option<Snap> {
+        self.retire_before_pixels(now, Some((h.0 as isize, pid, limit)))
+    }
+
+    // A burst postpones idle maintenance. Even the last rear fallback may
+    // have expired by the time a different window needs a full-size image.
+    // Move one large allocation to the existing worker for destruction
+    // before that allocation. Never evict a native or pending minimize.
+    pub(super) fn retire_before_pixels(
+        &mut self,
+        now: Instant,
+        capture: Option<(isize, u32, Duration)>,
+    ) -> Option<Snap> {
+        let eligible = |key, s: &Snap, limit| {
+            if !s.expired_large_preview(now, limit) { return false; }
+            let owner = hwnd_of(key);
+            unsafe { IsWindowVisible(owner).as_bool() && !IsIconic(owner).as_bool() }
         };
-        if s.pid == pid
-            && s.expired_large_preview(now, limit)
-            && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
-        {
-            self.snaps.remove(&key);
+        // Preserve target priority even before prune() has run. The map can
+        // briefly contain a second large image while a group is restored.
+        if let Some((key, pid, age)) = capture {
+            if self.snaps.get(&key).is_some_and(|s| s.pid == pid && eligible(key, s, age)) {
+                return self.snaps.remove(&key);
+            }
         }
+        let key = self.snaps.iter().find_map(|(&key, s)| {
+            (capture.is_none_or(|(target, _, _)| key != target)
+                && eligible(key, s, REAR_LIMIT)).then_some(key)
+        })?;
+        self.snaps.remove(&key)
     }
 
     pub(super) fn sweep_previews(&mut self, front: HWND, now: Instant, idle: bool, pressure: bool) {
@@ -227,6 +246,88 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "isolated desktop, synthetic previous and incoming QHD images"]
+    fn unrelated_expired_frame_is_retired_before_capture_or_decode() {
+        let _desktop = crate::desktop_tests::Desktop::isolated();
+        let mut g = Genie::new();
+        let create = || unsafe {
+            let h = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Synthetic window"),
+                WS_POPUP,
+                0, 0, 320, 180,
+                None, None, None, None,
+            )
+            .unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            h
+        };
+        let previous = create();
+        let incoming = create();
+        let key = previous.0 as isize;
+        let pid = std::process::id();
+        let rect = R { x: 0., y: 0., w: 2560., h: 1440. };
+        for decode in [false, true] {
+            let mut image = Pixmap::new(2560, 1440).unwrap();
+            image.fill(tiny_skia::Color::WHITE);
+            let bytes = image.data().len();
+            g.store(key, image, rect);
+            let weak = Arc::downgrade(&g.snaps[&key].img);
+            let deadline = g.snaps[&key].at + REAR_LIMIT;
+            let stale = deadline + Duration::from_millis(1);
+            let retire = |g: &mut Genie, now| {
+                if decode {
+                    g.retire_before_pixels(now, None)
+                } else {
+                    g.retire_before_capture(incoming, pid, now, CAPTURE_LIMIT)
+                }
+            };
+            assert!(retire(&mut g, deadline).is_none());
+            assert_eq!(weak.strong_count(), 1, "the rear fallback is still valid");
+            g.snaps.get_mut(&key).unwrap().minimized = true;
+            assert!(retire(&mut g, stale).is_none());
+            assert_eq!(weak.strong_count(), 1, "a minimize can still be in flight");
+            g.snaps.get_mut(&key).unwrap().minimized = false;
+            unsafe { let _ = ShowWindow(previous, SW_SHOWMINNOACTIVE); }
+            assert!(unsafe { IsIconic(previous).as_bool() });
+            assert!(retire(&mut g, stale).is_none());
+            assert_eq!(weak.strong_count(), 1, "the native minimize needs its frame");
+            unsafe { let _ = ShowWindow(previous, SW_RESTORE); }
+            assert!(!unsafe { IsIconic(previous).as_bool() });
+            // Simulate a group restore before pruning. Remove the requested
+            // window first regardless of the snapshot map's iteration order.
+            if !decode {
+                let other = incoming.0 as isize;
+                let mut target = g.snaps[&key].clone();
+                target.at += Duration::from_millis(30);
+                let at = target.at;
+                g.snaps.insert(other, target);
+                let selected = retire(&mut g, stale).unwrap();
+                assert_eq!(selected.at, at);
+                assert!(!g.snaps.contains_key(&other));
+                assert!(g.snaps.contains_key(&key));
+                drop(selected);
+            }
+            let old = retire(&mut g, stale).unwrap();
+            assert!(!g.snaps.contains_key(&key));
+            assert_eq!(weak.strong_count(), 1, "UI thread only transfers ownership");
+            std::thread::spawn(move || drop(old)).join().unwrap();
+            assert_eq!(weak.strong_count(), 0);
+            let mut replacement = Pixmap::new(2560, 1440).unwrap();
+            replacement.fill(tiny_skia::Color::BLACK);
+            assert_eq!(replacement.data().len(), bytes);
+            println!("QHD decode={decode} retired_bytes={bytes} active_ws_commit_pws_kib={:?}",
+                crate::desktop_tests::footprint());
+        }
+        unsafe {
+            DestroyWindow(previous).unwrap();
+            DestroyWindow(incoming).unwrap();
+            DestroyWindow(g.hwnd).unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "private desktop, synthetic control holding the previous QHD cache until insert"]
     fn qhd_replacement_control_retains_previous_until_insert() {
         qhd_replacement(false);
@@ -287,8 +388,8 @@ mod tests {
         g.finish_dissolve(None);
         let at = g.snaps[&key].at;
         let old = Arc::downgrade(&g.snaps[&key].img);
-        g.retire_before_capture(h, pid, at + CAPTURE_LIMIT, CAPTURE_LIMIT);
-        g.retire_before_capture(h, pid ^ 1, at + REAR_LIMIT, CAPTURE_LIMIT);
+        assert!(g.retire_before_capture(h, pid, at + CAPTURE_LIMIT, CAPTURE_LIMIT).is_none());
+        assert!(g.retire_before_capture(h, pid ^ 1, at + REAR_LIMIT, CAPTURE_LIMIT).is_none());
         g.sweep_previews(h, at + REAR_LIMIT, false, false);
         assert_eq!(old.strong_count(), 1);
         g.sweep_previews(h, at + REAR_LIMIT + Duration::from_millis(1), false, false);
@@ -309,7 +410,7 @@ mod tests {
             let old = Arc::downgrade(&s.img);
             let next = s.at + CAPTURE_LIMIT + Duration::from_millis(1);
             if retire {
-                g.retire_before_capture(h, pid, next, CAPTURE_LIMIT);
+                assert!(g.retire_before_capture(h, pid, next, CAPTURE_LIMIT).is_some());
             }
             assert_eq!(old.strong_count(), usize::from(!retire));
             let mut dib = Surface::new(2560, 1440).unwrap();
@@ -336,14 +437,14 @@ mod tests {
             let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
         }
         assert!(unsafe { IsIconic(h) }.as_bool());
-        g.retire_before_capture(h, pid, at, CAPTURE_LIMIT);
+        assert!(g.retire_before_capture(h, pid, at, CAPTURE_LIMIT).is_none());
         g.sweep_previews(h, at, true, true);
         assert_eq!(g.snaps[&key].img.data().len(), bytes);
         unsafe {
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         }
         g.snaps.get_mut(&key).unwrap().minimized = true;
-        g.retire_before_capture(h, pid, at, CAPTURE_LIMIT);
+        assert!(g.retire_before_capture(h, pid, at, CAPTURE_LIMIT).is_none());
         assert_eq!(g.snaps[&key].img.data().len(), bytes);
         g.snaps.clear();
         g.burst_close();
