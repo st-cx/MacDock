@@ -16,9 +16,13 @@ impl Drop for Image {
 // A live DWM thumbnail can lose its backing pixels on the very first
 // restore frame. Copy the settled composition once to a non-activating
 // click-through layer. Blit straight into its redirection surface, no staging DIB.
-struct Hold(HWND);
+struct Hold {
+    hwnd: HWND,
+    // Physical screen coordinates of the actual copy, before translation.
+    bounds: RECT,
+}
 impl Drop for Hold {
-    fn drop(&mut self){unsafe{let _=DestroyWindow(self.0);}}
+    fn drop(&mut self){unsafe{let _=DestroyWindow(self.hwnd);}}
 }
 impl Hold {
     fn take(r:RECT)->Option<Self>{
@@ -36,29 +40,30 @@ impl Hold {
         let (w,h)=(width(r),height(r));
         if w<=0 || h<=0 || w as i64*h as i64>10_000_000 {return None;}
         unsafe{
-            let layer=Self(CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT|WS_EX_TOPMOST|WS_EX_LAYERED,
+            let hwnd=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT|WS_EX_TOPMOST|WS_EX_LAYERED,
                 crate::overlay::surface_class()?,w!("Dock transition"),WS_POPUP,r.left,r.top,w,h,HWND::default(),HMENU::default(),
-                GetModuleHandleW(None).ok()?,None).ok()?);
-            SetLayeredWindowAttributes(layer.0,COLORREF(0),0,LWA_ALPHA).ok()?;
-            crate::overlay::show_below_dock(layer.0);
-            let _=UpdateWindow(layer.0);
-            let target=GetDC(layer.0);
+                GetModuleHandleW(None).ok()?,None).ok()?;
+            let layer=Self{hwnd,bounds:r};
+            SetLayeredWindowAttributes(hwnd,COLORREF(0),0,LWA_ALPHA).ok()?;
+            crate::overlay::show_below_dock(hwnd);
+            let _=UpdateWindow(hwnd);
+            let target=GetDC(hwnd);
             let ok=!target.is_invalid() && draw(target,w,h) && GdiFlush().as_bool();
-            if !target.is_invalid(){ReleaseDC(layer.0,target);}
+            if !target.is_invalid(){ReleaseDC(hwnd,target);}
             if !ok{return None;}
-            SetLayeredWindowAttributes(layer.0,COLORREF(0),255,LWA_ALPHA).ok()?;
+            SetLayeredWindowAttributes(hwnd,COLORREF(0),255,LWA_ALPHA).ok()?;
             Some(layer)
         }
     }
     fn fade(&self,alpha:u8){
-        unsafe{let _=SetLayeredWindowAttributes(self.0,windows::Win32::Foundation::COLORREF(0),alpha,LWA_ALPHA);}
+        unsafe{let _=SetLayeredWindowAttributes(self.hwnd,windows::Win32::Foundation::COLORREF(0),alpha,LWA_ALPHA);}
     }
 }
 // During Win+D Chromium and other GPU clients can replace their visible
 // pixels with a blank surface even before Explorer has minimized them.
 // Only the current foreground owns a travelling patch. It is a redirected
 // window, not a second CPU bitmap, and never survives an idle desktop.
-struct Departing { layer:Hold, route:Route, visible:RECT }
+struct Departing { layer:Hold, route:Route }
 impl Departing {
     fn take(r:Route)->Option<Self>{
         unsafe {
@@ -78,13 +83,21 @@ impl Departing {
             if width(b)<96 || height(b)<64 {return None;}
             let layer=Hold::take(b)?;
             if GetForegroundWindow()!=r.hwnd || shell::window_pid(r.hwnd)!=r.pid{return None;}
-            Some(Self{layer,route:r,visible:b})
+            Some(Self{layer,route:r})
         }
     }
     fn paint(&self,pos:f32){
-        let (x,y)=translated(self.route,self.visible,pos);
-        unsafe {let _=SetWindowPos(self.layer.0, HWND::default(), x,y,0,0,
+        let (x,y)=translated(self.route,self.layer.bounds,pos);
+        unsafe {let _=SetWindowPos(self.layer.hwnd, HWND::default(), x,y,0,0,
             SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER);}
+    }
+    fn back_at_origin(&self, front: Route, needed: RECT) -> bool {
+        let mut actual = RECT::default();
+        self.route.hwnd == front.hwnd && self.route.pid == front.pid
+            && self.route.bounds == front.bounds && self.route.screen == front.screen
+            && covers(self.layer.bounds, needed, front.screen)
+            && unsafe { GetWindowRect(self.layer.hwnd, &mut actual) }.is_ok()
+            && actual == self.layer.bounds
     }
 }
 fn translated(r:Route,visible:RECT,pos:f32)->(i32,i32){
@@ -287,6 +300,9 @@ impl Plane {
     }
 
     fn bridge(&mut self){
+        self.bridge_with(Hold::take)
+    }
+    fn bridge_with(&mut self, capture: impl FnOnce(RECT) -> Option<Hold>){
         self.retire_covered();
         let Some(front)=self.images.last() else{return};
         let s=front.route.screen;
@@ -298,20 +314,34 @@ impl Plane {
         }
         r.left=r.left.max(s.left);r.top=r.top.max(s.top);
         r.right=r.right.min(s.right);r.bottom=r.bottom.min(s.bottom);
-        if let Some(layer)=Hold::take(r){
-            self.hold=Some(layer);
+        // CAPTUREBLT includes topmost layered windows even though our plane is
+        // *below* them. Never freeze a copy of the Dock into the return frame:
+        // it can magnify or slide away before Explorer finishes restoring.
+        let clean = crate::overlay::above_docks(r);
+        if width(clean) <= 0 || height(clean) <= 0 { return; }
+        if self.departing.as_ref().is_some_and(|p| p.back_at_origin(front.route, clean)) {
+            // A quick reversal already has this exact opaque surface. Move
+            // ownership instead of a second full-monitor readback and window.
+            self.hold = self.departing.take().map(|p| p.layer);
+        } else {
+            self.hold = capture(clean);
         }
     }
     fn retire_live(&mut self){
         self.departing=None;
-        if self.hold.is_some(){
-            self.images.clear();
-            unsafe{let _=ShowWindow(self.hwnd,SW_HIDE);}
+        if let Some(layer) = &self.hold {
+            // A cropped still cannot replace the pixels behind the real Dock.
+            // Keep only mirrors that reach into the uncovered strip. They
+            // sample application windows directly, so cannot contain the Dock.
+            self.images.retain(|i| !covers(layer.bounds, i.route.bounds, i.route.screen));
+            if self.images.is_empty() {
+                unsafe{let _=ShowWindow(self.hwnd,SW_HIDE);}
+            }
         }
     }
     // Fall back to live thumbnails when capture isn't available.
     fn fade(&self,opacity:u8){
-        if let Some(layer)=&self.hold {layer.fade(opacity);return;}
+        if let Some(layer)=&self.hold {layer.fade(opacity);}
         for image in &self.images {
             let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:4,opacity,..Default::default()};
             unsafe{let _=DwmUpdateThumbnailProperties(image.id,&props);}
@@ -346,6 +376,9 @@ fn handoff_keeps_partially_visible_clients(){
 pub fn recent()->bool {
     LAST_SWITCH.get().is_some_and(|t|t.elapsed().as_millis()<1800)
 }
+
+#[cfg(test)]
+mod restore_tests;
 pub fn active()->bool {FLIGHT.with(|v|v.try_borrow().is_ok_and(|f|f.is_some()))}
 // Match the actual pre-Win+D windows, including events arriving before
 // Explorer has switched foreground. Never suppress an unrelated window.
@@ -555,7 +588,7 @@ fn slide_plane_live(){
         plane.paint(1.);
         for _ in 0..4 {let _=DwmFlush();}
         let held=at(320);
-        let blocked=WindowFromPoint(POINT{x:320,y:155})==layer.0;
+        let blocked=WindowFromPoint(POINT{x:320,y:155})==layer.hwnd;
         layer.fade(128);
         drop(layer);
         println!("source {source:x} copy {copy:x} background {under:x} -> {back:x} intercepted={hit}");
@@ -668,7 +701,7 @@ fn desktop_cover_survives_native_repaints_and_releases(){
                 let _=DeleteObject(brush);
                 ok
             }).unwrap();
-            let raw=layer.0;
+            let raw=layer.hwnd;
             for alpha in [255,236,182,40] {
                 layer.fade(alpha);
                 let dc=GetDC(raw);

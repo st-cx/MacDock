@@ -1,7 +1,7 @@
 //! Keep a motion surface between the Dock and application windows from
 //! its first visible frame. Never raise or demote an external window.
 use std::cell::RefCell;
-use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+use windows::Win32::{Foundation::{HWND, RECT}, UI::WindowsAndMessaging::*};
 
 /// A freshly exposed STATIC control can repaint a desktop-sized image
 /// with its theme brush. Use a bare class for compositor surfaces instead.
@@ -38,24 +38,39 @@ pub(crate) fn set_docks(windows: impl Iterator<Item = HWND>) {
 
 // Do not drag a second copy of the Dock along with a captured client.
 // The live DWM image continues to supply the narrow edge under the Dock.
-pub(crate) fn above_docks(mut rect: windows::Win32::Foundation::RECT) -> windows::Win32::Foundation::RECT {
-    use windows::Win32::Foundation::RECT;
+pub(crate) fn above_docks(mut rect: RECT) -> RECT {
     DOCKS.with(|cell| {
-        if let Ok(docks) = cell.try_borrow() {
-            for &dock in docks.iter() {
-                let mut b = RECT::default();
-                if !unsafe { IsWindowVisible(dock).as_bool() && GetWindowRect(dock, &mut b).is_ok() }
-                    || b.left>=rect.right || b.right<=rect.left || b.top>=rect.bottom || b.bottom<=rect.top
-                {continue;}
-                let candidates = [RECT{right:b.left,..rect}, RECT{left:b.right,..rect},
-                    RECT{bottom:b.top,..rect}, RECT{top:b.bottom,..rect}];
-                rect=candidates.into_iter().max_by_key(|r| {
-                    i64::from((r.right-r.left).max(0))*i64::from((r.bottom-r.top).max(0))
-                }).unwrap_or_default();
+        let Ok(docks) = cell.try_borrow() else { return RECT::default() };
+        for &dock in docks.iter() {
+            if !unsafe { IsWindowVisible(dock) }.as_bool() {
+                continue;
             }
+            let mut b = RECT::default();
+            // Without a trustworthy rectangle keep the live compositor image.
+            if unsafe { GetWindowRect(dock, &mut b) }.is_err() {
+                return RECT::default();
+            }
+            rect = without_dock(rect, b);
         }
-    });
-    rect
+        rect
+    })
+}
+
+fn without_dock(r: RECT, dock: RECT) -> RECT {
+    if dock.left >= r.right || dock.right <= r.left || dock.top >= r.bottom || dock.bottom <= r.top {
+        return r;
+    }
+    // One maximal layer instead of allocating a separate bitmap for each
+    // uncovered strip. All coordinates are physical and may be negative.
+    [
+        RECT { right: dock.left, ..r },
+        RECT { left: dock.right, ..r },
+        RECT { bottom: dock.top, ..r },
+        RECT { top: dock.bottom, ..r },
+    ].into_iter()
+        .filter(|p| p.left < p.right && p.top < p.bottom)
+        .max_by_key(|p| u64::from(p.right.abs_diff(p.left)) * u64::from(p.bottom.abs_diff(p.top)))
+        .unwrap_or_default()
 }
 
 fn anchor(overlay: HWND) -> Option<HWND> {
@@ -154,6 +169,22 @@ pub(crate) fn keep_above_app(dock: HWND, app: HWND, screen: windows::Win32::Foun
 pub(crate) mod tests {
     use super::*;
     use windows::core::w;
+
+    #[test]
+    fn copies_exclude_every_visible_dock_in_physical_coordinates() {
+        for origin in [-3840, 0, 2560] {
+            let screen = RECT { left: origin, top: -80, right: origin + 2560, bottom: 1360 };
+            let edge = RECT { left: origin + 386, top: 1201, right: origin + 2174, bottom: 1360 };
+            let side = RECT { left: origin, right: origin + 129, ..screen };
+            let other = RECT { left: screen.right, right: screen.right + 1280, ..edge };
+            let clean = without_dock(screen, edge);
+            assert_eq!(clean, RECT { bottom: edge.top, ..screen });
+            assert_eq!(without_dock(clean, side), RECT { left: side.right, ..clean });
+            assert_eq!(without_dock(screen, other), screen);
+            assert_eq!(without_dock(clean, edge), clean);
+            assert_eq!(without_dock(edge, screen), RECT::default());
+        }
+    }
 
     pub(crate) fn layer() -> HWND {
         unsafe {

@@ -455,102 +455,117 @@ fn landing_fades_once_then_reverses() {
     crate::desktop_tests::resource_test("stage::stress::landing_fades_once_then_reverses", || {
         use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
         let _desktop = crate::desktop_tests::Desktop::isolated();
-        let scene = Scene::new();
-        let mut r = scene.open();
-        let dock = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                w!("STATIC"),
-                w!("Dock fixture"),
-                WS_POPUP,
-                850,
-                590,
-                380,
-                74,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap()
-        };
-        unsafe {
-            let _ = ShowWindow(dock, SW_SHOWNOACTIVATE);
-        }
-        crate::overlay::set_docks(std::iter::once(dock));
-        let behind_dock = |mut overlay: HWND| {
-            for _ in 0..32 {
-                let Ok(previous) = (unsafe { GetWindow(overlay, GW_HWNDPREV) }) else {
-                    return false;
-                };
-                if previous == dock {
-                    return true;
-                }
-                overlay = previous;
+        // First exercise full coverage. Move the synthetic Dock across the
+        // next target to verify the cropped handoff and its live edge too.
+        let exercise = |dock_top| {
+            let scene = Scene::new();
+            let mut r = scene.open();
+            let dock = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("Dock fixture"),
+                    WS_POPUP,
+                    850,
+                    dock_top,
+                    380,
+                    74,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            unsafe {
+                let _ = ShowWindow(dock, SW_SHOWNOACTIVATE);
             }
-            false
-        };
-        let original = scene.originals[0].id;
-        let selected = click_card(&mut r);
-        assert!(behind_dock(r.flight.as_ref().unwrap().host));
-        advance(&mut r, 20);
-        advance(&mut r, 330);
-        advance(&mut r, 17);
-        let f = r.flight.as_ref().unwrap();
-        assert!(f.still.is_some() && f.restoring.is_none());
-        assert!(selected.marked() && unsafe { IsIconic(selected.0).as_bool() });
-        let incoming = f.tracks.iter().find(|t| t.id == selected).unwrap();
-        assert_eq!(incoming.last.get(), Some((incoming.to, 255)));
-        advance(&mut r, 2);
-        assert!(selected.marked(), "restored on the same compositor tick");
-        advance(&mut r, 34);
-        let f = r.flight.as_ref().unwrap();
-        let layer = f.still.as_ref().expect("handoff layer").0;
-        let host = f.host;
-        assert!(behind_dock(host) && behind_dock(layer));
-        let alpha = || unsafe {
-            let mut a = 0;
-            GetLayeredWindowAttributes(layer, None, Some(&mut a), None).unwrap();
-            let dst = GetDC(layer);
-            let pixel = GetPixel(dst, 5, 5);
-            ReleaseDC(layer, dst);
-            assert_eq!(pixel, COLORREF(0x00ff_ffff), "the retained test image was erased");
-            a
-        };
-        assert_eq!(alpha(), 255);
-        assert!(f.restoring.is_some());
-        advance(&mut r, 12);
-        advance(&mut r, 250);
-        let f = r.flight.as_mut().unwrap();
-        assert_eq!(alpha(), 255, "late restore must not skip the full handoff");
-        assert!(f.restoring.is_none() && f.landed.is_some());
-        assert!(f.tracks.iter().all(|t| t.last.get().unwrap().1 == 0));
-        f.landed = Some(frame_time() - Duration::from_millis(77));
-        assert!(f.step());
-        assert!((1..=170).contains(&alpha()));
-        let index = r.rows.ids.iter().position(|id| *id == Some(original)).unwrap();
-        let before = COUNTS.get()[1];
-        r.choose(original, false, index);
-        let f = r.flight.as_ref().unwrap();
-        assert_eq!(
-            (f.host, f.outgoing, r.pending()),
-            (host, Some(selected), Some(original))
-        );
-        assert!(!unsafe { IsWindow(layer).as_bool() });
-        assert!(behind_dock(f.host));
-        assert!(f.still.is_none() && f.landed.is_none() && f.restoring.is_none());
-        assert_eq!(COUNTS.get()[1], before);
-        let outgoing = f.tracks.iter().find(|t| t.id == selected).unwrap();
-        assert_eq!(outgoing.last.get().unwrap().1, 255);
-        for _ in 0..48 {
+            crate::overlay::set_docks(std::iter::once(dock));
+            let behind_dock = |mut overlay: HWND| {
+                for _ in 0..32 {
+                    let Ok(previous) = (unsafe { GetWindow(overlay, GW_HWNDPREV) }) else {
+                        return false;
+                    };
+                    if previous == dock {
+                        return true;
+                    }
+                    overlay = previous;
+                }
+                false
+            };
+            let original = scene.originals[0].id;
+            let selected = click_card(&mut r);
+            assert!(behind_dock(r.flight.as_ref().unwrap().host));
+            advance(&mut r, 20);
+            advance(&mut r, 330);
             advance(&mut r, 17);
-        }
-        check_active(&r, original);
-        crate::overlay::set_docks(std::iter::empty());
-        unsafe {
-            DestroyWindow(dock).unwrap();
-        }
-        scene.reset(r);
+            let f = r.flight.as_ref().unwrap();
+            assert!(f.still.is_some() && f.restoring.is_none());
+            assert!(selected.marked() && unsafe { IsIconic(selected.0).as_bool() });
+            let incoming = f.tracks.iter().find(|t| t.id == selected).unwrap();
+            assert_eq!(incoming.last.get(), Some((incoming.to, 255)));
+            advance(&mut r, 2);
+            assert!(selected.marked(), "restored on the same compositor tick");
+            advance(&mut r, 34);
+            let f = r.flight.as_ref().unwrap();
+            let layer = f.still.as_ref().expect("handoff layer").hwnd;
+            let mut frozen = RECT::default();
+            unsafe { GetWindowRect(layer, &mut frozen).unwrap() };
+            assert!(frozen.bottom <= dock_top);
+            let host = f.host;
+            assert!(behind_dock(host) && behind_dock(layer));
+            let alpha = || unsafe {
+                let mut a = 0;
+                GetLayeredWindowAttributes(layer, None, Some(&mut a), None).unwrap();
+                let dst = GetDC(layer);
+                let pixel = GetPixel(dst, 5, 5);
+                ReleaseDC(layer, dst);
+                assert_eq!(pixel, COLORREF(0x00ff_ffff), "the retained test image was erased");
+                a
+            };
+            assert_eq!(alpha(), 255);
+            assert!(f.restoring.is_some());
+            advance(&mut r, 12);
+            advance(&mut r, 250);
+            let f = r.flight.as_mut().unwrap();
+            assert_eq!(alpha(), 255, "late restore must not skip the full handoff");
+            assert!(f.restoring.is_none() && f.landed.is_some());
+            if dock_top == 590 {
+                assert_eq!(frozen.bottom, dock_top);
+                let live = f.tracks.iter().find(|t| t.id == selected).unwrap();
+                assert_eq!(live.last.get(), Some((live.to, 255)));
+            } else {
+                assert!(f.tracks.iter().all(|t| t.last.get().unwrap().1 == 0));
+            }
+            f.landed = Some(frame_time() - Duration::from_millis(77));
+            assert!(f.step());
+            assert!((1..=170).contains(&alpha()));
+            let index = r.rows.ids.iter().position(|id| *id == Some(original)).unwrap();
+            let before = COUNTS.get()[1];
+            r.choose(original, false, index);
+            let f = r.flight.as_ref().unwrap();
+            assert_eq!(
+                (f.host, f.outgoing, r.pending()),
+                (host, Some(selected), Some(original))
+            );
+            assert!(!unsafe { IsWindow(layer).as_bool() });
+            assert!(behind_dock(f.host));
+            assert!(f.still.is_none() && f.landed.is_none() && f.restoring.is_none());
+            assert_eq!(COUNTS.get()[1], before);
+            let outgoing = f.tracks.iter().find(|t| t.id == selected).unwrap();
+            assert_eq!(outgoing.last.get().unwrap().1, 255);
+            for _ in 0..48 {
+                advance(&mut r, 17);
+            }
+            check_active(&r, original);
+            crate::overlay::set_docks(std::iter::empty());
+            unsafe {
+                DestroyWindow(dock).unwrap();
+            }
+            scene.reset(r);
+        };
+        exercise(1350);
+        exercise(590);
     });
 }
 
@@ -974,7 +989,7 @@ fn rail_landing_waits_for_opaque_and_painted_content() {
         advance(&mut r, 10);
         assert!(target.marked());
         advance(&mut r, 34);
-        let layer = r.flight.as_ref().unwrap().still.as_ref().unwrap().0;
+            let layer = r.flight.as_ref().unwrap().still.as_ref().unwrap().hwnd;
         let assert_covered = |r: &Rail| {
             let f = r.flight.as_ref().unwrap();
             let mut a = 0;

@@ -20,6 +20,7 @@ const EXPIRY: Duration = Duration::from_millis(106);
 pub(super) struct Handoff {
     start: Instant,
     bounds: RECT,
+    complete: bool,
     pixels: Receiver<gfx::CapturedDib>,
     cancelled: Arc<AtomicBool>,
 }
@@ -44,7 +45,13 @@ impl Handoff {
         if !id.marked() || !unsafe { IsIconic(id.0) }.as_bool() {
             return None;
         }
-        let bounds = rect(bounds.left + left, bounds.top + top, w, h);
+        // Compute the crop on the UI thread: the worker does not own the
+        // per-monitor Dock registry. Never read a second Dock into a still.
+        let requested = rect(bounds.left + left, bounds.top + top, w, h);
+        let bounds = crate::overlay::above_docks(requested);
+        let complete = bounds == requested;
+        let (w, h) = (width(bounds), height(bounds));
+        if w < 32 || h < 32 { return None; }
         let (tx, pixels) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let start = frame_time();
@@ -59,6 +66,7 @@ impl Handoff {
             return Some(Self {
                 start,
                 bounds,
+                complete,
                 pixels,
                 cancelled,
             });
@@ -67,6 +75,7 @@ impl Handoff {
         Some(Self {
             start,
             bounds,
+            complete,
             pixels,
             cancelled,
         })
@@ -75,7 +84,9 @@ impl Handoff {
     pub(super) fn poll(&self, host: HWND) -> Poll<Option<Still>> {
         let elapsed = frame_time().saturating_duration_since(self.start);
         match self.pixels.try_recv() {
-            Ok(data) if elapsed <= EXPIRY => Poll::Ready(unsafe { Still::present(host, self.bounds, data) }),
+            Ok(data) if elapsed <= EXPIRY && crate::overlay::above_docks(self.bounds) == self.bounds => {
+                Poll::Ready(unsafe { Still::present(host, self.bounds, self.complete, data) })
+            }
             Err(TryRecvError::Empty) if elapsed < WAIT => Poll::Pending,
             _ => Poll::Ready(None),
         }
@@ -179,6 +190,7 @@ fn abandoned_or_slow_captures_cannot_block_or_reach_a_new_flight() {
     let mut read = Handoff {
         start: frame_time() + Duration::from_secs(1),
         bounds: rect(0, 0, 64, 64),
+        complete: true,
         pixels,
         cancelled: Arc::clone(&cancelled),
     };
@@ -196,7 +208,12 @@ fn abandoned_or_slow_captures_cannot_block_or_reach_a_new_flight() {
 
 // A live DWM thumbnail also mirrors blank frames from a restoring app.
 // Retain only the composited destination pixels during this handoff.
-pub(super) struct Still(pub(super) HWND, std::cell::Cell<Option<u8>>, Submission);
+pub(super) struct Still {
+    pub(super) hwnd: HWND,
+    alpha: std::cell::Cell<Option<u8>>,
+    submitted: Submission,
+    complete: bool,
+}
 
 pub(crate) struct Submission {
     at: Instant,
@@ -236,33 +253,38 @@ fn a_submitted_still_must_overlap_the_live_preview_before_restore() {
 impl Drop for Still {
     fn drop(&mut self) {
         unsafe {
-            let _ = DestroyWindow(self.0);
+            let _ = DestroyWindow(self.hwnd);
         }
     }
 }
 impl Still {
     pub(super) fn composited(&self) -> bool {
-        self.2.ready(frame_time(), dock_switch::composition())
+        self.submitted.ready(frame_time(), dock_switch::composition())
     }
 
-    pub(super) fn fade(&self, alpha: u8) -> bool {
-        let Some(previous) = self.1.get() else {
+    /// Only a full, visible still can replace the entire live thumbnail.
+    pub(super) fn fade_and_covers(&self, alpha: u8) -> bool {
+        self.fade(alpha) && self.complete
+    }
+
+    fn fade(&self, alpha: u8) -> bool {
+        let Some(previous) = self.alpha.get() else {
             return false;
         };
         if previous == alpha {
             return true;
         }
-        if unsafe { SetLayeredWindowAttributes(self.0, COLORREF(0), alpha, LWA_ALPHA) }.is_err() {
-            self.1.set(None);
+        if unsafe { SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA) }.is_err() {
+            self.alpha.set(None);
             unsafe {
-                let _ = ShowWindow(self.0, SW_HIDE);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             return false;
         }
-        self.1.set(Some(alpha));
+        self.alpha.set(Some(alpha));
         true
     }
-    unsafe fn present(host: HWND, bounds: RECT, frame: gfx::CapturedDib) -> Option<Self> {
+    unsafe fn present(host: HWND, bounds: RECT, complete: bool, frame: gfx::CapturedDib) -> Option<Self> {
         let (x, y, w, h) = (bounds.left, bounds.top, width(bounds), height(bounds));
         if w <= 0 || h <= 0 || w as i64 * h as i64 > 4_194_304 {
             return None;
@@ -273,8 +295,8 @@ impl Still {
         // UpdateLayeredWindow with a null source cannot change ULW_ALPHA.
         let class = crate::overlay::surface_class()?;
         let instance = GetModuleHandleW(None).ok()?;
-        let mut layer = Self(
-            CreateWindowExW(
+        let mut layer = Self {
+            hwnd: CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class,
                 w!("Stage handoff"),
@@ -289,12 +311,13 @@ impl Still {
                 None,
             )
             .ok()?,
-            std::cell::Cell::new(Some(0)),
-            Submission { at: frame_time(), displayed: None },
-        );
-        SetLayeredWindowAttributes(layer.0, COLORREF(0), 0, LWA_ALPHA).ok()?;
-        crate::overlay::show_below_dock(layer.0);
-        let dst = GetDC(layer.0);
+            alpha: std::cell::Cell::new(Some(0)),
+            submitted: Submission { at: frame_time(), displayed: None },
+            complete,
+        };
+        SetLayeredWindowAttributes(layer.hwnd, COLORREF(0), 0, LWA_ALPHA).ok()?;
+        crate::overlay::show_below_dock(layer.hwnd);
+        let dst = GetDC(layer.hwnd);
         if dst.is_invalid() {
             return None;
         }
@@ -324,11 +347,11 @@ impl Still {
             &info,
             DIB_RGB_COLORS,
         );
-        ReleaseDC(layer.0, dst);
+        ReleaseDC(layer.hwnd, dst);
         if rows != h || !GdiFlush().as_bool() || !layer.fade(255) {
             return None;
         }
-        layer.2 = Submission::mark();
+        layer.submitted = Submission::mark();
         Some(layer)
     }
 }

@@ -585,9 +585,9 @@ impl Flight{
             let t=((frame_time().saturating_duration_since(at).as_secs_f32()-hold)/0.072).clamp(0.,1.);
             1.-t*t*(3.-2.*t)
         });
-        // Do not crossfade a second, potentially blank live DWM frame on
-        // top of the real application underneath the opaque still.
-        let covered=self.still.as_ref().is_some_and(|s|s.fade((fade*255.).round() as u8));
+        // Only retire the DWM source if the still spans the entire window.
+        // A cropped still leaves the real Dock's edge to the live thumbnail.
+        let covered=self.still.as_ref().is_some_and(|s|s.fade_and_covers((fade*255.).round() as u8));
         for track in &self.tracks{
             if !track.id.valid(){continue;}
             let leaving=self.outgoing==Some(track.id);
