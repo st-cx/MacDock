@@ -1,4 +1,4 @@
-MacDock v50.4.6  ·  Windows x64  ·  st-cx/MacDock
+MacDock v50.4.7  ·  Windows x64  ·  st-cx/MacDock
 
 第一次运行
 
