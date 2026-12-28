@@ -5,6 +5,20 @@ use serde_json::{json, Map, Value};
 /// Empty until the first manual reordering. Bound stale entries across sessions.
 pub const ORDER_LIMIT: usize = 256;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MenuMaterial {
+    #[default]
+    Original,
+    Frosted,
+    Sheer,
+    Solid,
+}
+
+impl MenuMaterial {
+    pub const OPTIONS: [Self; 4] = [Self::Original, Self::Frosted, Self::Sheer, Self::Solid];
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub pinned: Vec<String>,
@@ -24,6 +38,7 @@ pub struct Config {
     pub dock_position: String,
     pub hide_taskbar: bool,
     pub menu_bar: bool,
+    pub menu_material: MenuMaterial,
     pub menu_auto_hide: bool,
     pub show_input: bool,
     pub clock_format: String,
@@ -424,6 +439,7 @@ impl Default for Config {
             dock_position: "bottom".into(),
             hide_taskbar: true,
             menu_bar: true,
+            menu_material: MenuMaterial::Original,
             menu_auto_hide:false,
             show_input:false,
             clock_format:"auto".into(),
@@ -643,6 +659,9 @@ impl Config {
         b("WindowDots", &mut c.window_dots);
         b("ClickCycles", &mut c.click_cycles);
         b("MenuBarFullscreen", &mut c.menu_bar_fullscreen);
+        if let Some(Value::String(style)) = v.remove("MenuBarMaterial") {
+            c.menu_material = serde_json::from_value(Value::String(style)).unwrap_or_default();
+        }
         if let Some(Value::String(s))=v.remove("ClockFormat"){
             if CLOCKS.contains(&s.as_str()){c.clock_format=s;}
         }
@@ -860,6 +879,9 @@ impl Config {
         }
         m.insert("DockPosition".into(), json!(self.dock_position));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
+        if self.menu_material != MenuMaterial::Original {
+            m.insert("MenuBarMaterial".into(), json!(self.menu_material));
+        }
         m.insert("MenuBarAutoHide".into(),json!(self.menu_auto_hide));
         m.insert("ShowInputMethod".into(),json!(self.show_input));
         m.insert("ClockFormat".into(),json!(self.clock_format));
@@ -1070,6 +1092,36 @@ mod tests {
         assert_eq!(Config::from_value(Some(json!({ "SecondaryDocks": "false", "AppsInDock": true }))).unwrap().secondary_docks, true);
         let legacy_saved = legacy.to_value();
         assert_eq!(legacy_saved["SecondaryDocks"], Value::Bool(true));
+    }
+
+    #[test]
+    fn menu_material_roundtrips_without_rewriting_legacy_profiles() {
+        let legacy = json!({
+            "MenuBarSolidWhenMaximized": true, "MenuBarAutoHide": true,
+            "DockMaterial": "frost", "Pinned": ["abc.exe"], "AppsInDock": true,
+            "OtherSetting": 17
+        });
+        let original = Config::from_value(Some(legacy)).unwrap();
+        assert_eq!(original.menu_material, MenuMaterial::Original);
+        let saved = original.to_value();
+        assert!(saved.get("MenuBarMaterial").is_none());
+        for (style, name) in MenuMaterial::OPTIONS.into_iter().zip(["original","frosted","sheer","solid"]) {
+            let mut c = original.clone();
+            c.menu_material = style;
+            let mut json = c.to_value();
+            let copy = Config::from_value(Some(json.clone())).unwrap();
+            assert_eq!(copy.menu_material, style);
+            if style != MenuMaterial::Original {
+                assert_eq!(json.as_object_mut().unwrap().remove("MenuBarMaterial"), Some(json!(name)));
+            }
+            assert_eq!(json, saved);
+            assert!(copy.menu_bar_solid && copy.menu_auto_hide);
+        }
+        for invalid in [json!(true), json!(["solid"]), json!("Solid"), json!({"solid": null})] {
+            let mut bad = saved.clone();
+            bad["MenuBarMaterial"] = invalid;
+            assert_eq!(Config::from_value(Some(bad)).unwrap().to_value(), saved);
+        }
     }
 
     #[test]

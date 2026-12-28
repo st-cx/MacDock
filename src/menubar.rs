@@ -1,10 +1,11 @@
 //! macOS-style menu bar (port of MenuBarWindow.cs): Windows logo menu, the active app's name, generic app
 //! menus that send real shortcuts to it, then status items (tray chevron, battery, network, search, Control
-//! Center) and the clock. One layered window across the top of the primary screen with an acrylic accent
-//! behind it, reserved as an AppBar so maximized windows stop under it. Drawn only when something changes.
+//! Center) and the clock. One layered window across the top of the primary screen, normally reserved
+//! as an AppBar so maximized windows stop under it. Drawn only when something changes.
 
 pub(crate) mod clock;
 mod input;
+mod material;
 mod slide;
 
 use std::time::Duration;
@@ -22,6 +23,7 @@ use windows::Win32::UI::Shell::{ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{self, Font, Surface};
+use crate::config::MenuMaterial;
 use crate::menu::{self, Entry};
 use crate::shell::{self, Shell};
 use crate::{push, Ev};
@@ -61,6 +63,7 @@ pub enum BarEv {
     AppBar(usize, isize),
     Display,
     Wallpaper,
+    Theme,
 }
 
 /// What the bar asks the app to do.
@@ -500,6 +503,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             return LRESULT(1);
         }
         WM_SETTINGCHANGE if w.0 == SPI_SETDESKWALLPAPER.0 as usize => push(Ev::Bar(BarEv::Wallpaper)),
+        WM_SETTINGCHANGE | WM_THEMECHANGED => push(Ev::Bar(BarEv::Theme)),
         WM_DPICHANGED => {
             push(Ev::Bar(BarEv::Display));
             return LRESULT(0); // we place ourselves
@@ -692,6 +696,8 @@ pub struct MenuBar {
     ai_active: bool,
     surface: Option<Surface>,
     dark_text: bool, // the wallpaper behind the bar is bright, so the content is drawn black
+    material: MenuMaterial,
+    frost: Option<Pixmap>, // a few rows of the existing 128 px wallpaper thumbnail
     slots: Vec<Slot>,
     hover: Option<usize>,
     light:BarLight,
@@ -732,10 +738,16 @@ impl MenuBar {
         let b = power();
         let n = read_net();
         watch_net();
+        Self::with_status(hwnd, tray, ai, battery_pct, (sw,sh,dpi), b, n)
+    }
+
+    fn with_status(hwnd: HWND, tray: bool, ai: bool, battery_pct: bool,
+                   (sw,sh,dpi): (f64,f64,f64), b: Option<(u8,bool,bool)>, n: Net) -> MenuBar {
         MenuBar {
             hwnd, shell: Shell::default(), dpi, screen_w: sw, screen_h: sh, appbar: false, hidden: false, over_app: false, tray, battery_pct,
             ai, ai_gen: u64::MAX, ai_pct: None, ai_available: false, ai_active: false,
             surface: None, dark_text: false, slots: Vec::new(), light:BarLight::default(), hover: None, open: None, target: HWND::default(),
+            material: MenuMaterial::Original, frost: None,
             profile: AppMenu::Generic, target_pid:0, app_name: "File Explorer".into(), names: Default::default(), clock: String::new(), clock_raw:String::new(),
             started: false, slide:slide::Slide::new(false), period:0,
             clock_format:"auto".into(),clock_pattern:String::new(),show_input:false,input:None,input_text:String::new(), battery: b, net: n,
@@ -748,6 +760,7 @@ impl MenuBar {
     }
 
     pub fn configure_status(&mut self, cfg:&crate::config::Config) {
+        self.set_material(cfg.menu_material);
         self.clock_format.clone_from(&cfg.clock_format);
         self.clock_pattern.clone_from(&cfg.clock_pattern);
         self.refresh_clock();
@@ -1193,6 +1206,7 @@ impl MenuBar {
             BarEv::AppBar(2 /* ABN_FULLSCREENAPP */, _) => return Some(BarAct::Fullscreen),
             BarEv::AppBar(..) => {}
 
+            BarEv::Theme => self.refresh_surface_theme(),
             BarEv::Wallpaper => {
                 crate::gfx::forget_desktop();
                 crate::flyout::forget_backdrop();
@@ -1222,7 +1236,7 @@ impl MenuBar {
     /// Once per refresh (main.rs, next to the fullscreen check): is a maximized window under the bar? Asks Windows
     /// only while the option is on (a walk over the top-level windows); no hooks, no timer of its own.
     pub fn poll_covered(&mut self) {
-        if !self.solid_opt || self.hidden {
+        if !self.solid_opt || self.hidden || self.material == MenuMaterial::Solid {
             return;
         }
         // a full-screen window covers the bar too, but there the bar has its dark strip instead (set_over_app)
@@ -1759,6 +1773,7 @@ impl MenuBar {
 
     // A short-lived strip cache avoids relayout, font rasterization and shadow blur per move.
     fn paint_light(&mut self) {
+        let dark = self.text_dark();
         let Some((x,w))=self.light_slot(self.hover).filter(|_|!self.hidden && self.open.is_none()) else{
             self.end_light();return
         };
@@ -1783,7 +1798,6 @@ impl MenuBar {
         let tf=Transform::from_scale(d,d);
         let cut=if self.light.down {2.}else{0.};
         let rect=(u+cut,2.+cut*0.5,v-cut*2.,H as f32-4.-cut);
-        let dark=!self.over_app && if self.solid_mix>=0.5 {!self.solid_dark}else{self.dark_text};
         let mut pm=sf.pixmap();
         if let Some(path)=gfx::rrect(rect.0,rect.1,rect.2,rect.3,13.) {
             let mut ink=Paint{anti_alias:true,..Default::default()};
@@ -1815,25 +1829,24 @@ impl MenuBar {
         if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
             self.surface = Surface::new(w, h);
         }
-        let dpi = self.dpi as f32;
-        // the content colour: white over the wallpaper, or the opposite of the solid colour once it is mostly solid;
-        // always white on the dark strip over a full-screen app
-        let text_dark = !self.over_app && if self.solid_mix >= 0.5 { !self.solid_dark } else { self.dark_text };
-        let mut pm = Pixmap::new(w, h).unwrap();
-        // macOS 26: no bar at all, the content sits on the wallpaper. The bar's own pixels stay at alpha 1 so
-        // the whole strip still takes clicks; hover / open highlights go on that layer, under the content.
-        if self.over_app {
-            // over a full-screen app: a dark strip of its own, so the content reads whatever the app shows under it
-            // (it takes the place of the solid bar: poll_covered leaves that off there)
-            pm.fill(Color::from_rgba8(0x1E, 0x1C, 0x1C, 0xEB));
-        } else {
-            pm.fill(Color::from_rgba8(0, 0, 0, 1));
-            if self.solid_mix > 0.0 {
-                // a maximized window under the bar: a solid bar fades in over it, dark or light by the system theme
-                let v = if self.solid_dark { 30 } else { 246 };
-                pm.fill(Color::from_rgba8(v, v, v, (self.solid_mix * 255.0).round().max(1.0) as u8));
-            }
+        let pm = self.draw_strip(w, h);
+        if self.open.is_none() && self.light_slot(self.hover).is_some() && self.surface.is_some() {
+            self.light.base=Some(pm);
+            self.paint_light();
+            return
         }
+        if let Some(sf) = self.surface.as_mut() {
+            // Replace the previous frame, including pixels returning to transparent.
+            sf.bytes().copy_from_slice(pm.data());
+            self.slide.present(sf,self.hwnd);
+        }
+    }
+
+    fn draw_strip(&self, w:u32, h:u32) -> Pixmap {
+        let dpi = self.dpi as f32;
+        let text_dark = self.text_dark();
+        let mut pm = Pixmap::new(w, h).unwrap();
+        self.paint_background(&mut pm);
         let mut content = Pixmap::new(w, h).unwrap();
         for (i, s) in self.slots.iter().enumerate() {
             let lit = if self.open == Some(i) { 0x52 } else { 0 };
@@ -1956,7 +1969,7 @@ impl MenuBar {
                     let y=h as f32/2.;
                     if let Some(path)=gfx::rrect(x-3.*dpi,y-dpi,6.*dpi,2.*dpi,dpi){
                         let mut brush=tiny_skia::Paint::default();
-                        let c=if self.dark_text{0}else{255};
+                        let c=if text_dark{0}else{255};
                         brush.set_color_rgba8(c,c,c,100);
                         content.fill_path(&path,&brush,tiny_skia::FillRule::Winding,tiny_skia::Transform::identity(),None);
                     }
@@ -1967,17 +1980,7 @@ impl MenuBar {
             draw_image(&mut content, icon, (slot.x + PAD_X) as f32 * dpi, h as f32 / 2., 15. * dpi);
         }
         pm.draw_pixmap(0, 0, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        if self.open.is_none() && self.light_slot(self.hover).is_some() && self.surface.is_some() {
-            self.light.base=Some(pm);
-            self.paint_light();
-            return
-        }
-        if let Some(sf) = self.surface.as_mut() {
-            // replace, not blend: the surface still holds the last frame
-            let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
-            sf.pixmap().draw_pixmap(0, 0, pm.as_ref(), &copy, Transform::identity(), None);
-            self.slide.present(sf,self.hwnd);
-        }
+        pm
     }
 
     /// Look at the wallpaper's top strip: bright means black content, as macOS does.
@@ -1986,10 +1989,9 @@ impl MenuBar {
         let fh = (fw as f64 * self.screen_h / self.screen_w).round().max(1.0) as u32;
         if let Some(fr) = gfx::wallpaper(fw, fh) {
             let rows = ((fh as f64 * H / self.screen_h).ceil() as u32 + 1).min(fh);
-            let d = fr.data();
-            let n = (rows * fw) as usize;
-            let sum: f64 = (0..n).map(|p| p * 4).map(|i| 0.0722 * d[i] as f64 + 0.7152 * d[i + 1] as f64 + 0.2126 * d[i + 2] as f64).sum();
-            self.dark_text = n > 0 && sum / n as f64 / 255.0 > 0.62;
+            self.sample_frost(&fr, rows);
+        } else {
+            self.frost = None;
         }
         self.dirty = true;
     }

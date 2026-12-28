@@ -722,6 +722,7 @@ impl App {
                             taskbar::restore(false);
                         }
                     }
+                    Key::MenuMaterial => if let Some(b) = self.bar.as_mut() { b.set_material(c.menu_material); },
                     Key::MenuLogo => if let Some(b) = self.bar.as_mut() { b.set_logo(&c.menu_logo); b.redraw(); },
                     Key::BarAutoHide | Key::InputState | Key::ClockFormat | Key::ShowVolume | Key::NetSpeed | Key::InlineTray | Key::TrayFavorites => {
                         if let Some(b)=self.bar.as_mut() {b.configure_status(&c);b.redraw();}

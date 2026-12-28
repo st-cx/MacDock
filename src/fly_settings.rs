@@ -28,6 +28,7 @@ pub enum Key {
     MusicControls,
     WheelVolume,
     MenuLogo,
+    MenuMaterial,
     ShowVolume,
     NetSpeed,
     InlineTray,
@@ -142,8 +143,9 @@ const PREVIEW_NAMES: [&str; PREVIEWS.len()] = ["Tilted", "Framed", "Row view"];
 const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
 const MATERIAL_NAMES:[&str;3]=["Glass","Frosted","Solid"];
+const MENU_MATERIALS: [&str; config::MenuMaterial::OPTIONS.len()] = ["Original", "Frosted glass", "Sheer", "Solid"];
 const CLOCK_NAMES:[&str;6]=["Automatic","24-hour","With seconds","12-hour","Date and time","Custom format"];
-const CHOICES: [Key; 8] = [Key::Snow, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview, Key::MenuLogo, Key::DockMaterial];
+const CHOICES: [Key; 9] = [Key::Snow, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview, Key::MenuLogo, Key::DockMaterial, Key::MenuMaterial];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
@@ -170,6 +172,11 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::ShowTrash=>Some(&mut c.show_trash),
         Key::ConfirmClose=>Some(&mut c.confirm_close),
         Key::Reflections=>Some(&mut c.reflections),
+        Key::MenuMaterial => {
+            if v < 0. || v.fract() != 0. { return false; }
+            let Some(&style) = config::MenuMaterial::OPTIONS.get(v as usize) else { return false; };
+            return std::mem::replace(&mut c.menu_material, style) != style;
+        }
         Key::ClockFormat | Key::DockMaterial=>{
             let (slot,opts)=if k==Key::ClockFormat{(&mut c.clock_format,config::CLOCKS.as_slice())}else{(&mut c.dock_material,config::MATERIALS.as_slice())};
             let Some(next)=opts.get(v.round() as usize) else{return false;};
@@ -531,8 +538,11 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             }
             v.push(("Status area",bar));
             if c.menu_bar {
-                let mut look=vec![Row::Choice(MenuLogo, "Menu icon", &["Windows", "Apple", "Choose image…"])];
-                if !c.menu_auto_hide {look.push(S(MenuBarSolid, "Solid bar over maximized windows"));}
+                let mut look=vec![Row::Choice(MenuLogo, "Menu icon", &["Windows", "Apple", "Choose image…"]),
+                    Row::Choice(MenuMaterial, "Menu background", &MENU_MATERIALS)];
+                if !c.menu_auto_hide && c.menu_material != config::MenuMaterial::Solid {
+                    look.push(S(MenuBarSolid, "Solid bar over maximized windows"));
+                }
                 v.push(("Menu appearance",look));
             }
             v.push(("Windows taskbar",vec![S(HideTaskbar,"Hide the Windows taskbar"),
@@ -889,6 +899,9 @@ impl Settings {
     }
 
     fn group(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, title: &str, rows: &[Row]) -> f32 {
+        // The menu page has two segmented controls plus up to three notes.
+        // Keep a full-width target and 6 DIP above and below the 20 DIP switch.
+        let switch_h = if self.pane == 1 { 32. } else { SWITCH_H };
         let top = if title.is_empty() { y } else {
             ui.text(x + 6.0, y, t(title), 12.5, 600, (207,220,242,211), w-12.);
             y + 22.0
@@ -896,7 +909,7 @@ impl Settings {
         let h: f32 = rows
             .iter()
             .map(|r| match r {
-                Row::Switch(..) => SWITCH_H,
+                Row::Switch(..) => switch_h,
                 Row::Slider(..) => SLIDER_H,
                 Row::Pattern | Row::Dropdown(_) | Row::Menu(..) | Row::Choice(..) | Row::Swatches(..) => CHOICE_H,
                 Row::Note(s) => note_h(ui, t(s), w),
@@ -913,9 +926,9 @@ impl Settings {
                 Row::Switch(k, label) => {
                     let on=self.value(k)>=0.5;
                     let id=id_of(k);
-                    let cy=ry+SWITCH_H/2.;
-                    let hover=ui.hit(id,x+3.,ry,w-6.,SWITCH_H);
-                    if hover {ui.fill(x+4.,ry+2.,w-8.,SWITCH_H-4.,12.,white(if ui.pressed==Some(id){26}else{13}));}
+                    let cy=ry+switch_h/2.;
+                    let hover=ui.hit(id,x+3.,ry,w-6.,switch_h);
+                    if hover {ui.fill(x+4.,ry+2.,w-8.,switch_h-4.,12.,white(if ui.pressed==Some(id){26}else{13}));}
                     let label=t(label);
                     let note=t("restart");
                     let nw=if needs_restart(k){ui.text_w(note,10.5,500)+14.}else{0.};
@@ -931,7 +944,7 @@ impl Settings {
                     let cx=right+if on{24.}else{10.};
                     ui.circle(cx,cy+0.7,8.6,(0,0,0,48));
                     ui.circle(cx,cy,if ui.pressed==Some(id){7.}else{8.},white(255));
-                    ry += SWITCH_H;
+                    ry += switch_h;
                 }
                 Row::Slider(k, label, lo, hi) => {
                     ui.text_mid(x + INSET, ry + 17.0, t(label), 13.0, 400, white(0xEB), w - 110.0);
@@ -1122,6 +1135,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::InlineTray => b(c.inline_tray),
         Key::WidgetFrost => c.widget_frost,
         Key::MenuLogo => config::LOGOS.iter().position(|&n| n == c.menu_logo).unwrap_or(0) as f64,
+        Key::MenuMaterial => c.menu_material as u8 as f64,
         Key::Recents => b(c.show_recents),
         Key::WindowFan => b(c.window_fan),
         Key::Downloads => b(c.downloads_stack),
@@ -1173,7 +1187,7 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 86] = [
+const ALL: [Key; 87] = [
     Key::DragWindows, Key::StagePair, Key::GuardPins, Key::DockOverflow, Key::TaskbarGuard, Key::FolderPins, Key::DragDownloads, Key::TrayFavorites, Key::PausePerScreen, Key::DropShelf, Key::WindowSearch, Key::OverlapHide, Key::SimpleZoom, Key::FollowMotion,
     Key::BarAutoHide, Key::InputState, Key::ShowTrash, Key::ConfirmClose, Key::Reflections,
     Key::PlateOpacity, Key::DockMaterial, Key::ClockFormat, Key::RestoreMs,
@@ -1187,6 +1201,7 @@ const ALL: [Key; 86] = [
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::IconSpacing, Key::DockPosition, Key::MenuBarSolid,
     Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck, Key::AutoInstall, Key::MusicControls,
+    Key::MenuMaterial,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -1285,12 +1300,20 @@ fn miniature(ui:&mut Ui,x:f32,y:f32,c:&Config,pane:usize){
         if let Some(path)=b.finish(){ui.gradient(&path,(x,y),(x+w,y+h),colors);}
     }
     if c.menu_bar{
-        ui.fill(x+4.,y+4.,131.,8.,4.,white(if pane==1{215}else{118}));
+        use config::MenuMaterial as Material;
+        let (bg, ink) = match c.menu_material {
+            Material::Original if pane == 1 => (white(0), white(230)),
+            Material::Original => (white(118), (16,35,83,175)),
+            Material::Frosted => ((216,233,255,208), (16,35,83,207)),
+            Material::Sheer => (white(126), (16,35,83,196)),
+            Material::Solid => ((28,34,50,255), white(235)),
+        };
+        ui.fill(x+4.,y+4.,131.,8.,4.,bg);
         for (dx,len) in [(8.,4.),(16.,16.),(36.,9.),(49.,10.),(115.,3.),(121.,9.)]{
-            ui.fill(x+dx,y+7.,len,2.,1.,(16,35,83,175));
+            ui.fill(x+dx,y+7.,len,2.,1.,ink);
         }
-        if c.tray_icons{ui.circle(x+104.,y+8.,1.4,(24,45,95,205));}
-        if c.ai_usage{ui.circle(x+110.,y+8.,1.4,(37,74,198,220));}
+        if c.tray_icons{ui.circle(x+104.,y+8.,1.4,ink);}
+        if c.ai_usage{ui.circle(x+110.,y+8.,1.4,ink);}
     }
     if c.desktop_widgets{
         for i in 0..2{
@@ -1938,6 +1961,74 @@ mod tests {
         page.click(ID_ALL_PINS,0.);
         assert!(page.pins.rows.iter().all(|p|p.selected));
     }
+    #[test]
+    fn menu_material_choices_apply_live_and_reset_independently() {
+        let mut page = Settings::new(&Config::default());
+        let group = CHOICES.iter().position(|k| *k == Key::MenuMaterial).unwrap() as u32;
+        let present = |c: &Config| pane_groups(1, c).iter().any(|(_, rows)| {
+            rows.iter().any(|r| matches!(r, Row::Choice(Key::MenuMaterial, _, _)))
+        });
+        assert!(!needs_restart(Key::MenuMaterial));
+        page.cfg.menu_bar_solid = true;
+        for auto in [false, true] {
+            page.cfg.menu_auto_hide = auto;
+            for i in [1, 2, 3, 0] {
+                assert!(present(&page.cfg));
+                page.click(ID_CHOICE + 10 * group + i, 0.);
+                assert_eq!(page.cfg.menu_material, config::MenuMaterial::OPTIONS[i as usize]);
+                assert_eq!(page.value(Key::MenuMaterial), i as f64);
+                assert!(page.cfg.menu_bar_solid);
+                assert_eq!(page.cfg.dock_material, "glass");
+                let event = crate::EVENTS.with(|q| q.borrow_mut().pop());
+                assert!(matches!(event, Some(Ev::Settings(Change::Set(Key::MenuMaterial, v, true))) if v == i as f64));
+            }
+        }
+        page.cfg.menu_bar = false;
+        assert!(!present(&page.cfg));
+        assert!(apply(&mut page.cfg, Key::MenuMaterial, 2.));
+        assert!(defaults_differing(&page.cfg).contains(&(Key::MenuMaterial, 0.)));
+        for v in [-1., 0.5, 4., f64::NAN] {
+            assert!(!apply(&mut page.cfg, Key::MenuMaterial, v));
+            assert_eq!(page.cfg.menu_material, config::MenuMaterial::Sheer);
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic menu settings and hit targets"]
+    fn menu_material_settings_preview() {
+        let _apt = crate::fly_wifi::mta();
+        for lang in ["zh-CN", "en", "id"] {
+            crate::i18n::set(lang);
+            let mut s = Settings::new(&Config::default());
+            s.cfg.menu_bar = true;
+            s.cfg.menu_material = config::MenuMaterial::Frosted;
+            s.cfg.tray_favorites = true;
+            s.pane = 1;
+            let first = ID_CHOICE + 10 * CHOICES.iter().position(|k| *k == Key::MenuMaterial).unwrap() as u32;
+            for auto in [false, true] {
+                s.cfg.menu_auto_hide = auto;
+                for scale in [1., 1.25, 2.] {
+                    let (pm, spots) = crate::flyout::control_preview(&mut s, scale);
+                    for j in 0..4 {
+                        assert_eq!(spots.iter().filter(|p| p.id == first + j && p.w >= 24.).count(), 1);
+                    }
+                    for (i, a) in spots.iter().enumerate() {
+                        assert!(a.y+a.h <= TITLE_H+14.+PANE_H && a.x+a.w<=W, "offscreen id {}",a.id);
+                        for b in &spots[i + 1..] {
+                            assert!(a.x+a.w<=b.x+0.01 || b.x+b.w<=a.x+0.01 || a.y+a.h<=b.y+0.01 || b.y+b.h<=a.y+0.01,
+                                "overlapping controls {} and {}",a.id,b.id);
+                        }
+                    }
+                    if scale == 1.25 {
+                        let path = format!("{}/target/menu-settings-{lang}-{auto}.png",env!("CARGO_MANIFEST_DIR"));
+                        assert!(crate::gfx::save_png(&path, pm.width(), pm.height(), pm.data()));
+                    }
+                }
+            }
+        }
+        crate::i18n::set("en");
+    }
+
     #[test]
     fn hover_choices_keep_their_existing_storage_keys() {
         let c = Config::default();
