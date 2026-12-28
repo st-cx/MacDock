@@ -3,6 +3,7 @@
 use crate::{display, shell};
 use std::{cell::RefCell,time::{Instant,Duration}};
 use crate::stage::{Submission, Landing};
+mod band;
 use windows::core::w;
 use windows::Win32::{Foundation::{HWND,RECT,POINT},Graphics::Dwm::*,
     System::LibraryLoader::GetModuleHandleW,UI::WindowsAndMessaging::*};
@@ -26,16 +27,22 @@ impl Drop for Hold {
 }
 impl Hold {
     fn take(r:RECT)->Option<Self>{
+        Self::paint(r,|target,_,_| Self::copy_screen(target,0,0,r))
+    }
+    fn copy_screen(target:windows::Win32::Graphics::Gdi::HDC,x:i32,y:i32,r:RECT)->bool{
         use windows::Win32::Graphics::Gdi::*;
-        Self::paint(r,|target,w,h|unsafe{
+        unsafe{
             let screen=GetDC(HWND::default());
             if screen.is_invalid(){return false;}
-            let ok=BitBlt(target,0,0,w,h,screen,r.left,r.top,SRCCOPY|CAPTUREBLT).is_ok();
+            let ok=BitBlt(target,x,y,width(r),height(r),screen,r.left,r.top,SRCCOPY|CAPTUREBLT).is_ok();
             ReleaseDC(HWND::default(),screen);
             ok
-        })
+        }
     }
     fn paint(r:RECT, draw:impl FnOnce(windows::Win32::Graphics::Gdi::HDC,i32,i32)->bool)->Option<Self>{
+        Self::paint_window(r, |_,dc,w,h| draw(dc,w,h))
+    }
+    fn paint_window(r:RECT, draw:impl FnOnce(HWND,windows::Win32::Graphics::Gdi::HDC,i32,i32)->bool)->Option<Self>{
         use windows::Win32::{Graphics::Gdi::*,Foundation::COLORREF};
         let (w,h)=(width(r),height(r));
         if w<=0 || h<=0 || w as i64*h as i64>10_000_000 {return None;}
@@ -48,7 +55,7 @@ impl Hold {
             crate::overlay::show_below_dock(hwnd);
             let _=UpdateWindow(hwnd);
             let target=GetDC(hwnd);
-            let ok=!target.is_invalid() && draw(target,w,h) && GdiFlush().as_bool();
+            let ok=!target.is_invalid() && draw(hwnd,target,w,h) && GdiFlush().as_bool();
             if !target.is_invalid(){ReleaseDC(hwnd,target);}
             if !ok{return None;}
             SetLayeredWindowAttributes(hwnd,COLORREF(0),255,LWA_ALPHA).ok()?;
@@ -106,7 +113,7 @@ fn translated(r:Route,visible:RECT,pos:f32)->(i32,i32){
      visible.top+next.top+r.screen.top-r.bounds.top)
 }
 
-struct Plane { hwnd:HWND, images:Vec<Image>, hold:Option<Hold>, departing:Option<Departing> }
+struct Plane { hwnd:HWND, images:Vec<Image>, hold:Option<Hold>, departing:Option<Departing>, edge:band::Edge }
 impl Drop for Plane {
     fn drop(&mut self){ self.images.clear(); unsafe{let _=DestroyWindow(self.hwnd);} }
 }
@@ -272,7 +279,7 @@ impl Plane {
             let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT|WS_EX_TOPMOST,
                 crate::overlay::surface_class()?,w!("Dock desktop slide"),WS_POPUP,x,y,w,h,HWND::default(),HMENU::default(),
                 GetModuleHandleW(None).ok()?,None).ok()?;
-            let mut plane=Self{hwnd,images:Vec::new(),hold:None,departing:None};
+            let mut plane=Self{hwnd,images:Vec::new(),hold:None,departing:None,edge:Default::default()};
             for &route in all.iter().rev().filter(|r|r.screen==screen) {
                 if shell::window_pid(route.hwnd)!=route.pid {continue;}
                 if let Ok(id)=DwmRegisterThumbnail(hwnd,route.hwnd) {plane.images.push(Image{id,route});}
@@ -299,12 +306,8 @@ impl Plane {
         }
     }
 
-    fn bridge(&mut self){
-        self.bridge_with(Hold::take)
-    }
-    fn bridge_with(&mut self, capture: impl FnOnce(RECT) -> Option<Hold>){
-        self.retire_covered();
-        let Some(front)=self.images.last() else{return};
+    fn bounds(&self) -> Option<RECT> {
+        let front=self.images.last()?;
         let s=front.route.screen;
         let mut r=front.route.bounds;
         for image in &self.images {
@@ -314,18 +317,32 @@ impl Plane {
         }
         r.left=r.left.max(s.left);r.top=r.top.max(s.top);
         r.right=r.right.min(s.right);r.bottom=r.bottom.min(s.bottom);
-        // CAPTUREBLT includes topmost layered windows even though our plane is
-        // *below* them. Never freeze a copy of the Dock into the return frame:
-        // it can magnify or slide away before Explorer finishes restoring.
-        let clean = crate::overlay::above_docks(r);
-        if width(clean) <= 0 || height(clean) <= 0 { return; }
-        if self.departing.as_ref().is_some_and(|p| p.back_at_origin(front.route, clean)) {
-            // A quick reversal already has this exact opaque surface. Move
-            // ownership instead of a second full-monitor readback and window.
-            self.hold = self.departing.take().map(|p| p.layer);
-        } else {
-            self.hold = capture(clean);
+        (width(r)>0 && height(r)>0).then_some(r)
+    }
+    fn prepare_edge(&mut self) {
+        if let Some(area)=self.bounds() {
+            self.edge.prepare(area,&self.images);
         }
+    }
+    fn bridge_with(&mut self, masks:&[band::Mask],
+        mut copy:impl FnMut(windows::Win32::Graphics::Gdi::HDC,i32,i32,RECT)->bool){
+        self.retire_covered();
+        let Some(area)=self.bounds() else{return};
+        let Some(front)=self.images.last() else{return};
+        // CAPTUREBLT also sees topmost windows. A fresh cover is drawn in
+        // one invisible layer, then presented atomically below the real Dock.
+        let clean=crate::overlay::above_docks(area);
+        if width(clean)<=0 || height(clean)<=0 {return;}
+        let reuse=self.departing.as_ref().is_some_and(|p| p.back_at_origin(front.route, clean));
+        let patch=self.edge.compose(area,clean,&self.images,masks,reuse,&mut copy);
+        self.hold=if reuse {
+            // A quick reversal already has the upper surface. It is never
+            // copied again. Only this case needs a separate edge layer.
+            self.edge.attach(patch);
+            self.departing.take().map(|p|p.layer)
+        } else {
+            patch.or_else(||Hold::paint(clean,|dc,_,_|copy(dc,0,0,clean)))
+        };
     }
     fn retire_live(&mut self){
         self.departing=None;
@@ -333,7 +350,8 @@ impl Plane {
             // A cropped still cannot replace the pixels behind the real Dock.
             // Keep only mirrors that reach into the uncovered strip. They
             // sample application windows directly, so cannot contain the Dock.
-            self.images.retain(|i| !covers(layer.bounds, i.route.bounds, i.route.screen));
+            let covered = self.edge.coverage().unwrap_or(layer.bounds);
+            self.images.retain(|i| !covers(covered, i.route.bounds, i.route.screen));
             if self.images.is_empty() {
                 unsafe{let _=ShowWindow(self.hwnd,SW_HIDE);}
             }
@@ -342,6 +360,7 @@ impl Plane {
     // Fall back to live thumbnails when capture isn't available.
     fn fade(&self,opacity:u8){
         if let Some(layer)=&self.hold {layer.fade(opacity);}
+        self.edge.fade(opacity);
         for image in &self.images {
             let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:4,opacity,..Default::default()};
             unsafe{let _=DwmUpdateThumbnailProperties(image.id,&props);}
@@ -403,6 +422,9 @@ pub fn toggle(){
             Phase::Waiting(..) | Phase::Prime(..)=>{forget_trip();return;}
             Phase::Moving | Phase::Endpoint(_)=>{
                 f.outward = !f.outward;
+                for plane in &mut f.planes {
+                    if f.outward {plane.edge=Default::default();} else {plane.prepare_edge();}
+                }
                 f.phase=Phase::Moving;
                 f.last=Instant::now();
             }
@@ -448,7 +470,9 @@ pub fn toggle(){
         p.paint(pos);
         crate::overlay::show_below_dock(p.hwnd);
     }
-    if !returning {
+    if returning {
+        for plane in &mut planes {plane.prepare_edge();}
+    } else {
         for plane in &mut planes {
             if let Some(r)=plane.images.iter().find(|i|i.route.hwnd==foreground).map(|i|i.route){
                 plane.departing=Departing::take(r);
@@ -470,7 +494,7 @@ fn forget_trip(){
     FRONT.take();
 }
 
-pub fn frame(interrupted:bool){
+pub fn frame<'a>(interrupted:bool,docks:impl Iterator<Item=&'a mut crate::dock::Dock>){
     let Some(mut f)=FLIGHT.take() else{return};
     if interrupted {forget_trip();return;}
     let now=Instant::now();
@@ -512,6 +536,13 @@ pub fn frame(interrupted:bool){
                 for p in &f.planes {p.paint(f.pos);}
                 if f.outward && f.pos>=1. {return;}
                 if !f.outward && f.pos<=0. {
+                    for d in docks {
+                        if let Some(m)=band::Mask::read(d) {
+                            if let Some(p)=f.planes.iter_mut().find(|p|p.edge.matches(&m)) {
+                                p.edge.remember(m);
+                            }
+                        }
+                    }
                     f.phase=Phase::Endpoint(Submission::mark());
                 }
             }
@@ -520,7 +551,8 @@ pub fn frame(interrupted:bool){
             if !desktop {forget_trip();return;}
             if submission.presented() && (!f.outgoing_start ||
                 now.saturating_duration_since(f.began)>=Duration::from_millis(470)){
-                for plane in &mut f.planes {plane.bridge();}
+                let masks=docks.filter_map(band::Mask::read).collect::<Vec<_>>();
+                for plane in &mut f.planes {plane.bridge_with(&masks,Hold::copy_screen);}
                 f.phase=Phase::Shield(Submission::mark());
             }
         }

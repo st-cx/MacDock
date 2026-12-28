@@ -3814,6 +3814,12 @@ impl Dock {
         }
     }
 
+    /// The alpha channel marks which parts of the large layered window
+    /// actually contain the Dock. Used only on a Show Desktop return.
+    pub(crate) fn desktop_pixels(&mut self) -> Option<&mut Surface> {
+        self.surface.as_mut()
+    }
+
     /// Take in what changed behind the plate; repaint only when the strip under it really changed.
     fn backdrop_tick(&mut self) {
         let (frames, layout) = std::mem::take(&mut self.bd_due);

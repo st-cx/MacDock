@@ -36,6 +36,25 @@ pub(crate) fn set_docks(windows: impl Iterator<Item = HWND>) {
     });
 }
 
+/// Detailed clipping is safe only when the visible Dock still matches
+/// the surface whose alpha was inspected and no second Dock overlaps.
+pub(crate) fn only_dock(area: RECT, matched: HWND, bounds: RECT) -> bool {
+    DOCKS.with(|cell| {
+        let Ok(docks) = cell.try_borrow() else { return false };
+        let mut found = false;
+        for &dock in docks.iter() {
+            if !unsafe { IsWindowVisible(dock) }.as_bool() { continue; }
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(dock, &mut r) }.is_err() { return false; }
+            if r.left < area.right && r.top < area.bottom && r.right > area.left && r.bottom > area.top {
+                if found || matched != dock || r != bounds { return false; }
+                found = true;
+            }
+        }
+        found
+    })
+}
+
 // Do not drag a second copy of the Dock along with a captured client.
 // The live DWM image continues to supply the narrow edge under the Dock.
 pub(crate) fn above_docks(mut rect: RECT) -> RECT {

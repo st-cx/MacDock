@@ -11,22 +11,25 @@ fn intersects(a: RECT, b: RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
-fn fill(bounds: RECT) -> Option<Hold> {
-    Hold::paint(bounds, |dc, w, h| unsafe {
+fn fill_at(dc: HDC, x: i32, y: i32, bounds: RECT) -> bool {
+    unsafe {
         let brush = CreateSolidBrush(COLORREF(0x00974a2a));
         let ok = FillRect(
             dc,
             &RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
+                left: x,
+                top: y,
+                right: x + width(bounds),
+                bottom: y + height(bounds),
             },
             brush,
         ) != 0;
         let _ = DeleteObject(brush);
         ok
-    })
+    }
+}
+fn fill(bounds: RECT) -> Option<Hold> {
+    Hold::paint(bounds, |dc, _, _| fill_at(dc, 0, 0, bounds))
 }
 
 unsafe fn show(h: HWND, r: RECT) {
@@ -99,9 +102,9 @@ fn second_press_excludes_the_entire_moving_dock() {
             show(dock, edge);
             let mut plane = flight(source);
             let mut sampled = None;
-            plane.bridge_with(|r| {
+            plane.bridge_with(&[], |dc, x, y, r| {
                 sampled = Some(r);
-                fill(r)
+                fill_at(dc, x, y, r)
             });
             let r = sampled.expect("use a stable patch for the application");
             assert!(
@@ -138,7 +141,7 @@ fn a_complete_cover_retires_live_images_and_a_failed_cover_does_not() {
         show(source, SCREEN);
         for failed in [true, false] {
             let mut plane = flight(source);
-            plane.bridge_with(|r| if failed { None } else { fill(r) });
+            plane.bridge_with(&[], |dc, x, y, r| !failed && fill_at(dc, x, y, r));
             plane.retire_live();
             assert_eq!(plane.images.is_empty(), !failed);
             assert_eq!(plane.hold.is_some(), !failed);
@@ -180,10 +183,10 @@ fn reversal_reuses_only_the_correct_patch_at_the_endpoint() {
                 plane.paint(0.);
             }
             let mut copies = 0;
-            plane.bridge_with(|r| {
+            plane.bridge_with(&[], |dc, x, y, r| {
                 copies += 1;
                 assert_eq!(r, bounds);
-                fill(r)
+                fill_at(dc, x, y, r)
             });
             let reused = round % 3 == 0;
             assert_eq!(copies, usize::from(!reused));

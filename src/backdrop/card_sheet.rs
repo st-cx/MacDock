@@ -1,5 +1,6 @@
-//! One small compositor image for a single fan opening. Windows can still
-//! provide a DWM thumbnail of a minimized window when PrintWindow cannot.
+//! Small compositor images for a fan opening or a desktop transition edge.
+//! Windows may provide a DWM thumbnail of a minimized window even when
+//! PrintWindow cannot.
 //! DWM draws into axis-aligned rectangles only. Read the thumbnail sheet
 //! once, before the first animation frame, so the ordinary card renderer
 //! can clip, rotate, overlap and shade the whole face as one texture.
@@ -7,6 +8,8 @@
 //! Never capture the desktop or move/restore source windows. Only the
 //! off-screen sheet owned by this worker is passed to GraphicsCaptureItem.
 //! The worker may outlive a hover if the driver stalls while closing.
+pub(crate) mod edge;
+
 use super::*;
 use crate::preview::Picture;
 use std::time::{Duration, Instant};
@@ -355,15 +358,12 @@ pub(crate) fn inspect_fixture(hwnd: HWND, width: i32, height: i32) -> Option<Pix
     pixels
 }
 
-fn capture(
+fn open_session(
     sheet: &Sheet,
-    tiles: &[Tile],
     (w, h): (i32, i32),
+    rt: &IDirect3DDevice,
     valid: &impl Fn() -> bool,
-    send: impl FnOnce(Images),
-) -> Option<()> {
-    let gpu = capture_device()?;
-    let (dev, ctx, rt) = gpu.get();
+) -> Option<Session> {
     if !valid() || !sheet.outside() {
         return None;
     }
@@ -395,7 +395,20 @@ fn capture(
     if !valid() || !sheet.outside() {
         return None;
     }
-    cap.StartCapture().ok()?;
+    Some(session)
+}
+
+fn capture(
+    sheet: &Sheet,
+    tiles: &[Tile],
+    (w, h): (i32, i32),
+    valid: &impl Fn() -> bool,
+    send: impl FnOnce(Images),
+) -> Option<()> {
+    let gpu = capture_device()?;
+    let (dev, ctx, rt) = gpu.get();
+    let session = open_session(sheet, (w, h), rt, valid)?;
+    session.1.as_ref()?.StartCapture().ok()?;
     while valid() {
         let Ok(next) = session.0.TryGetNextFrame() else {
             std::thread::sleep(Duration::from_millis(2));

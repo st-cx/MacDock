@@ -1693,7 +1693,10 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     }
                 }
                 if overview::opening(){overview::opening_frame(app.fullscreen || overview::awake() || app.genie.as_ref().is_some_and(|g|g.busy()));}
-                if desktop_slide::active() {desktop_slide::frame(app.fullscreen || overview::awake());}
+                if desktop_slide::active() {
+                    desktop_slide::frame(app.fullscreen || overview::awake(),
+                        std::iter::once(&mut app.dock).chain(app.secondary.iter_mut()));
+                }
                 overview::frame();
                 let t1 = std::time::Instant::now();
                 hang::mark(hang::GENIE, 0, 0);
