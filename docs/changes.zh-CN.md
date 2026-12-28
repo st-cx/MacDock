@@ -1,10 +1,18 @@
-# MacDock v50.4.6 改进汇总
+# MacDock v50.4.7 改进汇总
 
-基于 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 继续开发，沿用 Rust、Win32、tiny-skia 和 Direct3D 11。下面列出 v50.0.0 到 v50.4.6 的累计改动。系统原有的任务栏固定项、其他版本的个人配置和上游发布渠道彼此独立。
+基于 [Yuniuy/MacDock v49.7.1](https://github.com/Yuniuy/MacDock/tree/4b445d2b7874570b6efb25913cc87c865deb9e97) 继续开发，沿用 Rust、Win32、tiny-skia 和 Direct3D 11。下面列出 v50.0.0 到 v50.4.7 的累计改动。系统原有的任务栏固定项、其他版本的个人配置和上游发布渠道彼此独立。
 
-[最新便携版与校验文件](https://github.com/st-cx/MacDock/releases/tag/v50.4.6) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4) · [中文离线操作指南](https://github.com/st-cx/MacDock/releases/download/v50.4.6/MacDock-V50.4.6-Guide-zh-CN.html) · [反馈与验证范围](QA.zh-CN.md)
+[最新便携版与校验文件](https://github.com/st-cx/MacDock/releases/tag/v50.4.7) · [7 秒动画对比](https://github.com/st-cx/MacDock/releases/download/v50.3.0/MacDock-V50.3.0-Genie.mp4) · [中文离线操作指南](https://github.com/st-cx/MacDock/releases/download/v50.4.7/MacDock-V50.4.7-Guide-zh-CN.html) · [反馈与验证范围](QA.zh-CN.md)
 
 ![程序坞与正在运行的应用，使用样例窗口和合成背景](preview/dock.png)
+
+## v50.4.7 程序坞圆角和玻璃底板
+
+- 再次点击「显示桌面」时，精确区分空白、半透明阴影和控件。还原位置一致的浅黑阴影下方的底色，避免阴影叠两次。
+- 让静态画面和实时窗口各自负责不同的像素，减少淡出时沿着玻璃轮廓闪动的现象。鼠标移开后图标可以继续缩回。
+- 多个窗口交叠时，按前后顺序组合经过验证的窄条。保留能够确认的部分，驱动没有及时给出画面时继续使用实时显示。
+- 修复某些缩放比例下只检测玻璃中心列的问题。桌面恢复后的第一次变化会从当前画面过渡，即使只有两侧变色。
+- [测试记录与适用范围](performance-v50.4.7.zh-CN.md)
 
 ## v50.4.6 恢复桌面和快速切换
 
@@ -151,5 +159,6 @@
 - [v50.3.0](https://github.com/st-cx/MacDock/releases/tag/v50.3.0)　顶部后台应用排序和台前调度操作练习。
 - [v50.4.2](https://github.com/st-cx/MacDock/releases/tag/v50.4.2)　Alt+Tab 快速往返、动效、内存和自动更新。
 - [v50.4.3](https://github.com/st-cx/MacDock/releases/tag/v50.4.3)　交替点击左侧卡片和程序坞时的画面衔接、大窗口缓存。
+- [v50.4.7](https://github.com/st-cx/MacDock/releases/tag/v50.4.7)　改善恢复桌面时圆角闪动与底板变色，处理重叠窗口的窄条画面。
 - [v50.4.6](https://github.com/st-cx/MacDock/releases/tag/v50.4.6)　修复恢复桌面时程序坞重影，改善图像上传和快速反向切换。
 - [v50.4.4](https://github.com/st-cx/MacDock/releases/tag/v50.4.4)　统一关闭确认、显示桌面、三种悬停预览与动画内存管理。
